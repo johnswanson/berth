@@ -25,13 +25,18 @@ const END: &str = "# <<< berth <<<\n";
 ///
 /// The start hook writes the block, and so runs after every configure hook
 /// of the run. It fails when the file sets one of the block's variables
-/// outside the block. The stop hook removes the block.
+/// outside the block. The stop hook removes the block, and removes the file
+/// when nothing else is in it.
 pub fn component() -> Description {
     Description::named("mise")
         .set("on_by_default", json!(false))
         .hook("start", |_, context| {
             let settings = &context["settings"];
             write_block(&file_of(settings), &variables(settings))?;
+            Ok(Data::Null)
+        })
+        .hook("stop", |_, context| {
+            remove_block(&file_of(&context["settings"]))?;
             Ok(Data::Null)
         })
 }
@@ -239,4 +244,18 @@ fn replace(file: &Path, content: &str) -> Result<(), Error> {
 fn write_block(file: &Path, variables: &BTreeMap<String, String>) -> Result<(), Error> {
     let (theirs, _) = without_block(file, &read(file)?)?;
     replace(file, &with_block(file, &theirs, variables)?)
+}
+
+/// Removes the block from `file`, when the file exists and has one. A file
+/// that then holds nothing is removed: to mise, it means what no file means.
+fn remove_block(file: &Path) -> Result<(), Error> {
+    let (theirs, had_block) = without_block(file, &read(file)?)?;
+    if !had_block {
+        return Ok(());
+    }
+    if theirs.is_empty() {
+        return std::fs::remove_file(file)
+            .map_err(|e| Error::new(format!("mise: cannot remove {}: {e}", file.display())));
+    }
+    replace(file, &theirs)
 }

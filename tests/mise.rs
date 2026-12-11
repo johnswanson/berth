@@ -271,3 +271,47 @@ fn up_fails_for_a_secret_that_a_list_of_env_tables_already_sets() {
     assert!(error.contains(" remove the variables from the file,"), "{error}");
     assert_eq!(fixture.content().unwrap(), theirs);
 }
+
+#[test]
+fn stop_removes_the_block_and_gives_back_the_file_byte_for_byte() {
+    for theirs in [
+        THEIRS,
+        "[tools]\nnode = \"22\"",
+        "[env]\nMINE = \"x\"\n\n[tools]\nnode = \"22\"\n",
+        "[env]",
+        "[[env]]\nMINE = \"x\"\n",
+        "\n",
+    ] {
+        let fixture = Fixture::new(json!({ "A": "1" }), json!({ "TOKEN": SECRET }));
+        fixture.write(theirs);
+        fixture.run(&["up", "--with", "mise"]).unwrap();
+        assert!(fixture.content().unwrap().contains(SECRET), "no block was written to {theirs:?}");
+
+        fixture.run(&["stop"]).unwrap();
+
+        assert_eq!(fixture.content().unwrap(), theirs);
+    }
+}
+
+#[test]
+fn stop_removes_a_file_that_holds_nothing_but_the_block() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    fixture.run(&["stop"]).unwrap();
+
+    assert_eq!(fixture.content(), None);
+}
+
+#[test]
+fn stop_leaves_a_file_without_a_block_as_it_is() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write(THEIRS);
+
+    fixture.run(&["stop"]).unwrap();
+
+    assert_eq!(fixture.content().unwrap(), THEIRS);
+    std::fs::remove_file(fixture.file()).unwrap();
+    fixture.run(&["stop"]).unwrap();
+    assert_eq!(fixture.content(), None);
+}
