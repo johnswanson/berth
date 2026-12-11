@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::options::Layer;
 use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
@@ -98,43 +99,19 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     }
 }
 
-/// The options of `up` that say which components are on.
+/// The options of `up`, as the command line gave them.
 #[derive(Default)]
 struct Options {
-    /// Each name with its version, when the option gave one.
-    with: Vec<(String, Option<String>)>,
-    without: Vec<String>,
+    /// The options that `up` saves. An option for one run is a field beside
+    /// this one, and so is never saved.
+    layer: Layer,
 }
 
 impl Options {
-    /// Takes one value of `--with`: `NAME` or `NAME:VERSION`.
-    fn add_with(&mut self, value: &str) -> Result<(), Error> {
-        let (name, version) = match value.split_once(':') {
-            Some((name, version)) => (name, Some(version)),
-            None => (value, None),
-        };
-        if name.is_empty() || version == Some("") {
-            return Err(Error::new(format!(
-                "--with {value}: the value must be NAME or NAME:VERSION"
-            )));
-        }
-        self.with.retain(|(earlier, _)| earlier != name);
-        self.without.retain(|earlier| earlier != name);
-        self.with.push((name.to_string(), version.map(str::to_string)));
-        Ok(())
-    }
-
-    /// Takes one value of `--without`: a name.
-    fn add_without(&mut self, name: &str) {
-        self.with.retain(|(earlier, _)| earlier != name);
-        self.without.retain(|earlier| earlier != name);
-        self.without.push(name.to_string());
-    }
-
     /// Fails when an option names a component that is not in `components`.
     fn check_names(&self, components: &[Component]) -> Result<(), Error> {
-        let with = self.with.iter().map(|(name, _)| ("--with", name));
-        let without = self.without.iter().map(|name| ("--without", name));
+        let with = self.layer.with.iter().map(|(name, _)| ("--with", name));
+        let without = self.layer.without.iter().map(|name| ("--without", name));
         for (option, name) in with.chain(without) {
             if !components.iter().any(|component| &component.name == name) {
                 return Err(Error::new(if components.is_empty() {
@@ -148,18 +125,6 @@ impl Options {
             }
         }
         Ok(())
-    }
-
-    fn to_data(&self) -> Data {
-        let with: Vec<Data> = self
-            .with
-            .iter()
-            .map(|(name, version)| match version {
-                Some(version) => json!({ "name": name, "version": version }),
-                None => json!({ "name": name }),
-            })
-            .collect();
-        json!({ "with": with, "without": self.without })
     }
 }
 
@@ -180,11 +145,11 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
             Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
             Long("with") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.add_with(&value.to_string_lossy())?;
+                options.layer.add_with(&value.to_string_lossy())?;
             }
             Long("without") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.add_without(&value.to_string_lossy());
+                options.layer.add_without(&value.to_string_lossy());
             }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
@@ -255,6 +220,10 @@ struct Instance<'a> {
 }
 
 impl Instance<'_> {
+    fn options_file(&self) -> PathBuf {
+        self.dir.join("options.json")
+    }
+
     fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
     }
@@ -264,7 +233,7 @@ impl Instance<'_> {
     }
 
     /// Whether `component` is on for a run with `options`.
-    fn is_on(&self, component: &Component, options: &Options) -> Result<bool, Error> {
+    fn is_on(&self, component: &Component, options: &Layer) -> Result<bool, Error> {
         if options.without.contains(&component.name) {
             return Ok(false);
         }
@@ -343,6 +312,9 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         options.check_names(components)?;
+        let options_file = self.options_file();
+        let saved = Layer::load(&options_file)?.under(&options.layer);
+        let options = &saved;
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, options)? {
@@ -357,6 +329,7 @@ impl Instance<'_> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
+        saved.save(&options_file)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }

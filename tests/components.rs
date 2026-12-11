@@ -346,10 +346,6 @@ fn a_component_that_is_off_by_default_is_turned_on_with_the_with_option() {
         fixture.argument("configure mail")["options"],
         json!({"with": [{"name": "mail", "version": "1.2"}], "without": []})
     );
-
-    // The option acts on its own run only.
-    fixture.run(&components, &["up"]).unwrap();
-    assert_eq!(fixture.calls(), ["start web"]);
 }
 
 /// An `on` predicate that is true when `--with NAME` is among the options.
@@ -404,21 +400,13 @@ fn the_without_option_turns_any_component_off() {
     assert_eq!(output, "");
     assert_eq!(fixture.calls(), Vec::<String>::new());
 
-    fixture.run(&components, &["up", "--without", "db"]).unwrap();
-    assert_eq!(fixture.calls(), ["configure web", "start web"]);
-    assert_eq!(fixture.argument("configure web")["options"], json!({"with": [], "without": ["db"]}));
-
     // Of two options that name one component, the later one holds.
     fixture.run(&components, &["up", "--with", "mail", "--without", "mail", "--without", "web", "--with", "web"]).unwrap();
-    assert_eq!(fixture.calls(), ["configure web", "start web", "start db"]);
+    assert_eq!(fixture.calls(), ["configure web", "start web"]);
     assert_eq!(
         fixture.argument("configure web")["options"],
-        json!({"with": [{"name": "web"}], "without": ["mail"]})
+        json!({"with": [{"name": "web"}], "without": ["db", "mail"]})
     );
-
-    // The option acts on its own run only.
-    fixture.run(&components, &["up"]).unwrap();
-    assert_eq!(fixture.calls(), ["configure web", "start web", "start db"]);
 }
 
 #[test]

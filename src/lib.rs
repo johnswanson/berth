@@ -5,6 +5,7 @@ pub mod containment;
 mod engine;
 mod error;
 mod identity;
+mod options;
 mod order;
 mod worktree;
 
