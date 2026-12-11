@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
-use crate::options::Layer;
+use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
@@ -64,7 +64,16 @@ enum Subcommand {
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
-    let (root_option, subcommand, options) = parse(invocation.args)?;
+    let checked = Component::check_all(invocation.components);
+    let specs: Vec<&Spec> = match &checked {
+        Ok(components) => components.iter().flat_map(|component| &component.options).collect(),
+        Err(_) => Vec::new(),
+    };
+    let (root_option, subcommand, options) = match parse(invocation.args, &specs) {
+        Ok(parsed) => parsed,
+        // A description that failed its check may be why an option is unknown.
+        Err(error) => return Err(checked.err().unwrap_or(error)),
+    };
     if let Subcommand::Help = subcommand {
         return print(invocation.out, USAGE);
     }
@@ -83,7 +92,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         .ok()
         .filter(|root| root.is_dir())
         .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
-    let components = Component::check_all(invocation.components)?;
+    let components = checked?;
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),
@@ -128,7 +137,7 @@ impl Options {
     }
 }
 
-fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
+fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
     use lexopt::prelude::*;
 
     let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
@@ -150,6 +159,14 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
             Long("without") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 options.layer.add_without(&value.to_string_lossy());
+            }
+            Long(name)
+                if subcommand == Some(Subcommand::Up)
+                    && specs.iter().any(|spec| spec.name == name) =>
+            {
+                let name = name.to_string();
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.layer.values.insert(name, value.to_string_lossy().into_owned());
             }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
@@ -318,7 +335,10 @@ impl Instance<'_> {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
         let saved = last.under(&options.layer);
-        let options = &saved;
+        let specs: Vec<&Spec> =
+            components.iter().flat_map(|component| &component.options).collect();
+        let resolved = declared(&specs).under(&saved);
+        let options = &resolved;
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, options)? {

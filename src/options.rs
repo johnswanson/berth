@@ -1,6 +1,7 @@
 //! The options of `up` that an instance saves, and the layers that they
 //! resolve from.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::json;
@@ -19,6 +20,8 @@ pub(crate) struct Layer {
     pub with: Vec<(String, Option<String>)>,
     /// The `--without` names.
     pub without: Vec<String>,
+    /// The value of each option that a component adds, by the option's name.
+    pub values: BTreeMap<String, String>,
 }
 
 impl Layer {
@@ -66,6 +69,7 @@ impl Layer {
         for name in &higher.without {
             merged.add_without(name);
         }
+        merged.values.extend(higher.values.clone());
         merged
     }
 
@@ -79,6 +83,12 @@ impl Layer {
         Layer {
             with: self.with.iter().filter(|(name, _)| !named(name)).cloned().collect(),
             without: self.without.iter().filter(|name| !named(name)).cloned().collect(),
+            values: self
+                .values
+                .iter()
+                .filter(|(name, _)| !higher.values.contains_key(*name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
         }
     }
 
@@ -90,11 +100,13 @@ impl Layer {
             None => format!("--with {name}"),
         });
         let without = self.without.iter().map(|name| format!("--without {name}"));
-        with.chain(without).collect()
+        let values = self.values.iter().map(|(name, value)| format!("--{name} {value}"));
+        with.chain(without).chain(values).collect()
     }
 
-    /// The layer as plain data: the form that hooks receive and that the
-    /// saved options file holds.
+    /// The layer as plain data, the form that hooks receive and that the
+    /// saved options file holds: a record with `with`, `without`, and one
+    /// field for each option that a component adds, named as the option is.
     pub fn to_data(&self) -> Data {
         let with: Vec<Data> = self
             .with
@@ -104,7 +116,11 @@ impl Layer {
                 None => json!({ "name": name }),
             })
             .collect();
-        json!({ "with": with, "without": self.without })
+        let mut data = json!({ "with": with, "without": self.without });
+        for (name, value) in &self.values {
+            data[name] = json!(value);
+        }
+        data
     }
 
     /// Reads a layer from the form that `to_data` gives. `None` when `data`
@@ -128,7 +144,9 @@ impl Layer {
                         layer.add_without(name.as_str()?);
                     }
                 }
-                _ => return None,
+                _ => {
+                    layer.values.insert(key.clone(), value.as_str()?.to_string());
+                }
             }
         }
         Some(layer)
@@ -154,4 +172,92 @@ impl Layer {
         std::fs::write(file, format!("{:#}\n", self.to_data()))
             .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
+}
+
+/// The names of the options that berth itself has, or will have. A component
+/// cannot add an option with one of these names.
+const CORE: &[&str] = &[
+    "root", "help", "with", "without", "wait", "timeout", "memory-limit", "json", "tail", "follow",
+];
+
+/// An option that a component adds to the command line of `up`, given as
+/// `--NAME VALUE` and saved with the instance's other options.
+///
+/// In a description, an option specification is a record:
+///
+/// - `name`, text, required: the option without its dashes. Lowercase
+///   letters, digits, and hyphens, starting with a letter.
+/// - `value`, text: what `--help` calls the value. `VALUE` when absent.
+/// - `default`, text: the value when no layer gives the option. When absent,
+///   the options have no field for an option that no layer gives.
+/// - `help`, text: one line for `--help`.
+#[derive(Clone)]
+pub(crate) struct Spec {
+    pub name: String,
+    pub value: String,
+    pub default: Option<String>,
+    pub help: Option<String>,
+}
+
+impl Spec {
+    /// Reads the `options` field of the component `component`. An error
+    /// names the component and the field.
+    pub fn list(component: &str, field: &Data) -> Result<Vec<Spec>, Error> {
+        let fail = |problem: String| {
+            Err(Error::new(format!("component {component}: the field \"options\": {problem}")))
+        };
+        let mut specs: Vec<Spec> = Vec::new();
+        for record in field.as_array().into_iter().flatten() {
+            let Some(Data::String(name)) = record.get("name") else {
+                return fail(format!("the option specification {record} has no \"name\" that is text"));
+            };
+            let mut spec =
+                Spec { name: name.clone(), value: "VALUE".to_string(), default: None, help: None };
+            for (key, value) in record.as_object().into_iter().flatten() {
+                let Data::String(text) = value else {
+                    return fail(format!("\"{key}\" of the option \"{name}\" must be text, and it is {value}"));
+                };
+                match key.as_str() {
+                    "name" => {}
+                    "value" => spec.value = text.clone(),
+                    "default" => spec.default = Some(text.clone()),
+                    "help" => spec.help = Some(text.clone()),
+                    _ => {
+                        return fail(format!(
+                            "the option \"{name}\" has the unknown field \"{key}\" (the fields are: \
+                             name, value, default, help)"
+                        ));
+                    }
+                }
+            }
+            let mut letters = name.chars();
+            let well_formed = letters.next().is_some_and(|first| first.is_ascii_lowercase())
+                && letters.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !well_formed {
+                return fail(format!(
+                    "the option name \"{name}\" must be lowercase letters, digits, and hyphens, \
+                     and start with a letter"
+                ));
+            }
+            if CORE.contains(&name.as_str()) {
+                return fail(format!("berth has an option --{name} of its own"));
+            }
+            if specs.iter().any(|earlier| &earlier.name == name) {
+                return fail(format!("two options have the name \"{name}\""));
+            }
+            specs.push(spec);
+        }
+        Ok(specs)
+    }
+}
+
+/// The layer of the defaults that `specs` declare.
+pub(crate) fn declared(specs: &[&Spec]) -> Layer {
+    let mut layer = Layer::default();
+    for spec in specs {
+        if let Some(default) = &spec.default {
+            layer.values.insert(spec.name.clone(), default.clone());
+        }
+    }
+    layer
 }

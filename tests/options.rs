@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use berth::containment::{Containment, Member, MemoryCoverage, Start};
-use berth::{Data, Description, Error, Helpers, Invocation};
+use berth::{Data, Description, Error, Invocation};
 use serde_json::json;
 
 /// A containment with no processes.
@@ -202,4 +202,257 @@ fn up_prints_each_option_that_it_took_from_the_last_run() {
     // An option that the command line replaces is not taken from the last run.
     let output = fixture.run(&components, &["up", "--with", "mail:2", "--with", "web"]).unwrap();
     assert_eq!(output, "from the last up: --with db\nweb: started\nmail: started\ndb: started\n");
+}
+
+/// A reader component that adds the options `--edition KIND`, whose default
+/// is `oss`, and `--token KIND`, which has no default.
+fn with_options(reader: Description) -> Description {
+    reader.set(
+        "options",
+        json!([
+            {"name": "edition", "value": "KIND", "default": "oss", "help": "The edition to run"},
+            {"name": "token"},
+        ]),
+    )
+}
+
+#[test]
+fn a_component_adds_options_to_the_command_line_of_up() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend"))];
+
+    fixture.run(&components, &["up", "--edition", "ee", "--token=pro"]).unwrap();
+
+    assert_eq!(
+        fixture.options(),
+        json!({"with": [], "without": [], "edition": "ee", "token": "pro"})
+    );
+}
+
+#[test]
+fn an_option_that_is_not_given_has_its_declared_default_or_is_absent() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend"))];
+
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(fixture.options(), json!({"with": [], "without": [], "edition": "oss"}));
+}
+
+#[test]
+fn an_option_resolves_as_the_command_line_over_the_saved_value_over_the_declared_default() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend"))];
+
+    // Nothing is given or saved: the declared default.
+    let output = fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "oss");
+    assert_eq!(output, "");
+
+    // The command line, over the declared default.
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "ee");
+
+    // The saved value, over the declared default.
+    let output = fixture.run(&components, &["up", "--token", "pro"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "ee");
+    assert_eq!(output, "from the last up: --edition ee\n");
+
+    // The command line, over the saved value.
+    let output = fixture.run(&components, &["up", "--edition", "oss-next"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "oss-next");
+    assert_eq!(output, "from the last up: --token pro\n");
+
+    let output = fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(
+        fixture.options(),
+        json!({"with": [], "without": [], "edition": "oss-next", "token": "pro"})
+    );
+    assert_eq!(output, "from the last up: --edition oss-next\nfrom the last up: --token pro\n");
+}
+
+#[test]
+fn the_saved_options_hold_what_was_given_and_not_the_declared_defaults() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend")), opt_in(fixture.fake("mail"))];
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.saved(), json!({"with": [], "without": []}));
+
+    fixture.run(&components, &["up", "--token", "pro", "--with", "mail:2"]).unwrap();
+    assert_eq!(
+        fixture.saved(),
+        json!({"with": [{"name": "mail", "version": "2"}], "without": [], "token": "pro"})
+    );
+}
+
+#[test]
+fn an_on_predicate_reads_the_options_that_components_add() {
+    let fixture = Fixture::new();
+    let components = [
+        with_options(Description::named("backend")),
+        fixture.fake("db").hook("on", |_, options| Ok(json!(options["edition"] == "ee"))),
+    ];
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start db", "start db"]);
+}
+
+#[test]
+fn stop_keeps_the_saved_options() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend")), opt_in(fixture.fake("mail"))];
+
+    fixture.run(&components, &["up", "--with", "mail", "--edition", "ee"]).unwrap();
+    fixture.run(&components, &["stop"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start mail", "start mail"]);
+    assert_eq!(fixture.options()["edition"], "ee");
+}
+
+#[test]
+fn an_up_that_fails_before_it_starts_anything_saves_nothing() {
+    let fixture = Fixture::new();
+    let components = [
+        with_options(fixture.reader("backend")),
+        Description::named("broken").set("on_by_default", json!(false)).hook("configure", |_, _| {
+            Err(Error::new("the token is not set"))
+        }),
+    ];
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+
+    let error = fixture.run(&components, &["up", "--edition", "oss", "--with", "broken"]).unwrap_err();
+    assert_eq!(error.to_string(), "the token is not set");
+
+    assert_eq!(fixture.saved(), json!({"with": [], "without": [], "edition": "ee"}));
+}
+
+#[test]
+fn an_option_for_one_run_is_not_saved() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let components = [with_options(fixture.reader("backend"))];
+
+    // The saved options hold the lists and the options that components add,
+    // and nothing else.
+    fixture.run(&components, &["--root", other.root().to_str().unwrap(), "up", "--edition", "ee"]).unwrap();
+    assert_eq!(other.saved(), json!({"with": [], "without": [], "edition": "ee"}));
+
+    // The next run is in the worktree it is given, with no options.
+    let output = fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(output, "");
+    assert_eq!(fixture.saved(), json!({"with": [], "without": []}));
+}
+
+#[test]
+fn there_is_no_remove_option_and_no_with_none() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web"), opt_in(fixture.fake("mail"))];
+    fixture.run(&components, &["up", "--with", "mail"]).unwrap();
+
+    let error = fixture.run(&components, &["up", "--remove", "mail"]).unwrap_err().to_string();
+    assert_eq!(error, "invalid option '--remove' (see berth --help)");
+
+    // `none` is a name like any other.
+    let error = fixture.run(&components, &["up", "--with", "none"]).unwrap_err().to_string();
+    assert_eq!(error, "--with: no component has the name \"none\" (the components are: web, mail)");
+    assert_eq!(fixture.saved(), json!({"with": [{"name": "mail"}], "without": []}));
+}
+
+#[test]
+fn an_option_that_no_component_adds_is_an_error() {
+    let fixture = Fixture::new();
+    let components = [with_options(fixture.reader("backend"))];
+
+    let error = fixture.run(&components, &["up", "--edtion", "ee"]).unwrap_err().to_string();
+    assert_eq!(error, "invalid option '--edtion' (see berth --help)");
+
+    let error = fixture.run(&components, &["up", "--edition"]).unwrap_err().to_string();
+    assert_eq!(error, "missing argument for option '--edition' (see berth --help)");
+
+    // The options that components add are options of up only.
+    for args in [["stop", "--edition", "ee"], ["status", "--edition", "ee"], ["--edition", "ee", "up"]] {
+        let error = fixture.run(&components, &args).unwrap_err().to_string();
+        assert_eq!(error, "invalid option '--edition' (see berth --help)");
+    }
+    assert!(!fixture.root().join(".berth").exists());
+}
+
+#[test]
+fn an_option_specification_that_breaks_the_contract_is_an_error_that_names_the_component_and_the_field() {
+    let fixture = Fixture::new();
+    for (options, problem) in [
+        (json!("edition"), "must be a list of option specifications"),
+        (json!(["edition"]), "must be a list of option specifications"),
+        (json!([{"value": "KIND"}]), "has no \"name\""),
+        (json!([{"name": 7}]), "has no \"name\""),
+        (json!([{"name": "edition", "default": true}]), "\"default\" of the option \"edition\" must be text"),
+        (json!([{"name": "edition", "defualt": "oss"}]), "unknown field \"defualt\""),
+        (json!([{"name": "Edition"}]), "the option name \"Edition\""),
+        (json!([{"name": "-edition"}]), "the option name \"-edition\""),
+        (json!([{"name": ""}]), "the option name \"\""),
+        (json!([{"name": "with"}]), "berth has an option --with of its own"),
+        (json!([{"name": "timeout"}]), "berth has an option --timeout of its own"),
+        (json!([{"name": "edition"}, {"name": "edition"}]), "two options have the name \"edition\""),
+    ] {
+        let components = [fixture.fake("backend").set("options", options.clone())];
+        let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+        assert!(error.contains("component backend") && error.contains("\"options\""), "{error}");
+        assert!(error.contains(problem), "for {options}: {error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn two_components_that_add_one_option_are_an_error_that_names_both() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("backend").set("options", json!([{"name": "edition"}])),
+        fixture.fake("frontend").set("options", json!([{"name": "edition"}])),
+    ];
+
+    // The check comes before the command line is read.
+    let error = fixture.run(&components, &["up", "--edition", "ee"]).unwrap_err().to_string();
+
+    assert_eq!(
+        error,
+        "component frontend: the field \"options\": the component backend already adds the option --edition"
+    );
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn saved_options_that_cannot_be_read_are_an_error_that_names_the_file() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web")];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+    let file = fixture.root().join(".berth/options.json");
+
+    for text in ["{\"with\": [", "{\"with\": \"mail\"}", "[]"] {
+        std::fs::write(&file, text).unwrap();
+        let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+        assert!(error.contains(file.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn the_saved_options_and_the_saved_state_are_both_json() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web"), opt_in(fixture.fake("mail"))];
+
+    fixture.run(&components, &["up", "--with", "mail"]).unwrap();
+
+    for file in ["options.json", "state.json"] {
+        let text = std::fs::read_to_string(fixture.root().join(".berth").join(file)).unwrap();
+        let data: Data = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(data.is_object(), "{file}: {text}");
+    }
 }
