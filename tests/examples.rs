@@ -1,7 +1,9 @@
-//! The files of `examples/`, loaded as a user directory. Every Lua file there
-//! must load, so that an example that stops being valid fails here. The
-//! tests run the examples with a containment and a container program that
-//! start nothing, and one test starts the process of `ticker.lua` for real.
+//! The files of `examples/`: `examples/repository` loaded as a worktree with
+//! its `berth.toml`, and `examples/user` loaded as the user directory with
+//! its projects. Every Lua file there must load, so that an example that
+//! stops being valid fails here. The tests run the examples with a
+//! containment and a container program that start nothing, and one test
+//! starts the process of `ticker.lua` for real.
 
 mod common;
 
@@ -20,18 +22,58 @@ fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
 }
 
-/// The names of the Lua files of `examples/`.
-fn lua_files() -> BTreeSet<String> {
-    std::fs::read_dir(examples())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".lua"))
-        .collect()
+/// Every file below the directory `dir`.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => files.extend(files_below(&path)),
+            false => files.push(path),
+        }
+    }
+    files
 }
 
-/// The config file of `examples/`.
-fn config() -> toml::Table {
-    std::fs::read_to_string(examples().join("config.toml")).unwrap().parse().unwrap()
+/// The Lua files of `examples/`.
+fn lua_files() -> BTreeSet<PathBuf> {
+    files_below(&examples()).into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "lua")).collect()
+}
+
+/// The config files of `examples/`: the repository's, the global one of the
+/// user directory, and that of each project.
+fn config_files() -> BTreeSet<PathBuf> {
+    files_below(&examples()).into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "toml")).collect()
+}
+
+fn table(config_file: &Path) -> toml::Table {
+    std::fs::read_to_string(config_file).unwrap().parse().unwrap()
+}
+
+/// The global config file of the example user directory.
+fn user_config() -> toml::Table {
+    table(&examples().join("user/config.toml"))
+}
+
+/// Copies the directory `from`, with everything below it, to `to`.
+fn copy_dir(from: &Path, to: &Path) {
+    for file in files_below(from) {
+        let target = to.join(file.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &target).unwrap();
+    }
+}
+
+/// Runs git in `dir`, without the configuration of the machine.
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// A containment that starts nothing: it records each command, and lists a
@@ -111,11 +153,12 @@ impl Runner for FakeDocker {
     }
 }
 
-/// A temporary worktree, and a temporary configuration home whose user
-/// directory holds a copy of every file of `examples/`.
+/// A temporary home whose user directory, `.config/berth`, is a copy of
+/// `examples/user`, and a worktree in that home.
 struct Fixture {
-    worktree: tempfile::TempDir,
-    config_home: tempfile::TempDir,
+    home: tempfile::TempDir,
+    /// The worktree's root, as a path from the home.
+    worktree: &'static str,
     containment: Recording,
     docker: FakeDocker,
     /// Ports that something listens on. Every other port is free.
@@ -123,54 +166,76 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A fixture whose worktree is `~/work/app`: a copy of
+    /// `examples/repository` in a git repository whose remote `origin` has
+    /// the URL `remote`.
+    fn cloned_from(remote: &str) -> Fixture {
+        let fixture = Fixture::at("work/app");
+        copy_dir(&examples().join("repository"), &fixture.root());
+        git(&fixture.root(), &["init", "--quiet"]);
+        git(&fixture.root(), &["remote", "add", "origin", remote]);
+        fixture
+    }
+
+    /// A fixture whose worktree is a clone of the repository that the
+    /// example project `app` names, by the ssh form of the URL.
     fn new() -> Fixture {
+        Fixture::cloned_from("git@github.com:example/app.git")
+    }
+
+    /// A fixture whose worktree is the empty directory `worktree` of the
+    /// home, which is not a git repository.
+    fn at(worktree: &'static str) -> Fixture {
         let fixture = Fixture {
-            worktree: tempfile::tempdir().unwrap(),
-            config_home: tempfile::tempdir().unwrap(),
+            home: tempfile::tempdir().unwrap(),
+            worktree,
             containment: Recording::default(),
             docker: FakeDocker::default(),
             taken: RefCell::default(),
         };
-        std::fs::create_dir(fixture.user_dir()).unwrap();
-        for entry in std::fs::read_dir(examples()).unwrap() {
-            let file = entry.unwrap();
-            std::fs::copy(file.path(), fixture.user_dir().join(file.file_name())).unwrap();
-        }
+        std::fs::create_dir_all(fixture.root()).unwrap();
+        copy_dir(&examples().join("user"), &fixture.user_dir());
         fixture
     }
 
-    /// A fixture whose config file names the mapper file `mapper` in place
-    /// of the one that the config file of `examples/` names.
+    /// A fixture whose global config file names the mapper file `mapper` in
+    /// place of the one that the example names.
     fn with_mapper(mapper: &str) -> Fixture {
         let fixture = Fixture::new();
-        let named = config()["port_mapper"].as_str().unwrap().to_string();
+        let named = user_config()["port_mapper"].as_str().unwrap().to_string();
         let file = fixture.user_dir().join("config.toml");
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, text.replace(&format!("\"{named}\""), &format!("\"{mapper}\""))).unwrap();
         fixture
     }
 
+    /// The canonical path of the home.
+    fn home(&self) -> PathBuf {
+        self.home.path().canonicalize().unwrap()
+    }
+
     fn user_dir(&self) -> PathBuf {
-        self.config_home.path().join("berth")
+        self.home().join(".config/berth")
     }
 
     fn root(&self) -> PathBuf {
-        self.worktree.path().canonicalize().unwrap()
+        self.home().join(self.worktree)
     }
 
-    /// Runs berth in the worktree with the examples as the user directory
-    /// and with `components` beside them. Returns what it printed with its
+    /// Runs berth in the worktree with the example user directory and with
+    /// `components` beside the examples. The invocation has the `PATH` of
+    /// the test, so that berth finds git. Returns what it printed with its
     /// result.
     fn run_beside(&self, components: &[Description], args: &[&str]) -> (String, Result<(), Error>) {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        let env = BTreeMap::from([(
-            "XDG_CONFIG_HOME".to_string(),
-            self.config_home.path().to_str().unwrap().to_string(),
-        )]);
+        let env = BTreeMap::from([
+            ("HOME".to_string(), self.home().to_str().unwrap().to_string()),
+            ("PATH".to_string(), std::env::var("PATH").unwrap()),
+        ]);
         let mut out = Vec::new();
         let result = berth::run(Invocation {
             args: &args,
-            root: Some(self.worktree.path()),
+            root: Some(&self.root()),
             components,
             env: &env,
             containment: &self.containment,
@@ -214,18 +279,30 @@ impl Fixture {
 const MAPPERS: [&str; 2] = ["ports-slots.lua", "ports-fixed.lua"];
 
 #[test]
-fn every_lua_file_of_the_examples_is_a_listed_component_file_or_a_mapper() {
-    let config = config();
-    let mut covered: BTreeSet<String> = config["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|name| name.as_str().unwrap().to_string())
-        .collect();
-    assert!(MAPPERS.contains(&config["port_mapper"].as_str().unwrap()));
-    covered.extend(MAPPERS.map(str::to_string));
+fn every_lua_file_of_the_examples_is_a_component_file_of_a_config_file_or_a_mapper() {
+    let mut covered: BTreeSet<PathBuf> = MAPPERS.iter().map(|mapper| examples().join("user").join(mapper)).collect();
+    for config_file in config_files() {
+        let config = table(&config_file);
+        let listed = config.get("components").and_then(|components| components.as_array());
+        for name in listed.into_iter().flatten() {
+            covered.insert(config_file.parent().unwrap().join(name.as_str().unwrap()));
+        }
+    }
+    assert!(MAPPERS.contains(&user_config()["port_mapper"].as_str().unwrap()));
 
     assert_eq!(covered, lua_files());
+}
+
+#[test]
+fn the_example_config_files_are_those_of_a_repository_a_user_directory_and_two_projects() {
+    let files: Vec<PathBuf> =
+        config_files().iter().map(|file| file.strip_prefix(examples()).unwrap().to_path_buf()).collect();
+
+    assert_eq!(
+        files,
+        ["repository/berth.toml", "user/config.toml", "user/projects/app/config.toml", "user/projects/site/config.toml"]
+            .map(PathBuf::from)
+    );
 }
 
 #[test]
@@ -237,8 +314,25 @@ fn the_examples_load_with_each_mapper_and_help_lists_their_components_and_option
 
         assert_eq!(
             component_lines(&help),
-            ["ticker", "web", "app-env", "cache    off unless --with cache turns it on"],
+            [
+                "web",
+                "app-env",
+                "cache    off unless --with cache turns it on",
+                "ticker   replaces that of the repository"
+            ],
             "{mapper}: {help}"
+        );
+        assert!(
+            help.contains(
+                "\n  project app, ~/.config/berth/projects/app/ticker.lua:\n    ticker   replaces that of the repository\n"
+            ),
+            "{help}"
+        );
+        assert!(
+            help.ends_with(
+                "\nProjects in ~/.config/berth/projects:\n  app   applies to this worktree\n  site  does not apply to this worktree\n"
+            ),
+            "{help}"
         );
         assert!(help.contains("\n  --web-dir DIR  Serve the directory DIR of the worktree (default: .) [web]\n"), "{help}");
         assert_eq!(help.contains("\n  --slot N "), mapper == "ports-slots.lua", "{mapper}: {help}");
@@ -249,14 +343,17 @@ fn the_examples_load_with_each_mapper_and_help_lists_their_components_and_option
 fn up_starts_the_processes_of_the_examples_and_writes_the_environment() {
     let fixture = Fixture::new();
 
-    let out = fixture.run(&["up", "--web-dir", "public"]);
+    let out = fixture.run(&["up"]);
 
-    let config_file = fixture.user_dir().join("config.toml");
-    assert!(out.starts_with(&format!("from {}: --memory-limit 2G\n", config_file.display())), "{out}");
-    assert!(out.ends_with("\nticker: started\nweb: started\n"), "{out}");
+    // The project's default wins over the global config file's, and the
+    // project's component "ticker" replaces the repository's.
+    let defaults = "from ~/.config/berth/projects/app/config.toml: --memory-limit 4G\n\
+                    from ~/work/app/berth.toml: --web-dir public\n";
+    assert!(out.starts_with(defaults), "{out}");
+    assert!(out.ends_with("\nweb: started\nticker: started\n"), "{out}");
     assert_eq!(
         fixture.containment.command_of("ticker"),
-        ["sh", "-c", "while true; do date; sleep 1; done"]
+        ["sh", "-c", "while true; do date; sleep 10; done"]
     );
     let port = fixture.port("web", "http")["port"].as_u64().unwrap().to_string();
     let directory = fixture.root().join("public");
@@ -273,6 +370,74 @@ fn up_starts_the_processes_of_the_examples_and_writes_the_environment() {
     assert!(environment.contains(&format!("export APP_URL='http://127.0.0.1:{port}'\n")), "{environment}");
     let status = fixture.run(&["status"]);
     assert!(status.contains(&format!("\n  url: http://127.0.0.1:{port}/\n")), "{status}");
+    assert!(
+        status.contains(
+            "\nlayer repository: ~/work/app/berth.toml\n\
+             layer user: ~/.config/berth/config.toml\n\
+             layer project app: ~/.config/berth/projects/app/config.toml\n"
+        ),
+        "{status}"
+    );
+}
+
+#[test]
+fn the_example_repository_alone_starts_its_own_components() {
+    let fixture = Fixture::new();
+    std::fs::remove_dir_all(fixture.user_dir()).unwrap();
+
+    let out = fixture.run(&["up"]);
+
+    assert_eq!(out, "from ~/work/app/berth.toml: --web-dir public\nticker: started\nweb: started\n");
+    assert_eq!(
+        fixture.containment.command_of("ticker"),
+        ["sh", "-c", "while true; do date; sleep 1; done"]
+    );
+}
+
+#[test]
+fn the_app_project_does_not_apply_to_a_clone_of_another_repository() {
+    let fixture = Fixture::cloned_from("git@github.com:example/other.git");
+
+    let out = fixture.run(&["up"]);
+
+    let defaults = "from ~/.config/berth/config.toml: --memory-limit 2G\n\
+                    from ~/work/app/berth.toml: --web-dir public\n";
+    assert!(out.starts_with(defaults), "{out}");
+    assert!(out.ends_with("\nticker: started\nweb: started\n"), "{out}");
+    let help = fixture.run(&["--help"]);
+    assert!(help.contains("\n  app   does not apply to this worktree\n"), "{help}");
+}
+
+#[test]
+fn the_site_project_applies_to_each_worktree_that_its_paths_match_and_starts_the_preview() {
+    for worktree in ["work/site", "work/site-redesign"] {
+        let fixture = Fixture::at(worktree);
+
+        let out = fixture.run(&["up"]);
+
+        assert!(out.starts_with("from ~/.config/berth/config.toml: --memory-limit 2G\n"), "{worktree}: {out}");
+        assert!(out.ends_with("\npreview: started\n"), "{worktree}: {out}");
+        let port = fixture.port("preview", "http")["port"].as_u64().unwrap().to_string();
+        assert_eq!(
+            fixture.containment.command_of("preview"),
+            [
+                "python3", "-m", "http.server", port.as_str(),
+                "--bind", "127.0.0.1",
+                "--directory", fixture.root().to_str().unwrap(),
+            ],
+            "{worktree}"
+        );
+    }
+}
+
+#[test]
+fn no_example_project_applies_to_another_worktree_and_up_says_that_nothing_is_configured() {
+    let fixture = Fixture::at("work/site/docs");
+
+    let error = fixture.error(&["up"]);
+
+    assert!(error.starts_with("nothing is configured for this repository: "), "{error}");
+    assert!(fixture.containment.started.borrow().is_empty());
 }
 
 #[test]
@@ -301,7 +466,7 @@ fn the_cache_example_creates_a_redis_container_on_the_port_of_its_slot() {
 
     let out = fixture.run(&["up", "--with", "cache", "--slot", "3"]);
 
-    assert!(out.ends_with("cache: started\n"), "{out}");
+    assert!(out.contains("\ncache: started\n"), "{out}");
     let commands = fixture.docker.commands.borrow();
     let create = commands.iter().find(|command| command.starts_with("docker create ")).expect("no create");
     assert!(create.contains(" --publish 127.0.0.1:20310:6379 "), "{create}");
@@ -334,10 +499,7 @@ fn lua_blocks(page: &str) -> Vec<String> {
 #[test]
 fn every_lua_block_of_the_guide_is_text_of_an_example_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sources: Vec<String> = lua_files()
-        .iter()
-        .map(|name| std::fs::read_to_string(examples().join(name)).unwrap())
-        .collect();
+    let sources: Vec<String> = lua_files().iter().map(|file| std::fs::read_to_string(file).unwrap()).collect();
     let mut pages = vec![root.join("README.md")];
     pages.extend(std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path()));
     let mut blocks = 0;
@@ -450,13 +612,12 @@ impl Drop for DownOnDrop<'_> {
 
 #[test]
 fn the_ticker_example_runs_as_a_real_process_that_writes_its_log_until_stop() {
+    // The first instance of the README: a `berth.toml` that lists one file.
     let worktree = tempfile::tempdir().unwrap();
     std::fs::create_dir(worktree.path().join(".git")).unwrap();
+    std::fs::copy(examples().join("repository/berth/ticker.lua"), worktree.path().join("ticker.lua")).unwrap();
+    std::fs::write(worktree.path().join("berth.toml"), "components = [\"ticker.lua\"]\n").unwrap();
     let config_home = tempfile::tempdir().unwrap();
-    let user_dir = config_home.path().join("berth");
-    std::fs::create_dir(&user_dir).unwrap();
-    std::fs::copy(examples().join("ticker.lua"), user_dir.join("ticker.lua")).unwrap();
-    std::fs::write(user_dir.join("config.toml"), "components = [\"ticker.lua\"]\n").unwrap();
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
     let berth = |args: &[&str]| binary(worktree.path(), config_home.path(), args);
     let _guard = DownOnDrop { worktree: worktree.path(), config_home: config_home.path() };

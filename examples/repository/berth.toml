@@ -1,0 +1,15 @@
+# The config file of a repository: berth.toml at the root of the worktree. It
+# applies to everyone who runs berth in the repository. Every field is
+# optional.
+
+# The component files to load, as paths from this file's directory, in this
+# order.
+components = ["berth/ticker.lua", "berth/web.lua", "berth/app-env.lua", "berth/cache.lua"]
+
+# Options of `berth up` that apply unless a more personal config file, the
+# instance's saved options, or the command line say otherwise. One text for
+# each word.
+default_options = ["--web-dir", "public"]
+
+# The instance directory, as a path from the root of the worktree.
+instance_dir = ".berth"

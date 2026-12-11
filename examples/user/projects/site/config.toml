@@ -1,0 +1,9 @@
+# A project for a repository that carries no berth.toml: every component
+# comes from this directory.
+
+# The project matches a worktree whose root is one of these paths. `~` is
+# the home directory, and `*` matches any characters within one segment of
+# the path, so the second pattern matches ~/work/site-redesign.
+paths = ["~/work/site", "~/work/site-*"]
+
+components = ["preview.lua"]

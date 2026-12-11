@@ -1,0 +1,16 @@
+# A project: projects/app/config.toml in the user directory. It applies to
+# you in the repositories that it matches, on top of the repository's
+# berth.toml and of the global config file.
+
+# The project matches a repository that has a git remote with one of these
+# URLs. The scheme, a user name, and a trailing ".git" make no difference:
+# git@github.com:example/app.git is the same remote.
+remotes = ["https://github.com/example/app"]
+
+# The component files to load, as paths from this directory. A component
+# replaces a component of the same name from berth.toml or from the global
+# config file.
+components = ["ticker.lua"]
+
+# This project's value for an option wins over the global config file's.
+default_options = ["--memory-limit", "4G"]
