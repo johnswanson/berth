@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::component::Component;
-use crate::layers::{self, Applies, Configuration};
+use crate::layers::{self, Configuration};
+use crate::projects::Applies;
 use crate::options::Spec;
 
 /// The lines `rows`, each a term and what is said of it, after `indent`,
@@ -101,12 +102,12 @@ pub(crate) fn of_setup(
             .projects
             .iter()
             .map(|project| {
-                let said = match project.applies {
-                    Applies::Yes => "applies to this worktree",
-                    Applies::No => "does not apply to this worktree",
-                    Applies::Broken => "has a broken config file",
+                let said = match &project.applies {
+                    Applies::Yes => "applies to this worktree".to_string(),
+                    Applies::No => "does not apply to this worktree".to_string(),
+                    Applies::Broken(fault) => format!("is ignored: its config file is broken: {fault}"),
                 };
-                (project.name.clone(), said.to_string())
+                (project.name.clone(), said)
             })
             .collect();
         help += &table("  ", &rows);

@@ -286,26 +286,35 @@ fn a_path_pattern_can_start_with_the_home_and_hold_a_wildcard_within_one_segment
     }
 }
 
+/// Runs `up` in `fixture`, whose only configuration is the project `app`
+/// with a broken config file. Checks that `up` warns of the project and then
+/// fails because nothing is configured, and that `--help` loads none of the
+/// project's files. Returns the fault that the warning gives.
+fn up_with_only_an_ignored_project(fixture: &Fixture) -> String {
+    let (out, result) = fixture.run_in(&fixture.root(), &["up"]);
+    let error = result.unwrap_err().to_string();
+    assert!(error.starts_with("nothing is configured for this repository"), "{error}");
+    let help = fixture.run(&["--help"]).unwrap();
+    assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
+    let start = "warning: the project app is ignored: ~/.config/berth/projects/app/config.toml: ";
+    let fault = out.strip_prefix(start).and_then(|rest| rest.strip_suffix('\n'));
+    fault.unwrap_or_else(|| panic!("up printed {out:?}")).to_string()
+}
+
 #[test]
-fn a_project_with_neither_remotes_nor_paths_is_an_error_that_names_its_config_file() {
+fn a_project_with_neither_remotes_nor_paths_is_ignored_and_the_warning_says_why() {
     for fields in ["", "remotes = []\npaths = []\n"] {
         let fixture = Fixture::new();
         let text = format!("{fields}components = [\"web.lua\"]\n");
-        let config = fixture.in_project("app", "config.toml", &text);
+        fixture.in_project("app", "config.toml", &text);
         fixture.in_project("app", "web.lua", &process("web", ""));
 
         assert_eq!(
-            fixture.error(&["up"]),
-            format!(
-                "{}: a project needs at least one entry in the field \"remotes\" or in the field \
-                 \"paths\", to say which worktrees it applies to",
-                config.display()
-            ),
+            up_with_only_an_ignored_project(&fixture),
+            "a project needs at least one entry in the field \"remotes\" or in the field \"paths\", \
+             to say which worktrees it applies to",
             "with the fields {fields:?}"
         );
-        // The project applies to no worktree, so none of its files load.
-        let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-        assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
     }
 }
 
@@ -367,17 +376,18 @@ fn a_project_accepts_every_config_field_and_the_users_config_file_takes_no_match
 }
 
 #[test]
-fn a_path_pattern_that_is_neither_absolute_nor_starts_with_the_home_is_an_error() {
+fn a_project_with_a_path_pattern_that_is_neither_absolute_nor_starts_with_the_home_is_ignored() {
     for pattern in ["work/app", "~ada/work/app", "./app", ""] {
         let fixture = Fixture::new();
-        let config = fixture.in_project("app", "config.toml", &format!("paths = [\"{pattern}\"]\n"));
+        let root = fixture.root();
+        let config = format!("paths = [{:?}, \"{pattern}\"]\n", root.to_str().unwrap());
+        fixture.in_project("app", "config.toml", &config);
 
         assert_eq!(
-            fixture.error(&["up"]),
+            up_with_only_an_ignored_project(&fixture),
             format!(
-                "{}: the field \"paths\": the pattern \"{pattern}\" must be an absolute path, or a \
-                 path from the home directory that starts with \"~/\"",
-                config.display()
+                "the field \"paths\": the pattern \"{pattern}\" must be an absolute path, or a path \
+                 from the home directory that starts with \"~/\""
             )
         );
     }
@@ -793,10 +803,13 @@ fn git_is_run_from_the_path_of_the_invocation_and_only_when_a_project_names_a_re
     // reads.
     fixture.in_project("broken", "config.toml", "remotes = [\"https://example.com/team/app\"]\nx\n");
 
-    // The broken project fails `up`, and `--help` goes on without it.
-    fixture.error(&["up"]);
-    let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-    assert!(help.contains("\n    api\n"), "{help}");
+    // `up` runs git itself, for the instance directory, and `status` does
+    // not.
+    let status = fixture.run(&["status"]).unwrap();
+    let warning = "warning: the project broken is ignored: ~/.config/berth/projects/broken/config.toml: \
+                   TOML parse error at line 2, column 2: key with no value, expected `=`\n";
+    assert!(status.starts_with(warning), "{status}");
+    assert!(status.contains("layer project by-path: "), "{status}");
 
     assert!(!asked.exists(), "berth ran git, and no project names a remote");
 
@@ -808,27 +821,23 @@ fn git_is_run_from_the_path_of_the_invocation_and_only_when_a_project_names_a_re
 }
 
 #[test]
-fn a_remotes_entry_that_is_not_a_url_is_an_error_that_names_the_projects_config_file() {
+fn a_project_with_a_remotes_entry_that_is_not_a_url_is_ignored() {
     for entry in ["", "  ", "https://", "git@"] {
         let fixture = Fixture::in_git_repository();
         git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
-        let config = fixture.in_project(
+        fixture.in_project(
             "app",
             "config.toml",
             &format!("remotes = [\"https://example.com/team/app\", {entry:?}]\ncomponents = [\"web.lua\"]\n"),
         );
         fixture.in_project("app", "web.lua", &process("web", ""));
 
+        // The project is ignored even though its first entry names a remote
+        // of the repository.
         assert_eq!(
-            fixture.error(&["up"]),
-            format!(
-                "{}: the field \"remotes\": the entry {entry:?} is not the URL of a git remote",
-                config.display()
-            )
+            up_with_only_an_ignored_project(&fixture),
+            format!("the field \"remotes\": the entry {entry:?} is not the URL of a git remote")
         );
-        // None of the project's files load, as for any broken config file.
-        let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-        assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
     }
 }
 
@@ -862,4 +871,74 @@ fn a_deleted_root_that_is_named_by_a_relative_path_keeps_the_project_that_matche
         fixture.run_in(&fixture.home(), &["--root", root, "stop"]).1.unwrap();
         assert_eq!(fixture.calls(), ["kill web", "kill every process"], "the root {root}");
     }
+}
+
+#[test]
+fn a_project_whose_config_file_does_not_say_where_it_applies_is_ignored_with_a_warning_and_fails_no_command() {
+    for (config, fault) in [
+        (
+            "components = [\"web.lua\"]\n",
+            "a project needs at least one entry in the field \"remotes\" or in the field \"paths\", to \
+             say which worktrees it applies to",
+        ),
+        ("paths = 7\n", "the field \"paths\" must be a list of path patterns"),
+        (
+            "paths = [\"/srv/app\"]\nremotes = [\"\"]\n",
+            "the field \"remotes\": the entry \"\" is not the URL of a git remote",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+        fixture.in_user_directory("mine.lua", &process("mine", ""));
+        fixture.in_project("app", "config.toml", config);
+        fixture.in_project("app", "web.lua", "error('a file of an ignored project ran')\n");
+        let warning =
+            format!("warning: the project app is ignored: ~/.config/berth/projects/app/config.toml: {fault}\n");
+
+        assert_eq!(fixture.run(&["up"]).unwrap(), format!("{warning}mine: started\n"));
+
+        let status = fixture.run(&["status"]).unwrap();
+        assert!(status.starts_with(&warning), "{status}");
+        assert!(!status.contains("layer project"), "{status}");
+        let json = fixture.run(&["status", "--json"]).unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).expect("status --json prints only JSON");
+        let help = fixture.run(&["--help"]).unwrap();
+        assert!(
+            help.ends_with(&format!(
+                "\nProjects in ~/.config/berth/projects:\n\
+                 \x20 app  is ignored: its config file is broken: {fault}\n"
+            )),
+            "{help}"
+        );
+        assert_eq!(fixture.run(&["restart", "mine"]).unwrap(), "mine: restarted\n");
+        assert!(fixture.run(&["stop"]).unwrap().starts_with("stopped "));
+        assert!(fixture.run(&["down"]).unwrap().starts_with("removed "));
+    }
+}
+
+#[test]
+fn a_project_that_matches_and_has_a_fault_in_another_field_follows_the_rules_for_a_broken_file() {
+    let fixture = Fixture::new();
+    let config = fixture.project_here("app", "components = [\"web.lua\"]\nurls = []\n");
+    fixture.in_project("app", "web.lua", &process("web", ""));
+    let error = format!(
+        "{}: unknown field \"urls\" (the fields are: components, container_program, \
+         default_options, instance_dir, paths, port_mapper, remotes)",
+        config.display()
+    );
+
+    for command in ["up", "status"] {
+        assert_eq!(fixture.run_in(&fixture.root(), &[command]), (String::new(), Err(Error::new(error.clone()))));
+    }
+    // `stop` goes on with the project's component.
+    assert_eq!(fixture.error(&["stop"]), error);
+    assert_eq!(fixture.calls(), ["kill web", "kill every process"]);
+
+    // In a worktree that the project does not match, the file is not a
+    // fault of the configuration.
+    let other = fixture.home().join("work/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (out, result) = fixture.run_in(&other, &["status"]);
+    result.unwrap();
+    assert!(!out.contains("warning"), "{out}");
 }

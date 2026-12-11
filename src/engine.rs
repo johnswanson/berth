@@ -179,6 +179,10 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     if !subcommand.acts_on_a_deleted_root() && !root.is_dir() {
         return Err(not_a_directory(given_root.as_deref().unwrap_or(&root)));
     }
+    // `status --json` prints nothing but the JSON.
+    if subcommand == Subcommand::Up || (subcommand == Subcommand::Status && !options.json) {
+        print(invocation.out, &config.warnings(invocation.env))?;
+    }
     if let Some(error) = &config.error
         && !subcommand.goes_on_without_broken_files()
     {

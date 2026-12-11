@@ -10,7 +10,7 @@ use crate::Error;
 use crate::component::Component;
 use crate::layer::{self, ConfigLayer, Kind, Unloaded, in_file};
 use crate::mapper::UserMapper;
-use crate::projects;
+use crate::projects::{self, Applies, Project};
 
 /// The name of the repository's config file, at the root of the worktree.
 const REPOSITORY_FILE: &str = "berth.toml";
@@ -52,22 +52,6 @@ pub(crate) struct Configuration {
 pub(crate) struct Applied {
     pub kind: Kind,
     pub config_file: PathBuf,
-}
-
-/// A project of the user directory.
-pub(crate) struct Project {
-    pub name: String,
-    pub applies: Applies,
-}
-
-/// Whether a project applies to the worktree.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Applies {
-    Yes,
-    No,
-    /// The project's config file is broken, so berth cannot tell, and
-    /// treats the project as one that applies.
-    Broken,
 }
 
 /// Where a component in effect comes from.
@@ -119,6 +103,23 @@ pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
     }
 }
 
+impl Configuration {
+    /// One line for each project that is broken, and so applies to no
+    /// worktree: the project, its config file as a person reads it in the
+    /// environment `env`, and the fault.
+    pub(crate) fn warnings(&self, env: &BTreeMap<String, String>) -> String {
+        let lines = self.projects.iter().filter_map(|project| match &project.applies {
+            Applies::Broken(fault) => Some(format!(
+                "warning: the project {} is ignored: {}: {fault}\n",
+                project.name,
+                shown(&project.config_file, env)
+            )),
+            _ => None,
+        });
+        lines.collect()
+    }
+}
+
 /// The failure of `up` in the worktree at `root`, for the environment `env`,
 /// when no layer that applies defines a component. Its message names the
 /// places where configuration can go, and, when the user directory
@@ -154,8 +155,8 @@ pub(crate) fn nothing_configured(root: &Path, env: &BTreeMap<String, String>, ha
 /// the environment `env`, from the least to the most personal: the
 /// repository's file, then the file of the user directory, and then the file
 /// of each project of the user directory that matches `root`. A file that
-/// does not exist gives no layer. With them, every project of the user
-/// directory.
+/// does not exist gives no layer, and neither does a broken project. With
+/// them, every project of the user directory.
 fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> (Vec<Unloaded>, Vec<Project>) {
     let repository = root.map(|root| (root.join(REPOSITORY_FILE), Kind::Repository));
     let user_dir = user_dir(env);
@@ -164,17 +165,9 @@ fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> (Vec<Unloaded>
     let shared = shared.filter(|(file, _)| !matches!(file.try_exists(), Ok(false)));
     let mut selected: Vec<Unloaded> = shared.map(|(file, kind)| layer::read(&file, kind)).collect();
     let mut all = Vec::new();
-    for (unloaded, applies) in user_dir.iter().flat_map(|dir| projects::select(dir, root, env)) {
-        let Kind::Project(name) = &unloaded.kind else { continue };
-        let applies = match (&unloaded.config, applies) {
-            (Err(_), _) => Applies::Broken,
-            (Ok(_), true) => Applies::Yes,
-            (Ok(_), false) => Applies::No,
-        };
-        all.push(Project { name: name.clone(), applies });
-        if applies != Applies::No {
-            selected.push(unloaded);
-        }
+    for (project, unloaded) in user_dir.iter().flat_map(|dir| projects::select(dir, root, env)) {
+        all.push(project);
+        selected.extend(unloaded);
     }
     (selected, all)
 }

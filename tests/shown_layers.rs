@@ -441,31 +441,24 @@ fn help_notes_each_replacement_with_the_layer_of_what_is_replaced() {
 }
 
 #[test]
-fn help_lists_a_project_with_a_broken_config_file_and_fails_with_its_error() {
+fn help_lists_a_project_with_a_broken_config_file_with_the_fault_and_does_not_fail() {
     let fixture = with_every_kind_of_layer();
-    let broken = fixture.in_project("broken", "config.toml", "components = [\"web.lua\"]\n");
+    fixture.in_project("broken", "config.toml", "components = [\"web.lua\"]\n");
     // Not projects: a file, and a directory without a config file.
     fixture.in_user_directory("projects/notes.txt", "");
     fixture.in_project("empty", "web.lua", "");
 
-    let (help, result) = fixture.run_in(&fixture.root(), &["--help"]);
+    let help = fixture.run(&["--help"]).unwrap();
 
     assert!(
         help.ends_with(
             "\nProjects in ~/.config/berth/projects:\n\
-             \x20 broken  has a broken config file\n\
+             \x20 broken  is ignored: its config file is broken: a project needs at least one entry in \
+             the field \"remotes\" or in the field \"paths\", to say which worktrees it applies to\n\
              \x20 mine    applies to this worktree\n\
              \x20 other   does not apply to this worktree\n"
         ),
         "{help}"
-    );
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        format!(
-            "{}: a project needs at least one entry in the field \"remotes\" or in the field \"paths\", \
-             to say which worktrees it applies to",
-            broken.display()
-        )
     );
 }
 

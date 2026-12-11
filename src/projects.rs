@@ -15,23 +15,41 @@ pub(crate) const PROJECT_FILE: &str = "config.toml";
 /// The name of the directory of the projects, within the user directory.
 pub(crate) const PROJECTS_DIR: &str = "projects";
 
-/// The config file of each project of the user directory `user_dir`, in the
-/// order of the projects' names, with whether the project applies to the
-/// worktree at `root`, which is canonical, for the environment `env`. An
-/// entry of `projects` that is not a directory with a config file is not a
-/// project.
+/// A project of the user directory.
+pub(crate) struct Project {
+    pub name: String,
+    pub config_file: PathBuf,
+    pub applies: Applies,
+}
+
+/// Whether a project applies to the worktree.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Applies {
+    Yes,
+    No,
+    /// The project's config file does not say which worktrees the project
+    /// applies to, for the reason that the error gives, so the project
+    /// applies to none. The message is one line, and does not name the file.
+    Broken(Error),
+}
+
+/// Every project of the user directory `user_dir`, in the order of the
+/// projects' names, with whether it applies to the worktree at `root`, which
+/// is canonical, for the environment `env`. A project that applies comes
+/// with its config file as it was read. An entry of `projects` that is not a
+/// directory with a config file is not a project.
 ///
 /// A project applies when one of its path patterns matches `root`, or when
 /// one of its remotes is a remote of the git repository that holds `root`,
-/// by the normal forms of the two URLs. A
-/// project whose config file is broken applies to every worktree.
+/// by the normal forms of the two URLs. A project is broken when its config
+/// file cannot be read, is not TOML, or has a fault in its match fields.
 ///
 /// git is run, with `env`, only when a project names a remote.
 pub(crate) fn select(
     user_dir: &Path,
     root: Option<&Path>,
     env: &BTreeMap<String, String>,
-) -> Vec<(Unloaded, bool)> {
+) -> Vec<(Project, Option<Unloaded>)> {
     // The root is canonical, so the home must be too.
     let home = env.get("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
     let home = home.map(|home| home.canonicalize().unwrap_or(home));
@@ -51,10 +69,25 @@ pub(crate) fn select(
     let mut selected = Vec::new();
     for config_file in config_files {
         let name = config_file.parent().and_then(Path::file_name).unwrap_or_default();
-        let mut unloaded = layer::read(&config_file, Kind::Project(name.to_string_lossy().into_owned()));
-        unloaded.config = unloaded.config.and_then(check);
-        let applies = match &unloaded.config {
-            Ok(config) => root.is_some_and(|root| {
+        let name = name.to_string_lossy().into_owned();
+        let mut unloaded = layer::read(&config_file, Kind::Project(name.clone()));
+        let checked = match &mut unloaded.config {
+            Ok(config) => check(config),
+            Err(failure) => Err(failure.clone()),
+        };
+        let applies = match (checked, &unloaded.config) {
+            (Err(fault), _) => {
+                // A fault of the TOML has several lines: the first says
+                // where it is, and the last says what it is.
+                let fault = fault.to_string();
+                let mut lines = fault.lines();
+                let first = lines.next().unwrap_or_default();
+                Applies::Broken(Error::new(match lines.next_back() {
+                    Some(last) => format!("{first}: {last}"),
+                    None => first.to_string(),
+                }))
+            }
+            (Ok(()), Ok(config)) if root.is_some_and(|root| {
                 config.paths.iter().any(|pattern| pattern_matches(pattern, home.as_deref(), root))
                     || (!config.remotes.is_empty() && {
                         let remotes = remotes.get_or_insert_with(|| {
@@ -64,18 +97,17 @@ pub(crate) fn select(
                         let mut named = config.remotes.iter().filter_map(|url| remotes::normalize(url));
                         named.any(|url| remotes.contains(&url))
                     })
-            }),
-            // The error of a broken config file must be seen, and berth
-            // cannot tell which worktrees the project is for.
-            Err(_) => true,
+            }) => Applies::Yes,
+            _ => Applies::No,
         };
-        selected.push((unloaded, applies));
+        let unloaded = (applies == Applies::Yes).then_some(unloaded);
+        selected.push((Project { name, config_file, applies }, unloaded));
     }
     selected
 }
 
 /// Checks the match fields of the record `config` of a project.
-fn check(mut config: Config) -> Result<Config, Error> {
+fn check(config: &mut Config) -> Result<(), Error> {
     if let Some(fault) = config.match_fault.take() {
         return Err(fault);
     }
@@ -100,7 +132,7 @@ fn check(mut config: Config) -> Result<Config, Error> {
             )));
         }
     }
-    Ok(config)
+    Ok(())
 }
 
 /// The rest of the path pattern `pattern` after its leading `~`, when it has
