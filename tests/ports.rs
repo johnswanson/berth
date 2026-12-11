@@ -169,18 +169,19 @@ impl Fixture {
             !self.taken.borrow().contains(&port) && free.as_ref().is_none_or(|free| free.contains(&port))
         };
         let mut out = Vec::new();
-        berth::run_with_ports(
-            Invocation {
-                args: &args,
-                root: Some(self.worktree.path()),
-                components,
-                env: &env,
-                containment: &NoProcesses,
-                out: &mut out,
+        berth::run(Invocation {
+            args: &args,
+            root: Some(self.worktree.path()),
+            components,
+            env: &env,
+            containment: &NoProcesses,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&NoWaits),
+                port_is_free: Some(&is_free),
+                ..Default::default()
             },
-            &NoWaits,
-            &is_free,
-        )?;
+        })?;
         Ok(String::from_utf8(out).unwrap())
     }
 

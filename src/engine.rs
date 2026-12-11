@@ -57,6 +57,23 @@ pub struct Invocation<'a> {
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
     pub out: &'a mut dyn Write,
+    /// The other parts of the machine that the command uses.
+    pub machine: Machine<'a>,
+}
+
+/// The parts of the machine that a command uses beside containment. Each is
+/// the machine's own when absent, and a test gives another in its place.
+#[derive(Clone, Copy, Default)]
+pub struct Machine<'a> {
+    /// Measures and spends the time of a readiness wait, and says which day
+    /// it is.
+    pub clock: Option<&'a dyn Clock>,
+    /// Says whether a port is free: whether nothing listens on it.
+    pub port_is_free: Option<&'a dyn Fn(u16) -> bool>,
+    /// Runs each command of the container program. The command names the
+    /// program: `docker`, unless the config file's `container_program` names
+    /// another.
+    pub containers: Option<&'a dyn Runner>,
 }
 
 /// The canonical path of the worktree's root `root`. Fails when `root` is not
@@ -82,35 +99,11 @@ fn canonical_root(root: &Path, may_be_deleted: bool) -> Result<PathBuf, Error> {
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
-    run_with_clock(invocation, &SystemClock::new())
-}
-
-/// Does what [`run`] does, and measures and spends the time of a readiness
-/// wait on `clock`.
-pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
-    run_with_ports(invocation, clock, &ports::nothing_listens)
-}
-
-/// Does what [`run_with_clock`] does, and asks `port_is_free` whether a port
-/// is free: whether nothing listens on it.
-pub fn run_with_ports(
-    invocation: Invocation,
-    clock: &dyn Clock,
-    port_is_free: &dyn Fn(u16) -> bool,
-) -> Result<(), Error> {
-    let containers = container::System { env: invocation.env };
-    run_with_containers(invocation, clock, port_is_free, &containers)
-}
-
-/// Does what [`run_with_ports`] does, and runs each command of the container
-/// program through `containers`. The command names the program: `docker`,
-/// unless the config file's `container_program` names another.
-pub fn run_with_containers(
-    invocation: Invocation,
-    clock: &dyn Clock,
-    port_is_free: &dyn Fn(u16) -> bool,
-    containers: &dyn Runner,
-) -> Result<(), Error> {
+    let (system_clock, system_containers) =
+        (SystemClock::new(), container::System { env: invocation.env });
+    let clock = invocation.machine.clock.unwrap_or(&system_clock);
+    let port_is_free = invocation.machine.port_is_free.unwrap_or(&ports::nothing_listens);
+    let containers = invocation.machine.containers.unwrap_or(&system_containers);
     let mut user = crate::userdir::load(invocation.env, invocation.components);
     let checked = Component::check_all(invocation.components).and_then(|mut components| {
         // The user directory checked its components beside the caller's.

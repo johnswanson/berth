@@ -73,6 +73,7 @@ fn run_in(root: Option<&Path>, components: &[Description], args: &[&str]) -> Res
         env: &plain_env(),
         containment: &BestEffort,
         out: &mut out,
+        machine: berth::Machine::default(),
     })?;
     Ok(String::from_utf8(out).unwrap())
 }
@@ -217,6 +218,7 @@ fn the_component_runs_in_the_root_with_the_callers_environment() {
         env: &env,
         containment: &BestEffort,
         out: &mut Vec::new(),
+        machine: berth::Machine::default(),
     })
     .unwrap();
 
@@ -426,6 +428,7 @@ fn stop_stops_the_component_and_then_the_whole_instance_with_a_grace_period_of_t
         env: &BTreeMap::new(),
         containment: &containment,
         out: &mut Vec::new(),
+        machine: berth::Machine::default(),
     })
     .unwrap();
 

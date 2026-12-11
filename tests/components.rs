@@ -117,6 +117,7 @@ impl Fixture {
             env: &BTreeMap::new(),
             containment: &NoProcesses { calls: self.calls.clone() },
             out: &mut out,
+            machine: berth::Machine::default(),
         })?;
         Ok(String::from_utf8(out).unwrap())
     }

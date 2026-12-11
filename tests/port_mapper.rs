@@ -155,18 +155,19 @@ impl Fixture {
             self.config_home.path().to_str().unwrap().to_string(),
         )]);
         let mut out = Vec::new();
-        let result = berth::run_with_ports(
-            Invocation {
-                args: &args,
-                root: Some(self.worktree.path()),
-                components,
-                env: &env,
-                containment: &self.containment,
-                out: &mut out,
+        let result = berth::run(Invocation {
+            args: &args,
+            root: Some(self.worktree.path()),
+            components,
+            env: &env,
+            containment: &self.containment,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&NoWaits),
+                port_is_free: Some(&|port| !self.taken.borrow().contains(&port)),
+                ..Default::default()
             },
-            &NoWaits,
-            &|port| !self.taken.borrow().contains(&port),
-        );
+        });
         (String::from_utf8(out).unwrap(), result)
     }
 

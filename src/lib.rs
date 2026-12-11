@@ -25,7 +25,7 @@ mod worktree;
 
 pub use component::{Data, Description, Field, Hook};
 pub use cli::USAGE;
-pub use engine::{Helpers, Invocation, run, run_with_clock, run_with_containers, run_with_ports};
+pub use engine::{Helpers, Invocation, Machine, run};
 pub use error::Error;
 pub use identity::identity_for_root;
 pub use ready::Clock;

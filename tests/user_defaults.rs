@@ -132,6 +132,7 @@ impl Fixture {
             env,
             containment,
             out: &mut out,
+            machine: berth::Machine::default(),
         })?;
         Ok(String::from_utf8(out).unwrap())
     }

@@ -48,18 +48,19 @@ fn up(components: &[Description], env: &BTreeMap<String, String>) -> Result<(), 
     let worktree = tempfile::tempdir().unwrap();
     let args = ["up".to_string()];
     let mut out = Vec::new();
-    berth::run_with_ports(
-        Invocation {
-            args: &args,
-            root: Some(worktree.path()),
-            components,
-            env,
-            containment: &NoProcesses,
-            out: &mut out,
+    berth::run(Invocation {
+        args: &args,
+        root: Some(worktree.path()),
+        components,
+        env,
+        containment: &NoProcesses,
+        out: &mut out,
+        machine: berth::Machine {
+            clock: Some(&NoWaits),
+            port_is_free: Some(&|_| true),
+            ..Default::default()
         },
-        &NoWaits,
-        &|_| true,
-    )
+    })
 }
 
 /// Calls `probe` from the start hook of a Rust component, and returns what

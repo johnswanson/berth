@@ -180,18 +180,19 @@ impl Fixture {
         let mut env = common::plain_env();
         env.insert("XDG_CONFIG_HOME".to_string(), self.config_home.path().to_str().unwrap().to_string());
         let mut out = Vec::new();
-        let result = berth::run_with_ports(
-            Invocation {
-                args: &common::argv(args),
-                root: Some(self.dir.path()),
-                components,
-                env: &env,
-                containment,
-                out: &mut out,
+        let result = berth::run(Invocation {
+            args: &common::argv(args),
+            root: Some(self.dir.path()),
+            components,
+            env: &env,
+            containment,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&Machine(Instant::now())),
+                port_is_free: Some(&|_| true),
+                ..Default::default()
             },
-            &Machine(Instant::now()),
-            &|_| true,
-        );
+        });
         (String::from_utf8(out).unwrap(), result)
     }
 

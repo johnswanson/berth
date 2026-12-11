@@ -90,6 +90,7 @@ fn under_systemd_up_sets_the_limit_on_the_slice_of_the_instance_and_none_removes
             env: &env,
             containment: &Systemd,
             out: &mut out,
+            machine: berth::Machine::default(),
         })
         .unwrap();
         String::from_utf8(out).unwrap()

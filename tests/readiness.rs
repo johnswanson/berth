@@ -106,17 +106,18 @@ impl Fixture {
     fn run(&self, components: &[Description], args: &[&str]) -> Result<String, Error> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let mut out = Vec::new();
-        berth::run_with_clock(
-            Invocation {
-                args: &args,
-                root: Some(self.dir.path()),
-                components,
-                env: &BTreeMap::new(),
-                containment: &NoProcesses { calls: self.calls.clone() },
-                out: &mut out,
+        berth::run(Invocation {
+            args: &args,
+            root: Some(self.dir.path()),
+            components,
+            env: &BTreeMap::new(),
+            containment: &NoProcesses { calls: self.calls.clone() },
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(self.clock.as_ref()),
+                ..Default::default()
             },
-            self.clock.as_ref(),
-        )?;
+        })?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -351,6 +352,7 @@ fn run_waits_on_the_clock_of_the_machine() {
         env: &BTreeMap::new(),
         containment: &NoProcesses { calls: fixture.calls.clone() },
         out: &mut Vec::new(),
+        machine: berth::Machine::default(),
     })
     .unwrap();
 

@@ -47,6 +47,7 @@ impl Worktree {
             env: &plain_env(),
             containment: &BestEffort,
             out: &mut out,
+            machine: berth::Machine::default(),
         })
         .unwrap();
         String::from_utf8(out).unwrap()

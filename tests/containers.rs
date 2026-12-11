@@ -280,19 +280,19 @@ impl Fixture {
             self.config_home.path().to_str().unwrap().to_string(),
         )]);
         let mut out = Vec::new();
-        let result = berth::run_with_containers(
-            Invocation {
-                args: &args,
-                root: Some(self.worktree.path()),
-                components: &[],
-                env: &env,
-                containment: &NoProcesses,
-                out: &mut out,
+        let result = berth::run(Invocation {
+            args: &args,
+            root: Some(self.worktree.path()),
+            components: &[],
+            env: &env,
+            containment: &NoProcesses,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&self.clock),
+                port_is_free: Some(&|_| true),
+                containers: Some(&self.docker),
             },
-            &self.clock,
-            &|_| true,
-            &self.docker,
-        );
+        });
         (String::from_utf8(out).unwrap(), result)
     }
 
@@ -762,7 +762,7 @@ fn a_definition_names_the_product_of_its_end_of_life_data() {
     assert_eq!(fixture.run(&["up", "--with", "postgres"]), "postgres: started\n");
 }
 
-/// The machine's runner, which `berth::run_with_ports` uses, runs the
+/// The machine's runner, which `berth::run` uses unless it is given another, runs the
 /// container program as a process. The program here is a shell script that
 /// stands in for Docker.
 #[test]
@@ -799,18 +799,19 @@ esac
             fixture.config_home.path().to_str().unwrap().to_string(),
         )]);
         let mut out = Vec::new();
-        berth::run_with_ports(
-            Invocation {
-                args: &args,
-                root: Some(fixture.worktree.path()),
-                components: &[],
-                env: &env,
-                containment: &NoProcesses,
-                out: &mut out,
+        berth::run(Invocation {
+            args: &args,
+            root: Some(fixture.worktree.path()),
+            components: &[],
+            env: &env,
+            containment: &NoProcesses,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&fixture.clock),
+                port_is_free: Some(&|_| true),
+                ..Default::default()
             },
-            &fixture.clock,
-            &|_| true,
-        )
+        })
         .unwrap();
         String::from_utf8(out).unwrap()
     };
@@ -834,18 +835,19 @@ fn a_container_program_that_is_not_installed_is_named_in_the_error() {
         "XDG_CONFIG_HOME".to_string(),
         fixture.config_home.path().to_str().unwrap().to_string(),
     )]);
-    let result = berth::run_with_ports(
-        Invocation {
-            args: &args,
-            root: Some(fixture.worktree.path()),
-            components: &[],
-            env: &env,
-            containment: &NoProcesses,
-            out: &mut Vec::new(),
+    let result = berth::run(Invocation {
+        args: &args,
+        root: Some(fixture.worktree.path()),
+        components: &[],
+        env: &env,
+        containment: &NoProcesses,
+        out: &mut Vec::new(),
+        machine: berth::Machine {
+            clock: Some(&fixture.clock),
+            port_is_free: Some(&|_| true),
+            ..Default::default()
         },
-        &fixture.clock,
-        &|_| true,
-    );
+    });
 
     let error = result.unwrap_err().to_string();
     assert!(error.starts_with("cannot run /nonexistent/docker: "), "{error}");
@@ -1162,18 +1164,19 @@ fn a_fetch_program_that_is_not_installed_is_named_in_the_error() {
         ("XDG_CONFIG_HOME".to_string(), fixture.config_home.path().to_str().unwrap().to_string()),
         ("PATH".to_string(), empty.path().to_str().unwrap().to_string()),
     ]);
-    let result = berth::run_with_ports(
-        Invocation {
-            args: &args,
-            root: Some(fixture.worktree.path()),
-            components: &[],
-            env: &env,
-            containment: &NoProcesses,
-            out: &mut Vec::new(),
+    let result = berth::run(Invocation {
+        args: &args,
+        root: Some(fixture.worktree.path()),
+        components: &[],
+        env: &env,
+        containment: &NoProcesses,
+        out: &mut Vec::new(),
+        machine: berth::Machine {
+            clock: Some(&fixture.clock),
+            port_is_free: Some(&|_| true),
+            ..Default::default()
         },
-        &fixture.clock,
-        &|_| true,
-    );
+    });
 
     let error = result.unwrap_err().to_string();
     assert!(error.starts_with("cannot run curl: "), "{error}");

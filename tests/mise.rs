@@ -77,6 +77,7 @@ impl Fixture {
             env: &BTreeMap::new(),
             containment: &BestEffort,
             out: &mut out,
+            machine: berth::Machine::default(),
         });
         match result {
             Ok(()) => Ok(String::from_utf8(out).unwrap()),

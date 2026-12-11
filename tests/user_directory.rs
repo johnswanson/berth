@@ -127,18 +127,19 @@ impl Fixture {
     ) -> (String, Result<(), Error>) {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let mut out = Vec::new();
-        let result = berth::run_with_ports(
-            Invocation {
-                args: &args,
-                root: Some(self.worktree.path()),
-                components,
-                env,
-                containment: &self.containment,
-                out: &mut out,
+        let result = berth::run(Invocation {
+            args: &args,
+            root: Some(self.worktree.path()),
+            components,
+            env,
+            containment: &self.containment,
+            out: &mut out,
+            machine: berth::Machine {
+                clock: Some(&NoWaits),
+                port_is_free: Some(&|_| true),
+                ..Default::default()
             },
-            &NoWaits,
-            &|_| true,
-        );
+        });
         (String::from_utf8(out).unwrap(), result)
     }
 

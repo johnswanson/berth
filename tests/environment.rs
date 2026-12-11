@@ -119,6 +119,7 @@ impl Fixture {
             env: &self.env,
             containment: &self.containment,
             out: &mut out,
+            machine: berth::Machine::default(),
         })?;
         Ok(String::from_utf8(out).unwrap())
     }
@@ -562,6 +563,7 @@ fn a_real_process_of_a_lua_component_has_the_instances_environment_directory_log
             env: &fixture.env,
             containment: &BestEffort,
             out: &mut out,
+            machine: berth::Machine::default(),
         })
         .unwrap();
         String::from_utf8(out).unwrap()

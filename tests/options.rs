@@ -81,6 +81,7 @@ impl Fixture {
             env: &BTreeMap::new(),
             containment: &NoProcesses,
             out: &mut out,
+            machine: berth::Machine::default(),
         })?;
         Ok(String::from_utf8(out).unwrap())
     }

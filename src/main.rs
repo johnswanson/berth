@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         env: &env,
         containment: containment.as_ref(),
         out: &mut std::io::stdout().lock(),
+        machine: berth::Machine::default(),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
