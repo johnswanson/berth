@@ -36,8 +36,13 @@ Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
-  status  Show which components are running
+  status  Show the instance: each component's state, readiness, ports, and
+          log, and every process that stop would kill
   stop    Stop every process of the instance, and keep its files
+  down    Stop the instance and delete its directory: its saved options,
+          its ports, its logs, and its data
+  logs NAME
+          Print the end of the log of the component NAME
   restart NAME
           Stop and start the component NAME, with the options that the
           instance saved, and leave the other components as they are
@@ -50,6 +55,21 @@ Options of up, for one run:
   --wait                 Return only when every component is ready
   --timeout SECONDS      Fail when a component is not ready SECONDS after it
                          started (default 300); the component is left running
+
+Options of status:
+  --json                 Print one JSON object: "identity", "root",
+                         "instance_dir", "components" (by name, each with
+                         "state", "ready", "ports", "log", and "extra", the
+                         other fields of its status hook), "ports" (by
+                         component and label, each with "port", "source", and
+                         "in_use"), and "processes" (each with "pid" and
+                         "component"). The port of a component is at
+                         .ports.COMPONENT.LABEL.port
+
+Options of logs:
+  --tail LINES           Print the last LINES lines (default 200)
+  --follow               Go on printing what the log gains, until the
+                         component has no process
 
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the

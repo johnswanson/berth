@@ -86,7 +86,11 @@ impl From<Hook> for Field {
 ///   component without the hook is ready once it is started.
 /// - `status`, a hook from a context to a record whose `state` is `running`
 ///   or `stopped`.
-/// - `stop`, a hook from a context. Its result is ignored.
+/// - `stop`, a hook from a context. Its result is ignored. It must succeed
+///   when the component is not running.
+/// - `logs`, a hook from a context, which prints the component's log with
+///   [`Helpers::print`]. Its result is ignored. `berth logs NAME` calls it in
+///   place of printing the component's log file.
 ///
 /// The settings are a record with `root`, `instance_dir`, `identity`,
 /// `options`, and whatever configure hooks added; `unused_ports` holds the
@@ -111,9 +115,17 @@ impl From<Hook> for Field {
 /// option that a component adds, under the option's name, when the option
 /// was given or has a default. A context is a record
 /// with `settings`; `state`, what the component's start hook last returned,
-/// or null; and, for `stop`, `down`.
+/// or null; for `stop`, `down`, whether `berth down` is removing the
+/// instance, so that the component removes what it would keep for the next
+/// `up`; and, for `logs`, `logs`, a record with `tail`, how many lines of the
+/// end of the log to print, and `follow`, whether to go on printing what the
+/// log gains.
 ///
-/// The field `logs` is checked, and the engine does not act on it yet.
+/// `stop`, `down`, `status`, and `logs` run no configure hook: the settings
+/// in their contexts are the ones that the last `up` or `restart` saved,
+/// with `[secret NAME]` in place of each secret. When the instance has no
+/// saved settings, they hold only `root`, `instance_dir`, `identity`, and
+/// empty `options`, and `state` is null.
 #[derive(Clone, Default)]
 pub struct Description {
     fields: Vec<(String, Field)>,
