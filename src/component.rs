@@ -235,8 +235,10 @@ pub(crate) struct Component {
     pub before: Vec<String>,
     pub on_by_default: bool,
     pub on: Option<Hook>,
+    pub off_message: Option<String>,
     pub options: Vec<Spec>,
     pub configure: Option<Hook>,
+    pub restart_value: Option<Hook>,
     pub start: Option<Hook>,
     pub ready: Option<Hook>,
     pub status: Option<Hook>,
@@ -299,7 +301,12 @@ impl Component {
                 Some(Field::Data(Data::Bool(false)))
             ),
             on: description.hook_field("on"),
+            off_message: match description.get("off_message") {
+                Some(Field::Data(Data::String(message))) => Some(message.clone()),
+                _ => None,
+            },
             configure: description.hook_field("configure"),
+            restart_value: description.hook_field("restart_value"),
             start: description.hook_field("start"),
             ready: description.hook_field("ready"),
             status: description.hook_field("status"),

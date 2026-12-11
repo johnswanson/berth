@@ -12,6 +12,7 @@ use crate::containment::{Containment, Start};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
+use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, help, identity_for_root};
 
@@ -260,6 +261,35 @@ fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
     order(&components.iter().collect::<Vec<_>>(), OnCycle::Break)
 }
 
+/// What a run of `up` does with a component that is on.
+enum Action {
+    /// The component is running and its restart value has not changed.
+    Leave,
+    /// The component is not running.
+    Start,
+    /// The component is running and its restart value has changed.
+    Restart,
+}
+
+/// One component that is on and has a start hook, in a plan.
+struct Step<'c> {
+    component: &'c Component,
+    action: Action,
+    /// The component's restart value for the run.
+    restart_value: Data,
+}
+
+/// What a run of `up` does.
+struct Plan<'c> {
+    /// The settings that the running components were started with, as far
+    /// as the instance saved them: the settings for a stop hook.
+    prior: Data,
+    /// The components to stop, in the order of the stops.
+    stops: Vec<&'c Component>,
+    /// In the order of the starts.
+    steps: Vec<Step<'c>>,
+}
+
 struct Instance<'a> {
     root: PathBuf,
     identity: String,
@@ -272,6 +302,10 @@ struct Instance<'a> {
 impl Instance<'_> {
     fn options_file(&self) -> PathBuf {
         self.dir.join("options.json")
+    }
+
+    fn settings_file(&self) -> PathBuf {
+        self.dir.join("settings.json")
     }
 
     fn state_file(&self) -> PathBuf {
@@ -355,6 +389,73 @@ impl Instance<'_> {
         }
     }
 
+    /// The components of `components` that are on for a run with `options`.
+    fn on<'c>(&self, components: &'c [Component], options: &Layer) -> Result<Vec<&'c Component>, Error> {
+        let mut on = Vec::new();
+        for component in components {
+            if self.is_on(component, options)? {
+                on.push(component);
+            }
+        }
+        Ok(on)
+    }
+
+    /// The restart value of `component` for a run with `settings`: what the
+    /// component's hook returns, or, without the hook, the settings.
+    fn restart_value(&self, component: &Component, settings: &Data) -> Result<Data, Error> {
+        match &component.restart_value {
+            Some(hook) => self.call(hook, settings),
+            None => Ok(settings.clone()),
+        }
+    }
+
+    /// Decides what a run of `up` with `settings` does with each of
+    /// `ordered`, the components that are on, in order. Changes nothing.
+    fn plan<'c>(
+        &self,
+        ordered: &[&'c Component],
+        settings: &Data,
+        state: &State,
+    ) -> Result<Plan<'c>, Error> {
+        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
+        let with_processes = self.with_processes()?;
+        let mut steps = Vec::new();
+        let mut stops = Vec::new();
+        for component in ordered {
+            if component.start.is_none() {
+                continue;
+            }
+            let context = json!({ "settings": prior, "state": state.of(&component.name) });
+            let restart_value = self.restart_value(component, settings)?;
+            let action = if !self.is_running(component, &context, &with_processes)? {
+                Action::Start
+            } else if state.restart_value(&component.name) == Some(&restart_value) {
+                Action::Leave
+            } else {
+                stops.push(*component);
+                Action::Restart
+            };
+            steps.push(Step { component, action, restart_value });
+        }
+        stops.reverse();
+        Ok(Plan { prior, stops, steps })
+    }
+
+    /// The settings that the last `up` or `restart` saved, when one did.
+    fn prior_settings(&self) -> Result<Option<Data>, Error> {
+        state::load(&self.settings_file())
+    }
+
+    /// Writes the files that `up` and `restart` write before they stop or
+    /// start anything.
+    fn save(&self, options: &Layer, settings: &Data) -> Result<(), Error> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
+        ignore_instance_dir(&self.root)?;
+        options.save(&self.options_file())?;
+        state::save(&self.settings_file(), settings)
+    }
+
     fn up(
         &self,
         components: &[Component],
@@ -362,30 +463,21 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         options.check_names(components)?;
-        let options_file = self.options_file();
-        let last = Layer::load(&options_file)?;
-        for argument in last.kept_under(&options.layer).arguments() {
-            print(out, &format!("from the last up: {argument}\n"))?;
-        }
+        let last = Layer::load(&self.options_file())?;
+        let kept = last.kept_under(&options.layer).arguments();
         let saved = last.under(&options.layer);
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
         let resolved = declared(&specs).under(&saved);
-        let mut on: Vec<&Component> = Vec::new();
-        for component in components {
-            if self.is_on(component, &resolved)? {
-                on.push(component);
-            }
-        }
-        let ordered = order(&on, OnCycle::Fail)?;
+        let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
         let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
-        let context = json!({ "settings": settings, "state": null });
+        let mut state = State::load(&self.state_file())?;
+        let plan = self.plan(&ordered, &settings, &state)?;
 
-        let with_processes = self.with_processes()?;
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root)?;
-        saved.save(&options_file)?;
+        for argument in kept {
+            print(out, &format!("from the last up: {argument}\n"))?;
+        }
+        self.save(&saved, &settings)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -397,63 +489,86 @@ impl Instance<'_> {
         let begun = self.clock.now();
         let mut since: BTreeMap<&str, Duration> =
             ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
-        let mut started = serde_json::Map::new();
-        // A failure of a start or of a wait does not keep the state of the
-        // components that did start from being saved.
-        let outcome = self.start(
-            &ordered,
-            &context,
-            &with_processes,
-            timeout,
-            &mut started,
-            &mut since,
-            out,
-        );
-
-        let state = json!({ "components": started });
-        let state_file = self.state_file();
-        std::fs::write(&state_file, format!("{state:#}\n"))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
+        // A failure of a stop, of a start, or of a wait does not keep the
+        // state of the components that did start from being saved.
+        let outcome = self.act(&plan, &ordered, &settings, timeout, &mut state, &mut since, out);
+        state.save(&self.state_file())?;
         outcome?;
 
         if options.wait {
-            self.wait_until_ready(&ordered, timeout, &context, &started, &since)?;
+            self.wait_until_ready(&ordered, timeout, &settings, &state, &since)?;
         }
         Ok(())
     }
 
-    /// Starts each of `ordered` that has a start hook and is not running, in
-    /// order, once each component that it comes after is ready. Adds the
-    /// state of each component that it starts to `started`, and the time of
-    /// the start to `since`.
+    /// Carries out `plan`: stops what the plan stops, then starts what the
+    /// plan starts, in order, each once every component that it comes after
+    /// is ready. Records each start in `state`, and the time of the start in
+    /// `since`.
     #[allow(clippy::too_many_arguments)]
-    fn start<'c>(
+    fn act<'c>(
         &self,
+        plan: &Plan<'c>,
         ordered: &[&'c Component],
-        context: &Data,
-        with_processes: &[String],
+        settings: &Data,
         timeout: Duration,
-        started: &mut serde_json::Map<String, Data>,
+        state: &mut State,
         since: &mut BTreeMap<&'c str, Duration>,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
-        for component in ordered {
-            let Some(start) = &component.start else { continue };
-            if self.is_running(component, context, with_processes)? {
-                print(out, &format!("{}: already running\n", component.name))?;
-                continue;
-            }
+        for component in &plan.stops {
+            self.stop_one(component, &plan.prior, state)?;
+        }
+        for Step { component, action, restart_value } in &plan.steps {
+            let name = &component.name;
+            let done = match action {
+                Action::Leave => {
+                    print(out, &format!("{name}: unchanged\n"))?;
+                    continue;
+                }
+                Action::Start => "started",
+                Action::Restart => "restarted",
+            };
             let earlier: Vec<&Component> = ordered
                 .iter()
                 .copied()
                 .filter(|other| component.comes_after(other))
                 .collect();
-            self.wait_until_ready(&earlier, timeout, context, started, since)?;
-            let state = self.call(start, context)?;
-            started.insert(component.name.clone(), state);
-            since.insert(&component.name, self.clock.now());
-            print(out, &format!("{}: started\n", component.name))?;
+            self.wait_until_ready(&earlier, timeout, settings, state, since)?;
+            self.start_one(component, settings, restart_value, state)?;
+            since.insert(name, self.clock.now());
+            print(out, &format!("{name}: {done}\n"))?;
         }
+        Ok(())
+    }
+
+    /// Stops `component`, which was started with the settings `settings`:
+    /// calls its stop hook, then stops the processes that remain in its
+    /// group.
+    fn stop_one(&self, component: &Component, settings: &Data, state: &State) -> Result<(), Error> {
+        if let Some(stop) = &component.stop {
+            let context = json!({
+                "settings": settings,
+                "state": state.of(&component.name),
+                "down": false,
+            });
+            self.call(stop, &context)?;
+        }
+        self.containment.stop(&self.identity, Some(&component.name), STOP_GRACE)
+    }
+
+    /// Calls the start hook of `component`, and records the start in `state`.
+    fn start_one(
+        &self,
+        component: &Component,
+        settings: &Data,
+        restart_value: &Data,
+        state: &mut State,
+    ) -> Result<(), Error> {
+        let Some(start) = &component.start else { return Ok(()) };
+        let context = json!({ "settings": settings, "state": state.of(&component.name) });
+        let returned = self.call(start, &context)?;
+        state.started(&component.name, returned, restart_value.clone());
         Ok(())
     }
 
@@ -464,8 +579,8 @@ impl Instance<'_> {
         &self,
         components: &[&Component],
         timeout: Duration,
-        context: &Data,
-        started: &serde_json::Map<String, Data>,
+        settings: &Data,
+        state: &State,
         since: &BTreeMap<&str, Duration>,
     ) -> Result<(), Error> {
         let awaited = components
@@ -477,9 +592,7 @@ impl Instance<'_> {
             let component = components.iter().find(|component| component.name == name);
             let ready = component.and_then(|component| component.ready.as_ref());
             let ready = ready.expect("an awaited component has a ready hook");
-            let state = started.get(name).cloned().unwrap_or(Data::Null);
-            let mut context = context.clone();
-            context["state"] = state;
+            let context = json!({ "settings": settings, "state": state.of(name) });
             match self.call(ready, &context)? {
                 Data::Bool(ready) => Ok(ready),
                 other => Err(Error::new(format!(
