@@ -34,7 +34,8 @@ pub struct Start<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub cwd: &'a Path,
     /// The file that receives the process's output and errors. Its previous
-    /// content is discarded.
+    /// content is discarded, unless a process of the component is running:
+    /// then the output is added after what the file holds.
     pub log: &'a Path,
 }
 
@@ -142,7 +143,7 @@ impl Containment for BestEffort {
             Error::new(format!("cannot start {}: {reason}", start.component))
         };
         let (program, args) = start.command.split_first().ok_or_else(|| fail(&"the command is empty"))?;
-        let log = File::create(start.log)
+        let log = open_log(start)
             .map_err(|e| fail(&format!("cannot write {}: {e}", start.log.display())))?;
         let errors = log.try_clone().map_err(|e| fail(&e))?;
 
@@ -195,6 +196,18 @@ impl Containment for BestEffort {
     }
 }
 
+/// Opens the log of `start` for a new process. Every process appends, so
+/// that two processes of one component do not overwrite each other. The file
+/// starts over when no process of the component is running.
+fn open_log(start: &Start) -> std::io::Result<File> {
+    let log = File::options().create(true).append(true).open(start.log)?;
+    let members = members_of(start.identity).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if !members.iter().any(|member| member.component.as_deref() == Some(start.component)) {
+        log.set_len(0)?;
+    }
+    Ok(log)
+}
+
 /// Lists the processes of the instance `identity`, whichever implementation
 /// started them.
 fn members_of(identity: &str) -> Result<Vec<Member>, Error> {
@@ -220,8 +233,8 @@ fn members_in(identity: &str, slice: Option<&Path>) -> Result<Vec<Member>, Error
 fn stop_members(identity: &str, component: Option<&str>, grace: Duration) -> Result<(), Error> {
     let slice = systemd::slice_dir(identity);
     kill_members(identity, slice.as_deref(), component, grace)?;
-    if slice.is_some() {
-        systemd::remove_empty_units(identity, component);
+    if let Some(slice) = &slice {
+        systemd::remove_empty_units(identity, slice, component);
     }
     Ok(())
 }

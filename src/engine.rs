@@ -427,8 +427,10 @@ type Printer<'a> = dyn Fn(&str) -> Result<(), Error> + 'a;
 impl Helpers<'_> {
     /// Starts `command`, a program and its arguments, in the background as a
     /// process of the instance, in the group of the component `component`.
-    /// The process runs in the worktree's root, and its output replaces the
-    /// component's log file. Its environment is the caller's, without the
+    /// The process runs in the worktree's root. Its output goes to the
+    /// component's log file, which starts over unless a process of the
+    /// component is running. A component can have several processes at one
+    /// time. Its environment is the caller's, without the
     /// variables that the settings declare for removal, then the settings'
     /// environment, then their secret environment. Returns the process id.
     pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {

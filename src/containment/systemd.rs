@@ -1,8 +1,7 @@
 //! Kernel-enforced containment: the processes of an instance live in a
-//! systemd slice of the user's manager, one scope per component.
+//! systemd slice of the user's manager, one scope per started command.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -15,8 +14,8 @@ use super::{COMPONENT_VAR, Containment, IDENTITY_VAR, Kind, Member, MemoryCovera
 use crate::Error;
 
 /// Containment by the kernel, through the systemd manager of the user's
-/// session. Each command runs in a scope named for its component, inside a
-/// slice named for the identity. A process cannot leave its control group, so
+/// session. Each command runs in a scope of its own, named for its
+/// component, inside a slice named for the identity. A process cannot leave its control group, so
 /// no descendant can leave the instance.
 ///
 /// Needs a running systemd user session, of version 254 or newer.
@@ -87,9 +86,24 @@ fn slice_name(identity: &str) -> String {
     format!("berth-{}.slice", escape(identity))
 }
 
-/// The name of the scope that holds the processes of `component`.
-fn scope_name(identity: &str, component: &str) -> String {
-    format!("berth-{}-{}.scope", escape(identity), escape(component))
+/// The name of the scope of the command number `number` of `component`,
+/// counted from 1, among the commands of the component that run at one time.
+/// The first has the component's name alone.
+fn scope_name(identity: &str, component: &str, number: u32) -> String {
+    let (identity, component) = (escape(identity), escape(component));
+    match number {
+        1 => format!("berth-{identity}-{component}.scope"),
+        _ => format!("berth-{identity}-{component}-{number}.scope"),
+    }
+}
+
+/// The component of the scope `unit` of the instance `identity`, or `None`
+/// when the unit is not a scope of the instance.
+fn component_of_scope(identity: &str, unit: &str) -> Option<String> {
+    let rest = unit.strip_prefix(&format!("berth-{}-", escape(identity)))?.strip_suffix(".scope")?;
+    // An escaped name holds no `-`, so one separates the name from a number.
+    let name = rest.split_once('-').map_or(rest, |(name, _)| name);
+    Some(unescape(name))
 }
 
 /// Runs `systemctl --user` with `args`, and returns its standard output.
@@ -180,34 +194,42 @@ pub(super) fn slice_dir(identity: &str) -> Option<PathBuf> {
 /// Lists the processes in the slice of the instance `identity`, whose control
 /// group is at `slice`, each with the component of its scope.
 pub(super) fn slice_members(identity: &str, slice: &Path) -> Vec<Member> {
-    let scope_prefix = format!("berth-{}-", escape(identity));
     let mut members = Vec::new();
-    for entry in std::fs::read_dir(slice).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let component = name
-            .strip_prefix(&scope_prefix)
-            .and_then(|rest| rest.strip_suffix(".scope"))
-            .map(unescape);
-        for pid in processes_under(&entry.path()) {
+    for (name, dir) in directories_in(slice) {
+        let component = component_of_scope(identity, &name);
+        for pid in processes_under(&dir) {
             members.push(Member { pid, component: component.clone() });
         }
     }
     members
 }
 
+/// The directories in `dir`, each with its name.
+fn directories_in(dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .collect()
+}
+
 /// Removes the units that the stopped processes of the instance `identity`
-/// leave behind: the scope of `component`, or the whole slice when
-/// `component` is `None`. Leaves alone a unit that still holds a process.
-/// Does nothing when systemd cannot be asked.
-pub(super) fn remove_empty_units(identity: &str, component: Option<&str>) {
-    let unit = match component {
-        Some(component) => scope_name(identity, component),
-        None => slice_name(identity),
+/// leave behind: the scopes of `component`, or the whole slice when
+/// `component` is `None`. `slice` is the control group of the slice. Leaves
+/// alone a unit that still holds a process. Does nothing when systemd cannot
+/// be asked.
+pub(super) fn remove_empty_units(identity: &str, slice: &Path, component: Option<&str>) {
+    let Some(component) = component else {
+        return remove_if_empty(&slice_name(identity));
     };
-    remove_if_empty(&unit);
+    // The first scope can outlast its control group for a moment.
+    let mut scopes = vec![scope_name(identity, component, 1)];
+    for (name, _) in directories_in(slice) {
+        if component_of_scope(identity, &name).as_deref() == Some(component) && !scopes.contains(&name) {
+            scopes.push(name);
+        }
+    }
+    scopes.iter().for_each(|scope| remove_if_empty(scope));
 }
 
 fn remove_if_empty(unit: &str) {
@@ -216,10 +238,14 @@ fn remove_if_empty(unit: &str) {
     }
 }
 
-/// Asks systemd to create the scope `scope` in `slice` around the process
-/// `pid`, and returns once the process is in the scope.
-fn move_into_scope(pid: u32, slice: &str, scope: &str) -> Result<(), Error> {
-    let create = || run(Command::new("busctl").args([
+/// The most commands of one component that can run at one time.
+const MOST_SCOPES: u32 = 64;
+
+/// Asks systemd to create a scope in `slice` around the process `pid`, and
+/// returns once the process is in the scope. The scope is the first of the
+/// scopes of `component` that holds no process.
+fn move_into_scope(pid: u32, slice: &str, identity: &str, component: &str) -> Result<(), Error> {
+    let create = |scope: &str| run(Command::new("busctl").args([
         "--user",
         "call",
         "org.freedesktop.systemd1",
@@ -244,12 +270,26 @@ fn move_into_scope(pid: u32, slice: &str, scope: &str) -> Result<(), Error> {
         "inactive-or-failed",
         "0",
     ]));
-    if create().is_err() {
+    let holds_a_process =
+        |scope: &str| cgroup_dir(scope).is_some_and(|dir| !processes_under(&dir).is_empty());
+    let mut number = 1;
+    let scope = loop {
+        let scope = scope_name(identity, component, number);
+        if create(&scope).is_ok() {
+            break scope;
+        }
+        if holds_a_process(&scope) && number < MOST_SCOPES {
+            // Another command of the component runs in this scope.
+            number += 1;
+            continue;
+        }
         // A scope whose processes are gone can outlast them for a moment,
         // and holds the name meanwhile.
-        remove_if_empty(scope);
-        create()?;
-    }
+        remove_if_empty(&scope);
+        create(&scope)?;
+        break scope;
+    };
+    let scope = scope.as_str();
     // The call returns when systemd has queued the job, which is before the
     // process moves.
     let expected = format!("/{slice}/{scope}");
@@ -273,11 +313,10 @@ impl Containment for Systemd {
         };
         let (program, args) =
             start.command.split_first().ok_or_else(|| fail(&"the command is empty"))?;
-        let log = File::create(start.log)
+        let log = super::open_log(start)
             .map_err(|e| fail(&format!("cannot write {}: {e}", start.log.display())))?;
         let errors = log.try_clone().map_err(|e| fail(&e))?;
         let slice = slice_name(start.identity);
-        let scope = scope_name(start.identity, start.component);
 
         let _one_at_the_gate =
             ONE_AT_THE_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -343,7 +382,7 @@ impl Containment for Systemd {
                     // No process was created.
                     return Ok(());
                 }
-                let moved = move_into_scope(u32::from_ne_bytes(pid), &slice, &scope);
+                let moved = move_into_scope(u32::from_ne_bytes(pid), &slice, start.identity, start.component);
                 // The answer is written in both cases. To close the gate is
                 // not enough to turn the process away. The process sees the
                 // closing only once no process that another thread created

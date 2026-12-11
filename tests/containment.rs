@@ -69,6 +69,7 @@ for_each_implementation! {
     stop_asks_first_so_a_well_behaved_process_shuts_down_cleanly,
     stop_forces_a_process_that_ignores_the_request_once_the_grace_period_ends,
     one_component_can_be_stopped_alone,
+    a_component_can_start_a_second_process_and_the_log_keeps_the_output_of_the_first,
     stop_succeeds_when_nothing_is_running,
 }
 
@@ -284,6 +285,38 @@ fn one_component_can_be_stopped_alone(containment: Implementation) {
     assert_eq!(instance.member_pids(), vec![worker]);
 }
 
+fn a_component_can_start_a_second_process_and_the_log_keeps_the_output_of_the_first(containment: Implementation) {
+    let instance = Instance::new(containment);
+    let log = instance.path("web.log");
+    let first = instance.start(
+        "web",
+        &sh("echo first; until [ -e go ]; do sleep 0.02; done; echo later; exec sleep 30"),
+    );
+    wait_for("the first process's output", || read(&log) == "first\n");
+    let worker = instance.start("worker", &sh("exec sleep 30"));
+
+    let second = instance.start("web", &sh("echo second; exec sleep 30"));
+
+    // The first process writes after the second, and overwrites nothing.
+    wait_for("the second process's output", || read(&log).ends_with("second\n"));
+    std::fs::write(instance.path("go"), "").unwrap();
+    wait_for("the later output of the first process", || read(&log).ends_with("later\n"));
+    assert_eq!(read(&log), "first\nsecond\nlater\n");
+    let mut members = containment.members(&instance.identity).unwrap();
+    members.sort_by_key(|member| member.pid);
+    let mut expected = vec![
+        Member { pid: first, component: Some("web".to_string()) },
+        Member { pid: worker, component: Some("worker".to_string()) },
+        Member { pid: second, component: Some("web".to_string()) },
+    ];
+    expected.sort_by_key(|member| member.pid);
+    assert_eq!(members, expected);
+
+    containment.stop(&instance.identity, Some("web"), GRACE).unwrap();
+
+    assert_eq!(instance.member_pids(), vec![worker]);
+}
+
 fn stop_succeeds_when_nothing_is_running(containment: Implementation) {
     let instance = Instance::new(containment);
     instance.stop(GRACE);
@@ -422,8 +455,20 @@ fn stop_leaves_no_unit_of_the_instance_behind() {
     instance.start("web", &sh("exec sleep 30"));
     assert_eq!(unit_property(&slice, "ActiveState"), "active");
 
+    instance.start("web", &sh("exec sleep 30"));
+    let scopes = || {
+        let pattern = format!("berth-{}-*.scope", instance.identity.replace('-', "\\x2d"));
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "list-units", "--all", "--plain", "--no-legend", &pattern])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().lines().count()
+    };
+    assert_eq!(scopes(), 2);
+
     instance.stop(GRACE);
 
+    assert_eq!(scopes(), 0);
     assert_eq!(unit_property(&slice, "ActiveState"), "inactive");
     assert_eq!(unit_property(&slice, "ControlGroup"), "");
 }
@@ -472,11 +517,12 @@ fn under_systemd_a_command_that_cannot_get_its_scope_never_runs() {
     let instance = Instance::new(&Systemd);
     let first = instance.start("web", &sh("exec sleep 30"));
 
-    // The scope of `web` is taken while the first command lives.
+    // systemd refuses a unit whose name is longer than 255 bytes.
+    let long = "w".repeat(300);
     let error = Systemd
         .start(&Start {
             identity: &instance.identity,
-            component: "web",
+            component: &long,
             command: &sh("echo ran > second-ran; exec sleep 30"),
             env: &instance.env,
             cwd: instance.dir.path(),
@@ -484,7 +530,7 @@ fn under_systemd_a_command_that_cannot_get_its_scope_never_runs() {
         })
         .unwrap_err();
 
-    assert!(error.to_string().starts_with("cannot start web: "), "{error}");
+    assert!(error.to_string().starts_with(&format!("cannot start {long}: ")), "{error}");
     assert_eq!(instance.member_pids(), vec![first]);
     assert!(!instance.path("second-ran").exists());
 }
@@ -518,8 +564,8 @@ fn under_systemd_starts_on_many_threads_at_once_all_return() {
             instance.start("web", &sh("exec sleep 30"));
             for round in 0..ROUNDS {
                 let (component, command) = if thread % 2 == 0 {
-                    // Fails: the scope of `web` is taken.
-                    ("web".to_string(), sh("exec sleep 30"))
+                    // Fails: systemd refuses a unit with so long a name.
+                    ("w".repeat(300), sh("exec sleep 30"))
                 } else {
                     (format!("worker{round}"), sh("true"))
                 };
