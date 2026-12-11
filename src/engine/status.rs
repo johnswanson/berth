@@ -145,27 +145,32 @@ fn shown(value: &Data) -> String {
 }
 
 /// The report of [`Instance::report`] as text, with the components in the
-/// order of `ordered`, their names.
+/// order of `ordered`, their names. A component that is off is left out
+/// unless it runs; one line stands for the components when all are left out.
 fn text_of(report: &Data, ordered: &[&str]) -> String {
     let mut text = format!(
         "instance {}\ndirectory {}\n",
         shown(&report["identity"]),
         shown(&report["instance_dir"])
     );
+    let mut listed = 0;
     for name in ordered {
         let Some(record) = report["components"].get(name) else { continue };
         let on = record["on"] == true;
         let running = RunState::said_by(record) == Some(RunState::Running);
+        if !on && !running {
+            continue;
+        }
         let state = match (running, record["ready"] == true) {
-            (false, _) if on => RunState::Stopped.name().to_string(),
-            (false, _) => "off".to_string(),
+            (false, _) => RunState::Stopped.name().to_string(),
             (true, true) => "running, ready".to_string(),
             (true, false) => match record.get("ready_error") {
                 Some(error) => format!("running, not ready: {}", shown(error)),
                 None => "running, not ready".to_string(),
             },
         };
-        let off = if on || state == "off" { "" } else { " (off: the next up stops it)" };
+        let off = if on { "" } else { " (off: the next up stops it)" };
+        listed += 1;
         text += &format!("{name}: {state}{off}\n");
         for (label, given) in record["ports"].as_object().into_iter().flatten() {
             let unused = if given["in_use"] == true { "" } else { ", not in use" };
@@ -182,6 +187,9 @@ fn text_of(report: &Data, ordered: &[&str]) -> String {
         for (field, value) in record["extra"].as_object().into_iter().flatten() {
             text += &format!("  {field}: {}\n", shown(value));
         }
+    }
+    if listed == 0 && report["components"].as_object().is_some_and(|records| !records.is_empty()) {
+        text += "every component is off\n";
     }
     let processes = report["processes"].as_array().map(Vec::as_slice).unwrap_or_default();
     if processes.is_empty() {
