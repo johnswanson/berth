@@ -160,3 +160,228 @@ fn a_listed_lua_file_defines_a_component_whose_functions_are_its_hooks() {
     let identity = berth::identity_for_root(&fixture.worktree.path().canonicalize().unwrap());
     assert_eq!(fixture.trace(), [format!("start for {identity}")]);
 }
+
+#[test]
+fn one_file_defines_several_components() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"pair.lua\"]\n");
+    fixture.write(
+        "pair.lua",
+        "return {\n\
+           { name = 'first', start = function() end },\n\
+           { name = 'second', start = function() end },\n\
+         }\n",
+    );
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "first: started\nsecond: started\n");
+}
+
+#[test]
+fn a_file_that_the_config_file_does_not_list_is_not_loaded() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"listed.lua\"]\n");
+    fixture.write("listed.lua", "return { name = 'listed', start = function() end }\n");
+    fixture.write(
+        "draft.lua",
+        &format!(
+            "{}trace('draft loaded')\nreturn {{ name = 'draft', start = function() end }}\n",
+            fixture.trace_function()
+        ),
+    );
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "listed: started\n");
+    assert_eq!(fixture.trace(), [] as [&str; 0]);
+}
+
+#[test]
+fn an_unknown_field_of_the_config_file_is_an_error() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.toml", "componets = [\"greeter.lua\"]\n");
+    fixture.write("greeter.lua", "return { name = 'greeter', start = function() end }\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: unknown field \"componets\" (the fields are: components)", config.display())
+    );
+}
+
+#[test]
+fn a_components_field_that_is_not_a_list_of_file_names_is_an_error() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.toml", "components = \"greeter.lua\"\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: the field \"components\" must be a list of file names", config.display())
+    );
+}
+
+#[test]
+fn a_config_file_that_is_not_toml_is_an_error_that_names_it() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.toml", "components = [\n");
+
+    let error = fixture.error(&["up"]);
+
+    assert!(error.starts_with(&format!("{}: ", config.display())), "{error}");
+}
+
+#[test]
+fn a_lua_component_can_use_every_field_of_the_contract() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"full.lua\"]\n");
+    fixture.write(
+        "full.lua",
+        &format!(
+            "{}\
+             return {{\n\
+               {{\n\
+                 name = 'full',\n\
+                 after = {{ 'early' }},\n\
+                 before = {{}},\n\
+                 on_by_default = false,\n\
+                 on = function(options) return #options.with == 0 end,\n\
+                 off_message = 'full is off',\n\
+                 ports = {{ 'web' }},\n\
+                 configure = function(settings)\n\
+                   trace('configure full')\n\
+                   settings.greeting = 'hello'\n\
+                   return settings\n\
+                 end,\n\
+                 restart_value = function(settings) return settings.greeting end,\n\
+                 start = function(context)\n\
+                   trace('start full, greeting ' .. context.settings.greeting)\n\
+                   return {{ answer = 42 }}\n\
+                 end,\n\
+                 ready = function(context) return true end,\n\
+                 status = function(context)\n\
+                   trace('status full')\n\
+                   return {{ state = 'stopped' }}\n\
+                 end,\n\
+                 stop = function(context) trace('stop full, down ' .. tostring(context.down)) end,\n\
+                 logs = function(context) end,\n\
+               }},\n\
+               {{ name = 'early', start = function() trace('start early') end }},\n\
+             }}\n",
+            fixture.trace_function()
+        ),
+    );
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "early: started\nfull: started\n");
+    assert_eq!(
+        fixture.trace(),
+        ["configure full", "start early", "status full", "start full, greeting hello"]
+    );
+    let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["components"]["full"], serde_json::json!({ "answer": 42 }));
+
+    fixture.run(&["stop"]).unwrap();
+    assert_eq!(fixture.trace().last().unwrap(), "stop full, down false");
+}
+
+#[test]
+fn a_description_from_lua_gets_the_checks_of_the_contract_and_the_error_names_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"typo.lua\", \"kind.lua\", \"order.lua\"]\n");
+    let typo = fixture.write("typo.lua", "return { name = 'typo', strat = function() end }\n");
+
+    let error = fixture.error(&["up"]);
+    assert!(
+        error.starts_with(&format!("{}: component typo: unknown field \"strat\" (", typo.display())),
+        "{error}"
+    );
+
+    fixture.write("typo.lua", "return { name = 'typo' }\n");
+    let kind = fixture.write("kind.lua", "return { name = 'kind', start = 'sleep 30' }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: component kind: the field \"start\" must be a function, and it is text",
+            kind.display()
+        )
+    );
+
+    fixture.write("kind.lua", "return { name = 'kind' }\n");
+    let order = fixture.write("order.lua", "return { name = 'order', after = { 'nobody' } }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: component order: the field \"after\" names \"nobody\", and no component has \
+             that name",
+            order.display()
+        )
+    );
+}
+
+#[test]
+fn a_component_with_the_name_of_an_existing_component_is_an_error_that_names_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"one.lua\", \"two.lua\"]\n");
+    let one = fixture.write("one.lua", "return { name = 'web' }\n");
+    let two = fixture.write("two.lua", "return { name = 'web' }\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: the component \"web\" has the same name as a component of {}",
+            two.display(),
+            one.display()
+        )
+    );
+
+    fixture.write("two.lua", "return { { name = 'api' }, { name = 'api' } }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: the component \"api\" has the same name as another component of this file",
+            two.display()
+        )
+    );
+
+    fixture.write("two.lua", "return { name = 'other' }\n");
+    let (_, result) = fixture.run_with(&[Description::named("web")], &fixture.env(), &["up"]);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!(
+            "{}: the component \"web\" has the same name as a component that berth already has",
+            one.display()
+        )
+    );
+}
+
+#[test]
+fn a_file_that_does_not_load_is_one_error_that_names_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"broken.lua\"]\n");
+    let broken = fixture.write("broken.lua", "return { name = }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: broken.lua:1: unexpected symbol near '}}'", broken.display())
+    );
+
+    fixture.write("broken.lua", "local settings = nil\nreturn { name = settings.name }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: broken.lua:2: attempt to index a nil value (local 'settings')",
+            broken.display()
+        )
+    );
+
+    fixture.write("broken.lua", "return 7\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: the file must return a component or a list of components, and it returned a \
+             number",
+            broken.display()
+        )
+    );
+
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: No such file or directory (os error 2)", broken.display())
+    );
+}
