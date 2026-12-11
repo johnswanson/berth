@@ -36,7 +36,7 @@ fn a_command_acts_on_the_worktree_that_contains_the_current_directory() {
     let output = berth(&nested, &["status"]);
 
     let identity = berth::identity_for_root(&worktree.path().canonicalize().unwrap());
-    assert_eq!(text(&output.stdout), format!("instance {identity}\n"));
+    assert!(text(&output.stdout).starts_with(&format!("instance {identity}\n")), "{output:?}");
     assert!(output.status.success());
 }
 
@@ -48,7 +48,7 @@ fn a_leading_root_option_names_another_worktree() {
     let output = berth(here.path(), &["--root", there.path().to_str().unwrap(), "status"]);
 
     let identity = berth::identity_for_root(&there.path().canonicalize().unwrap());
-    assert_eq!(text(&output.stdout), format!("instance {identity}\n"));
+    assert!(text(&output.stdout).starts_with(&format!("instance {identity}\n")), "{output:?}");
 }
 
 #[test]

@@ -451,7 +451,7 @@ fn a_component_built_from_a_command_line_has_start_stop_and_status_hooks() {
     let fixture = Fixture::new().inherit("PATH", "/bin");
     let components = [Description::process("server", common::argv(&["serve", "--port", "3000"]))];
 
-    assert_eq!(fixture.run(&components, &["status"]).unwrap().lines().last(), Some("server: stopped"));
+    assert!(fixture.run(&components, &["status"]).unwrap().contains("\nserver: stopped\n"));
     fixture.run(&components, &["up"]).unwrap();
 
     let started = fixture.started();
@@ -460,7 +460,7 @@ fn a_component_built_from_a_command_line_has_start_stop_and_status_hooks() {
 
     let member = Member { pid: 4242, component: Some("server".to_string()) };
     fixture.containment.members.borrow_mut().push(member);
-    assert_eq!(fixture.run(&components, &["status"]).unwrap().lines().last(), Some("server: running"));
+    assert!(fixture.run(&components, &["status"]).unwrap().contains("\nserver: running, ready\n"));
     assert_eq!(fixture.run(&components, &["up"]).unwrap(), "server: unchanged\n");
     fixture.run(&components, &["stop"]).unwrap();
     assert_eq!(*fixture.containment.stopped.borrow(), ["server", "every process"]);
@@ -495,7 +495,7 @@ fn lua_builds_a_component_from_a_command_line_and_can_change_it() {
 
     let member = Member { pid: 4242, component: Some("server".to_string()) };
     fixture.containment.members.borrow_mut().push(member);
-    assert_eq!(fixture.run(&[], &["status"]).unwrap().lines().last(), Some("server: running"));
+    assert!(fixture.run(&[], &["status"]).unwrap().contains("\nserver: running, ready\n"));
     assert_eq!(std::fs::read_to_string(&trace).unwrap(), "stopped\nrunning\n");
     fixture.run(&[], &["stop"]).unwrap();
     assert_eq!(*fixture.containment.stopped.borrow(), ["server", "every process"]);
@@ -576,11 +576,11 @@ fn a_real_process_of_a_lua_component_has_the_instances_environment_directory_log
         std::fs::read_to_string(fixture.instance_dir().join("logs/web.log")).unwrap(),
         format!("3000 {SECRET} removed {}\n", fixture.root().display())
     );
-    assert_eq!(run(&fixture, &["status"]).lines().last(), Some("web: running"));
+    assert!(run(&fixture, &["status"]).contains("\nweb: running, ready\n"));
 
     // A later caller has another environment, and stop still finds the process.
     fixture.env.remove("MB_DB_HOST");
     run(&fixture, &["stop"]);
     common::wait_for("the process to exit", || !common::alive(pid));
-    assert_eq!(run(&fixture, &["status"]).lines().last(), Some("web: stopped"));
+    assert!(run(&fixture, &["status"]).contains("\nweb: stopped\n"));
 }

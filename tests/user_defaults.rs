@@ -491,7 +491,7 @@ fn stop_finds_the_processes_of_the_instance_after_the_instance_directory_changes
 
     fixture.write_config("instance_dir = \"second\"\n");
     let status = fixture.run_in(&env, &BestEffort, &components, &["status"]).unwrap();
-    assert!(status.ends_with("\nweb: running\n"), "{status}");
+    assert!(status.contains("\nweb: running, ready\n"), "{status}");
     fixture.run_in(&env, &BestEffort, &components, &["stop"]).unwrap();
 
     common::wait_for("the process to end", || !common::alive(pid));

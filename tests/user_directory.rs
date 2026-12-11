@@ -589,12 +589,12 @@ fn the_user_directory_is_under_dot_config_in_home_unless_xdg_config_home_is_abso
     };
 
     let (out, _) = fixture.run_with(&[], &env(None), &["status"]);
-    assert!(out.ends_with("\nfrom-home: stopped\n"), "{out}");
+    assert!(out.contains("\nfrom-home: stopped\n"), "{out}");
     // A relative path, which from the test's working directory names nothing.
     let (out, _) = fixture.run_with(&[], &env(Some("relative/config")), &["status"]);
-    assert!(out.ends_with("\nfrom-home: stopped\n"), "{out}");
+    assert!(out.contains("\nfrom-home: stopped\n"), "{out}");
     let (out, _) = fixture.run_with(&[], &env(Some(&home)), &["status"]);
-    assert!(out.ends_with("\nfrom-xdg: stopped\n"), "{out}");
+    assert!(out.contains("\nfrom-xdg: stopped\n"), "{out}");
 }
 
 #[test]

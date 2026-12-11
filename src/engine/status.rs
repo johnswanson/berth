@@ -1,0 +1,194 @@
+//! `status`: what the instance is, as text for a person or as JSON.
+
+use std::io::Write;
+
+use serde_json::json;
+
+use super::{Instance, every, print};
+use crate::Error;
+use crate::component::{Component, Data};
+use crate::state::State;
+
+impl Instance<'_> {
+    /// Prints the status of the instance: as text, or, when `as_json`, as the
+    /// one JSON object that [`Instance::report`] builds.
+    pub(super) fn status(
+        &self,
+        components: &[Component],
+        as_json: bool,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let report = self.report(components)?;
+        let text = if as_json {
+            format!("{report:#}\n")
+        } else {
+            let ordered: Vec<&str> =
+                every(components)?.iter().map(|component| component.name.as_str()).collect();
+            text_of(&report, &ordered)
+        };
+        // A status hook supplies some of the text.
+        print(out, &self.environment.borrow().redact(&text))
+    }
+
+    /// The status of the instance, which `status --json` prints as it is:
+    ///
+    /// ```json
+    /// {
+    ///   "identity": "app-1a2b3c4d",
+    ///   "root": "/work/app",
+    ///   "instance_dir": "/work/app/.berth",
+    ///   "components": {
+    ///     "web": {
+    ///       "state": "running",
+    ///       "ready": true,
+    ///       "ports": {"http": {"port": 20000, "source": "assigned", "in_use": true}},
+    ///       "log": "/work/app/.berth/logs/web.log",
+    ///       "extra": {"url": "http://localhost:20000/"}
+    ///     }
+    ///   },
+    ///   "ports": {"web": {"http": {"port": 20000, "source": "assigned", "in_use": true}}},
+    ///   "processes": [{"pid": 4242, "component": "web"}]
+    /// }
+    /// ```
+    ///
+    /// - `components` has every component that does more than configure, by
+    ///   name. `state` is `running` or `stopped`. `ready` is whether a running
+    ///   component is ready; when the component's ready hook failed, `ready`
+    ///   is false and `ready_error` holds the hook's message. `ports` are the
+    ///   component's entries of the top-level `ports`. `log` is the
+    ///   component's log file, or null for a component with a logs hook.
+    ///   `extra` holds the fields that the component's status hook returned
+    ///   beside `state`.
+    /// - `ports` has every port that the instance has given out, by component
+    ///   and then by label, also for a component that is off. `source` is
+    ///   `assigned` or the name of what chose the number. `in_use` is whether
+    ///   the last `up` used the port.
+    /// - `processes` has every process that belongs to the instance: what
+    ///   `stop` kills. `component` is null when the component is not known.
+    fn report(&self, components: &[Component]) -> Result<Data, Error> {
+        self.read_saved_ports();
+        let members = self.containment.members(&self.identity)?;
+        let with_processes: Vec<String> =
+            members.iter().filter_map(|member| member.component.clone()).collect();
+        let settings = self.saved_settings()?;
+        let state = State::load(&self.state_file())?;
+        let ports = self.ports.borrow().ports().to_data();
+
+        let mut records = serde_json::Map::new();
+        for component in every(components)? {
+            if component.only_configures() {
+                continue;
+            }
+            let name = &component.name;
+            let context = json!({ "settings": settings, "state": state.of(name) });
+            let said = match &component.status {
+                Some(hook) => self.call(hook, &context)?,
+                None => Data::Null,
+            };
+            let running = self.is_running_as(component, &said, &with_processes)?;
+            let mut record = json!({
+                "state": if running { "running" } else { "stopped" },
+                "ready": running,
+                "ports": ports.get(name).cloned().unwrap_or_else(|| json!({})),
+                "log": match component.logs {
+                    Some(_) => Data::Null,
+                    None => json!(self.log_file(name)),
+                },
+                "extra": extra_fields(&said),
+            });
+            if running && let Some(ready) = &component.ready {
+                match self.call(ready, &context) {
+                    Ok(Data::Bool(ready)) => record["ready"] = json!(ready),
+                    Ok(other) => {
+                        return Err(Error::new(format!(
+                            "component {name}: the ready hook must return true or false, and it \
+                             returned {other}"
+                        )));
+                    }
+                    Err(error) => {
+                        record["ready"] = json!(false);
+                        record["ready_error"] = json!(error.to_string());
+                    }
+                }
+            }
+            records.insert(name.clone(), record);
+        }
+        let processes: Vec<Data> = members
+            .iter()
+            .map(|member| json!({ "pid": member.pid, "component": member.component }))
+            .collect();
+        Ok(json!({
+            "identity": self.identity,
+            "root": self.root,
+            "instance_dir": self.dir,
+            "components": records,
+            "ports": ports,
+            "processes": processes,
+        }))
+    }
+}
+
+/// The fields of `said`, what a status hook returned, beside `state`.
+fn extra_fields(said: &Data) -> Data {
+    let mut fields = said.as_object().cloned().unwrap_or_default();
+    fields.remove("state");
+    Data::Object(fields)
+}
+
+/// `value` as a person reads it: a text bare, and other data as JSON.
+fn shown(value: &Data) -> String {
+    match value {
+        Data::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The report of [`Instance::report`] as text, with the components in the
+/// order of `ordered`, their names.
+fn text_of(report: &Data, ordered: &[&str]) -> String {
+    let mut text = format!(
+        "instance {}\ndirectory {}\n",
+        shown(&report["identity"]),
+        shown(&report["instance_dir"])
+    );
+    for name in ordered {
+        let Some(record) = report["components"].get(name) else { continue };
+        let ready = match (record["state"] == "running", record["ready"] == true) {
+            (false, _) => String::new(),
+            (true, true) => ", ready".to_string(),
+            (true, false) => match record.get("ready_error") {
+                Some(error) => format!(", not ready: {}", shown(error)),
+                None => ", not ready".to_string(),
+            },
+        };
+        text += &format!("{name}: {}{ready}\n", shown(&record["state"]));
+        for (label, given) in record["ports"].as_object().into_iter().flatten() {
+            let unused = if given["in_use"] == true { "" } else { ", not in use" };
+            text += &format!(
+                "  port {label}: {} ({}{unused})\n",
+                given["port"],
+                shown(&given["source"])
+            );
+        }
+        match &record["log"] {
+            Data::Null => text += &format!("  log: berth logs {name}\n"),
+            log => text += &format!("  log: {}\n", shown(log)),
+        }
+        for (field, value) in record["extra"].as_object().into_iter().flatten() {
+            text += &format!("  {field}: {}\n", shown(value));
+        }
+    }
+    let processes = report["processes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if processes.is_empty() {
+        return text + "processes: none\n";
+    }
+    text += "processes:\n";
+    for process in processes {
+        let component = match &process["component"] {
+            Data::Null => "(no component)".to_string(),
+            component => shown(component),
+        };
+        text += &format!("  {} {component}\n", process["pid"]);
+    }
+    text
+}

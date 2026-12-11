@@ -279,6 +279,7 @@ pub(crate) struct Component {
     pub ready: Option<Hook>,
     pub status: Option<Hook>,
     pub stop: Option<Hook>,
+    pub logs: Option<Hook>,
 }
 
 impl Component {
@@ -356,6 +357,7 @@ impl Component {
             ready: description.hook_field("ready"),
             status: description.hook_field("status"),
             stop: description.hook_field("stop"),
+            logs: description.hook_field("logs"),
         })
     }
 

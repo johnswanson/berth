@@ -1,0 +1,346 @@
+//! `status`, `logs NAME`, and `down`, and what `stop` and `down` do without
+//! the saved files, through the engine's entry point. The tests of `status`
+//! and of the hooks use fake components and a fake containment. The tests of
+//! the log file and of what `down` kills start real, short-lived processes.
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use berth::containment::{BestEffort, Containment, Member, MemoryCoverage, Start};
+use berth::{Clock, Data, Description, Error, Helpers, Invocation};
+use serde_json::json;
+
+/// The calls that the hooks and the containment received, in order.
+type Calls = Rc<RefCell<Vec<String>>>;
+
+/// A containment that starts nothing. It lists the members that a test gave
+/// it, and records each stop and each change of the memory limit.
+struct Fake {
+    calls: Calls,
+    members: Vec<Member>,
+}
+
+impl Containment for Fake {
+    fn start(&self, start: &Start) -> Result<u32, Error> {
+        panic!("a fake component started the process {:?}", start.command)
+    }
+    fn members(&self, _identity: &str) -> Result<Vec<Member>, Error> {
+        Ok(self.members.clone())
+    }
+    fn stop(&self, _identity: &str, component: Option<&str>, _grace: Duration) -> Result<(), Error> {
+        self.calls.borrow_mut().push(format!("kill {}", component.unwrap_or("every process")));
+        Ok(())
+    }
+    fn limit_memory(&self, _identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
+        self.calls.borrow_mut().push(format!("limit memory to {bytes:?}"));
+        Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+/// The machine's clock.
+struct Machine(Instant);
+
+impl Clock for Machine {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration)
+    }
+}
+
+/// A temporary worktree and a record of the calls made during its commands.
+/// Every real process of its instance is stopped when the value is dropped.
+struct Fixture {
+    dir: tempfile::TempDir,
+    config_home: tempfile::TempDir,
+    calls: Calls,
+    /// The argument of the latest call of each recording hook, by the text
+    /// that the hook records.
+    arguments: Rc<RefCell<BTreeMap<String, Data>>>,
+    /// The members that the fake containment lists.
+    members: Vec<Member>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = BestEffort.stop(&self.identity(), None, Duration::ZERO);
+    }
+}
+
+fn member(pid: u32, component: &str) -> Member {
+    Member { pid, component: Some(component.to_string()) }
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        Fixture {
+            dir: tempfile::tempdir().unwrap(),
+            config_home: tempfile::tempdir().unwrap(),
+            calls: Calls::default(),
+            arguments: Default::default(),
+            members: Vec::new(),
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn identity(&self) -> String {
+        berth::identity_for_root(&self.root())
+    }
+
+    /// The instance directory.
+    fn instance_dir(&self) -> PathBuf {
+        self.root().join(".berth")
+    }
+
+    /// Writes `config` as the config file of the user directory.
+    fn write_config(&self, config: &str) {
+        let user_dir = self.config_home.path().join("berth");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("config.toml"), config).unwrap();
+    }
+
+    /// A hook that records `call` and its argument, and returns nothing.
+    fn recorder(&self, call: &str) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static + use<> {
+        let (calls, arguments) = (self.calls.clone(), self.arguments.clone());
+        let call = call.to_string();
+        move |_, argument| {
+            calls.borrow_mut().push(call.clone());
+            arguments.borrow_mut().insert(call.clone(), argument.clone());
+            Ok(Data::Null)
+        }
+    }
+
+    /// A status hook that records `status NAME` and its argument, and says
+    /// that the component is running.
+    fn running(&self, name: &str) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static {
+        let record = self.recorder(&format!("status {name}"));
+        move |helpers, context| {
+            record(helpers, context)?;
+            Ok(json!({ "state": "running" }))
+        }
+    }
+
+    /// A configure hook that records `configure NAME`, and returns the
+    /// settings with the field `configured_by` set to the name.
+    fn configure(&self, name: &str) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static {
+        let record = self.recorder(&format!("configure {name}"));
+        let name = name.to_string();
+        move |helpers, settings| {
+            record(helpers, settings)?;
+            let mut settings = settings.clone();
+            settings["configured_by"] = json!(name);
+            Ok(settings)
+        }
+    }
+
+    /// The argument of the latest call that recorded `call`.
+    fn argument(&self, call: &str) -> Data {
+        self.arguments.borrow().get(call).unwrap_or_else(|| panic!("no call {call:?}")).clone()
+    }
+
+    /// The calls made since the last call of this function.
+    fn calls(&self) -> Vec<String> {
+        self.calls.take()
+    }
+
+    /// A component whose start hook returns the state `{"started": NAME}`,
+    /// and whose stop hook records `stop NAME`.
+    fn fake(&self, name: &str) -> Description {
+        let state = json!({ "started": name });
+        Description::named(name)
+            .hook("start", move |_, _| Ok(state.clone()))
+            .hook("stop", self.recorder(&format!("stop {name}")))
+    }
+
+    /// The settings that a hook receives when the instance saved none.
+    fn bare_settings(&self) -> Data {
+        json!({
+            "root": self.root(),
+            "instance_dir": self.instance_dir(),
+            "identity": self.identity(),
+            "options": {},
+        })
+    }
+
+    fn run_in(
+        &self,
+        containment: &dyn Containment,
+        components: &[Description],
+        args: &[&str],
+    ) -> (String, Result<(), Error>) {
+        let mut env = common::plain_env();
+        env.insert("XDG_CONFIG_HOME".to_string(), self.config_home.path().to_str().unwrap().to_string());
+        let mut out = Vec::new();
+        let result = berth::run_with_ports(
+            Invocation {
+                args: &common::argv(args),
+                root: Some(self.dir.path()),
+                components,
+                env: &env,
+                containment,
+                out: &mut out,
+            },
+            &Machine(Instant::now()),
+            &|_| true,
+        );
+        (String::from_utf8(out).unwrap(), result)
+    }
+
+    /// Runs berth in the worktree with the fake containment, and returns
+    /// what it printed.
+    fn run(&self, components: &[Description], args: &[&str]) -> String {
+        let fake = Fake { calls: self.calls.clone(), members: self.members.clone() };
+        let (out, result) = self.run_in(&fake, components, args);
+        result.unwrap_or_else(|error| panic!("berth {args:?} failed: {error}"));
+        out
+    }
+
+    /// The error of a run of berth with the fake containment.
+    fn error(&self, components: &[Description], args: &[&str]) -> String {
+        let fake = Fake { calls: self.calls.clone(), members: self.members.clone() };
+        self.run_in(&fake, components, args).1.unwrap_err().to_string()
+    }
+
+    /// Runs berth in the worktree with real processes, and returns what it
+    /// printed.
+    fn run_real(&self, components: &[Description], args: &[&str]) -> String {
+        let (out, result) = self.run_in(&BestEffort, components, args);
+        result.unwrap_or_else(|error| panic!("berth {args:?} failed: {error}"));
+        out
+    }
+
+    fn status_json(&self, components: &[Description]) -> Data {
+        serde_json::from_str(&self.run(components, &["status", "--json"])).unwrap()
+    }
+}
+
+#[test]
+fn status_json_is_one_object_with_the_identity_the_components_the_ports_and_the_processes() {
+    let mut fixture = Fixture::new();
+    let components = [
+        fixture.fake("web").set("ports", json!(["http", "debug"])).hook("status", |_, _| {
+            Ok(json!({ "state": "running", "url": "http://localhost/", "workers": 3 }))
+        }),
+        fixture.fake("mail").set("ports", json!(["smtp"])),
+    ];
+    fixture.run(&components, &["up"]);
+    fixture.members = vec![member(4242, "web"), Member { pid: 4243, component: None }];
+
+    let status = fixture.status_json(&components);
+
+    let saved: Data =
+        serde_json::from_str(&std::fs::read_to_string(fixture.instance_dir().join("ports.json")).unwrap())
+            .unwrap();
+    let http = saved["web"]["http"]["port"].as_u64().unwrap();
+    assert!(http >= 10000, "{saved}");
+    assert_eq!(
+        status,
+        json!({
+            "identity": fixture.identity(),
+            "root": fixture.root(),
+            "instance_dir": fixture.instance_dir(),
+            "components": {
+                "web": {
+                    "state": "running",
+                    "ready": true,
+                    "ports": {
+                        "http": { "port": http, "source": "assigned", "in_use": true },
+                        "debug": {
+                            "port": saved["web"]["debug"]["port"],
+                            "source": "assigned",
+                            "in_use": true,
+                        },
+                    },
+                    "log": fixture.instance_dir().join("logs/web.log"),
+                    "extra": { "url": "http://localhost/", "workers": 3 },
+                },
+                "mail": {
+                    "state": "stopped",
+                    "ready": false,
+                    "ports": {
+                        "smtp": { "port": saved["mail"]["smtp"]["port"], "source": "assigned", "in_use": true },
+                    },
+                    "log": fixture.instance_dir().join("logs/mail.log"),
+                    "extra": {},
+                },
+            },
+            "ports": saved,
+            "processes": [
+                { "pid": 4242, "component": "web" },
+                { "pid": 4243, "component": null },
+            ],
+        })
+    );
+}
+
+#[test]
+fn status_shows_a_person_each_components_state_readiness_ports_log_and_extra_fields_then_the_processes() {
+    let mut fixture = Fixture::new();
+    let components = [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        fixture
+            .fake("web")
+            .set("ports", json!(["http"]))
+            .hook("status", |_, _| Ok(json!({ "state": "running", "url": "http://localhost/", "workers": 3 })))
+            .hook("ready", |_, _| Ok(json!(false))),
+        fixture.fake("mail").set("ports", json!(["smtp"])).set("on_by_default", json!(false)),
+        fixture.fake("queue").hook("status", fixture.running("queue")),
+    ];
+    fixture.run(&components, &["up", "--with", "mail"]);
+    fixture.run(&components, &["up", "--without", "mail"]);
+    fixture.members = vec![member(4242, "web"), Member { pid: 4243, component: None }];
+
+    let status = fixture.run(&components, &["status"]);
+
+    let ports = &fixture.status_json(&components)["ports"];
+    let dir = fixture.instance_dir();
+    assert_eq!(
+        status,
+        format!(
+            "instance {identity}\n\
+             directory {dir}\n\
+             web: running, not ready\n\
+             \x20 port http: {http} (assigned)\n\
+             \x20 log: {dir}/logs/web.log\n\
+             \x20 url: http://localhost/\n\
+             \x20 workers: 3\n\
+             mail: stopped\n\
+             \x20 port smtp: {smtp} (assigned, not in use)\n\
+             \x20 log: {dir}/logs/mail.log\n\
+             queue: running, ready\n\
+             \x20 log: {dir}/logs/queue.log\n\
+             processes:\n\
+             \x20 4242 web\n\
+             \x20 4243 (no component)\n",
+            identity = fixture.identity(),
+            dir = dir.display(),
+            http = ports["web"]["http"]["port"],
+            smtp = ports["mail"]["smtp"]["port"],
+        )
+    );
+}
+
+#[test]
+fn status_says_that_there_are_no_processes_and_shows_why_a_component_cannot_become_ready() {
+    let fixture = Fixture::new();
+    let components = [fixture
+        .fake("web")
+        .hook("status", fixture.running("web"))
+        .hook("ready", |_, _| Err(Error::new("the server exited")))];
+
+    let status = fixture.run(&components, &["status"]);
+
+    assert!(status.contains("\nweb: running, not ready: the server exited\n"), "{status}");
+    assert!(status.ends_with("\nprocesses: none\n"), "{status}");
+    let web = &fixture.status_json(&components)["components"]["web"];
+    assert_eq!((&web["ready"], &web["ready_error"]), (&json!(false), &json!("the server exited")));
+}

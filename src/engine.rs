@@ -19,6 +19,10 @@ use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, help, identity_for_root};
 
+mod down;
+mod logs;
+mod status;
+
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
@@ -179,7 +183,7 @@ pub fn run_with_ports(
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
-        Subcommand::Status => instance.status(&components, invocation.out),
+        Subcommand::Status => instance.status(&components, options.json, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Restart => {
             let name = options.component.as_deref().expect("parse requires the name");
@@ -206,6 +210,8 @@ struct Options {
     timeout: Option<Duration>,
     /// The component that `restart` names.
     component: Option<String>,
+    /// Whether `status` got `--json`.
+    json: bool,
 }
 
 impl Options {
@@ -263,6 +269,7 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                 })?;
                 options.timeout = Some(Duration::from_secs(seconds));
             }
+            Long("json") if subcommand == Some(Subcommand::Status) => options.json = true,
             Long(name)
                 if subcommand == Some(Subcommand::Up)
                     && specs.iter().any(|spec| spec.name == name) =>
@@ -336,8 +343,9 @@ impl Helpers<'_> {
     /// environment, then their secret environment. Returns the process id.
     pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
         let instance = self.instance;
-        let logs = instance.dir.join("logs");
-        std::fs::create_dir_all(&logs)
+        let log = instance.log_file(component);
+        let logs = log.parent().expect("a log file is in a directory");
+        std::fs::create_dir_all(logs)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
         let env = instance.environment.borrow().for_process(instance.env);
         instance.containment.start(&Start {
@@ -346,7 +354,7 @@ impl Helpers<'_> {
             command,
             env: &env,
             cwd: &instance.root,
-            log: &logs.join(format!("{component}.log")),
+            log: &log,
         })
     }
 
@@ -516,6 +524,12 @@ impl Instance<'_> {
         self.dir.join("state.json")
     }
 
+    /// The file that receives the output of the processes of the component
+    /// `component`.
+    fn log_file(&self, component: &str) -> PathBuf {
+        self.dir.join("logs").join(format!("{component}.log"))
+    }
+
     /// Writes the file that a shell sources to get the environment of the
     /// instance, from the settings of the run. `up` and `restart` call it
     /// after the configure hooks.
@@ -612,16 +626,30 @@ impl Instance<'_> {
         context: &Data,
         with_processes: &[String],
     ) -> Result<bool, Error> {
-        let Some(hook) = &component.status else {
-            return Ok(with_processes.contains(&component.name));
+        let said = match &component.status {
+            Some(hook) => self.call(hook, context)?,
+            None => Data::Null,
         };
-        let record = self.call(hook, context)?;
-        match record.get("state").and_then(Data::as_str) {
+        self.is_running_as(component, &said, with_processes)
+    }
+
+    /// Whether `component` is running, when its status hook returned `said`.
+    /// A component without the hook is running when it has a process.
+    fn is_running_as(
+        &self,
+        component: &Component,
+        said: &Data,
+        with_processes: &[String],
+    ) -> Result<bool, Error> {
+        if component.status.is_none() {
+            return Ok(with_processes.contains(&component.name));
+        }
+        match said.get("state").and_then(Data::as_str) {
             Some("running") => Ok(true),
             Some("stopped") => Ok(false),
             _ => Err(Error::new(format!(
                 "component {}: the status hook must return a record whose state is \
-                 \"running\" or \"stopped\", and it returned {record}",
+                 \"running\" or \"stopped\", and it returned {said}",
                 component.name
             ))),
         }
@@ -930,24 +958,6 @@ impl Instance<'_> {
                 ))),
             }
         })
-    }
-
-    fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
-        self.read_saved_ports();
-        let with_processes = self.with_processes()?;
-        let settings = self.settings(json!({}));
-        let state = State::load(&self.state_file())?;
-        print(out, &format!("instance {}\n", self.identity))?;
-        for component in every(components)? {
-            if component.only_configures() {
-                continue;
-            }
-            let context = json!({ "settings": settings, "state": state.of(&component.name) });
-            let running = self.is_running(component, &context, &with_processes)?;
-            let state = if running { "running" } else { "stopped" };
-            print(out, &format!("{}: {state}\n", component.name))?;
-        }
-        Ok(())
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {

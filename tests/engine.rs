@@ -127,14 +127,13 @@ fn the_component_is_told_the_identity_of_its_worktree() {
 #[test]
 fn status_reports_the_component_as_stopped_then_running_then_stopped() {
     let worktree = Worktree::with_web("exec sleep 30");
-    let stopped = format!("instance {}\nweb: stopped\n", worktree.identity());
-    let running = format!("instance {}\nweb: running\n", worktree.identity());
+    let state = |status: String| status.lines().find(|line| line.starts_with("web: ")).map(str::to_string);
 
-    assert_eq!(worktree.run(&["status"]), stopped);
+    assert_eq!(state(worktree.run(&["status"])).as_deref(), Some("web: stopped"));
     worktree.run(&["up"]);
-    assert_eq!(worktree.run(&["status"]), running);
+    assert_eq!(state(worktree.run(&["status"])).as_deref(), Some("web: running, ready"));
     worktree.run(&["stop"]);
-    assert_eq!(worktree.run(&["status"]), stopped);
+    assert_eq!(state(worktree.run(&["status"])).as_deref(), Some("web: stopped"));
 }
 
 #[test]
@@ -143,10 +142,9 @@ fn status_reports_a_component_that_exited_on_its_own_as_stopped() {
     worktree.run(&["up"]);
 
     wait_for("the component to exit", || worktree.member_pids().is_empty());
-    assert_eq!(
-        worktree.run(&["status"]),
-        format!("instance {}\nweb: stopped\n", worktree.identity())
-    );
+    let status = worktree.run(&["status"]);
+    assert!(status.starts_with(&format!("instance {}\n", worktree.identity())), "{status}");
+    assert!(status.contains("\nweb: stopped\n"), "{status}");
 }
 
 #[test]
@@ -302,10 +300,9 @@ fn a_leading_root_option_points_the_command_at_another_worktree() {
     assert!(there.path(".berth").is_dir());
     assert_eq!(here.member_pids(), Vec::<u32>::new());
     assert!(!here.path(".berth").exists());
-    assert_eq!(
-        here.run(&["--root", there_root, "status"]),
-        format!("instance {}\nweb: running\n", there.identity())
-    );
+    let status = here.run(&["--root", there_root, "status"]);
+    assert!(status.starts_with(&format!("instance {}\n", there.identity())), "{status}");
+    assert!(status.contains("\nweb: running, ready\n"), "{status}");
     here.run(&[&format!("--root={there_root}"), "stop"]);
     assert_eq!(there.member_pids(), Vec::<u32>::new());
 }
@@ -322,7 +319,9 @@ fn a_command_outside_any_worktree_fails_unless_it_names_a_root() {
 
     let root = worktree.root();
     let output = run_in(None, &worktree.components, &["--root", root.to_str().unwrap(), "status"]);
-    assert_eq!(output.unwrap(), format!("instance {}\nweb: stopped\n", worktree.identity()));
+    let output = output.unwrap();
+    assert!(output.starts_with(&format!("instance {}\n", worktree.identity())), "{output}");
+    assert!(output.contains("\nweb: stopped\n"), "{output}");
 }
 
 #[test]

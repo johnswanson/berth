@@ -82,7 +82,7 @@ fn up_starts_a_lua_components_process_that_outlives_the_binary_and_stop_kills_it
     let _guard = KillOnDrop(pid);
     assert!(alive(pid), "the process ended with the binary");
     let status = berth(worktree.path(), config_home.path(), &["status"]);
-    assert!(text(&status.stdout).ends_with("\nsleeper: running\n"), "{}", text(&status.stdout));
+    assert!(text(&status.stdout).contains("\nsleeper: running, ready\n"), "{}", text(&status.stdout));
 
     let stop = berth(worktree.path(), config_home.path(), &["stop"]);
 
