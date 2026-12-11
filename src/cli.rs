@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::component::{Component, no_such_component};
-use crate::options::{Layer, Spec};
+use crate::options::{OptionSet, Spec};
 use crate::{Error, memory};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,11 +103,11 @@ Commands:
           instance saved, and leave the other components as they are
 "
     section "\nOptions of up, which the instance saves for the next up:\n", Some(Subcommand::Up), saved: true {
-        "with", Takes::Value(|options, value| options.layer.add_with(value)), "  --with NAME[:VERSION]  Turn on the component NAME
+        "with", Takes::Value(|options, value| options.saved.add_with(value)), "  --with NAME[:VERSION]  Turn on the component NAME
 ";
         "without",
         Takes::Value(|options, value| {
-            options.layer.add_without(value);
+            options.saved.add_without(value);
             Ok(())
         }),
         "  --without NAME         Turn off the component NAME
@@ -115,7 +115,7 @@ Commands:
         "memory-limit",
         Takes::Value(|options, value| {
             memory::parse(value)?;
-            options.layer.values.insert(memory::OPTION.to_string(), value.to_string());
+            options.saved.values.insert(memory::OPTION.to_string(), value.to_string());
             Ok(())
         }),
         "  --memory-limit SIZE    Limit the memory of the whole instance to SIZE: a
@@ -188,7 +188,7 @@ pub(crate) fn is_core_option(name: &str) -> bool {
 pub(crate) struct Options {
     /// The options that `up` saves. An option for one run is a field beside
     /// this one, and so is never saved.
-    pub layer: Layer,
+    pub saved: OptionSet,
     /// Whether `--wait` was given.
     pub wait: bool,
     /// The value of `--timeout`, when it was given.
@@ -208,8 +208,8 @@ pub(crate) struct Options {
 impl Options {
     /// Fails when an option names a component that is not in `components`.
     pub fn check_names(&self, components: &[Component]) -> Result<(), Error> {
-        let with = self.layer.with.iter().map(|(name, _)| ("--with", name));
-        let without = self.layer.without.iter().map(|name| ("--without", name));
+        let with = self.saved.with.iter().map(|(name, _)| ("--with", name));
+        let without = self.saved.without.iter().map(|name| ("--without", name));
         for (option, name) in with.chain(without) {
             if !components.iter().any(|component| &component.name == name) {
                 let said = format!("{option}: no component has the name \"{name}\"");
@@ -275,7 +275,7 @@ pub(crate) fn parse(
                         && specs.iter().any(|spec| spec.name == name) =>
                     {
                         let value = value()?;
-                        options.layer.values.insert(name, value);
+                        options.saved.values.insert(name, value);
                     }
                     None => return Err(usage_error(Long(&name).unexpected().to_string())),
                 }
@@ -317,7 +317,7 @@ pub(crate) fn parse_defaults(
     words: &[String],
     specs: &[&Spec],
     components: &[Component],
-) -> Result<Layer, Error> {
+) -> Result<OptionSet, Error> {
     let args = [&["up".to_string()], words].concat();
     let (subcommand, options) = parse(&args, specs)?;
     let help = (subcommand == Subcommand::Help).then_some("help");
@@ -329,5 +329,5 @@ pub(crate) fn parse_defaults(
         )));
     }
     options.check_names(components)?;
-    Ok(options.layer)
+    Ok(options.saved)
 }

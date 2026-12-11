@@ -1,4 +1,4 @@
-//! The options of `up` that an instance saves, and the layers that they
+//! The options of `up` that an instance saves, and the sets that they
 //! resolve from.
 
 use std::collections::BTreeMap;
@@ -11,12 +11,12 @@ use crate::component::Data;
 
 /// The saved options of `up` from one source: the command line, the
 /// instance's saved options, the user's default options, or the defaults that
-/// the option specifications declare. A one-run option is never part of a layer, so
+/// the option specifications declare. A one-run option is never part of a set, so
 /// it cannot be saved.
 ///
 /// A name is on at most one of the two lists.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Layer {
+pub(crate) struct OptionSet {
     /// Each `--with` name with its version, when the option gave one.
     pub with: Vec<(String, Option<String>)>,
     /// The `--without` names.
@@ -25,7 +25,7 @@ pub(crate) struct Layer {
     pub values: BTreeMap<String, String>,
 }
 
-impl Layer {
+impl OptionSet {
     /// Takes one value of `--with`: `NAME` or `NAME:VERSION`. The entry takes
     /// the place of an earlier entry for the name on either list.
     pub fn add_with(&mut self, value: &str) -> Result<(), Error> {
@@ -59,10 +59,10 @@ impl Layer {
         self.without.retain(|earlier| earlier != name);
     }
 
-    /// This layer with `higher` laid over it: for each name, and for each
-    /// option, what `higher` says holds, and this layer holds where `higher`
+    /// This set with `higher` laid over it: for each name, and for each
+    /// option, what `higher` says holds, and this set holds where `higher`
     /// says nothing.
-    pub fn under(&self, higher: &Layer) -> Layer {
+    pub fn under(&self, higher: &OptionSet) -> OptionSet {
         let mut merged = self.clone();
         for (name, version) in &higher.with {
             merged.put_with(name, version.as_deref());
@@ -74,14 +74,14 @@ impl Layer {
         merged
     }
 
-    /// The part of this layer that still holds under `higher`: what this
-    /// layer says about each name, and each option, that `higher` says
+    /// The part of this set that still holds under `higher`: what this
+    /// set says about each name, and each option, that `higher` says
     /// nothing about.
-    pub fn kept_under(&self, higher: &Layer) -> Layer {
+    pub fn kept_under(&self, higher: &OptionSet) -> OptionSet {
         let named = |name: &String| {
             higher.with.iter().any(|(other, _)| other == name) || higher.without.contains(name)
         };
-        Layer {
+        OptionSet {
             with: self.with.iter().filter(|(name, _)| !named(name)).cloned().collect(),
             without: self.without.iter().filter(|name| !named(name)).cloned().collect(),
             values: self
@@ -93,7 +93,7 @@ impl Layer {
         }
     }
 
-    /// The layer as the command-line options that give it, one text for
+    /// The set as the command-line options that give it, one text for
     /// each option with its value.
     pub fn arguments(&self) -> Vec<String> {
         let with = self.with.iter().map(|(name, version)| match version {
@@ -105,7 +105,7 @@ impl Layer {
         with.chain(without).chain(values).collect()
     }
 
-    /// The layer as plain data, the form that hooks receive and that the
+    /// The set as plain data, the form that hooks receive and that the
     /// saved options file holds: a record with `with`, `without`, and one
     /// field for each option that a component adds, named as the option is.
     pub fn to_data(&self) -> Data {
@@ -124,10 +124,10 @@ impl Layer {
         data
     }
 
-    /// Reads a layer from the form that `to_data` gives. `None` when `data`
+    /// Reads a set from the form that `to_data` gives. `None` when `data`
     /// does not have that form.
-    fn from_data(data: &Data) -> Option<Layer> {
-        let mut layer = Layer::default();
+    fn from_data(data: &Data) -> Option<OptionSet> {
+        let mut set = OptionSet::default();
         for (key, value) in data.as_object()? {
             match key.as_str() {
                 "with" => {
@@ -137,26 +137,26 @@ impl Layer {
                             Some(version) => Some(version.as_str()?),
                             None => None,
                         };
-                        layer.put_with(name, version);
+                        set.put_with(name, version);
                     }
                 }
                 "without" => {
                     for name in value.as_array()? {
-                        layer.add_without(name.as_str()?);
+                        set.add_without(name.as_str()?);
                     }
                 }
                 _ => {
-                    layer.values.insert(key.clone(), value.as_str()?.to_string());
+                    set.values.insert(key.clone(), value.as_str()?.to_string());
                 }
             }
         }
-        Some(layer)
+        Some(set)
     }
 
     /// Reads the saved options in `file`. An absent file holds no options.
-    pub fn load(file: &Path) -> Result<Layer, Error> {
-        let Some(text) = crate::files::read_if_present(file)? else { return Ok(Layer::default()) };
-        serde_json::from_str(&text).ok().as_ref().and_then(Layer::from_data).ok_or_else(|| {
+    pub fn load(file: &Path) -> Result<OptionSet, Error> {
+        let Some(text) = crate::files::read_if_present(file)? else { return Ok(OptionSet::default()) };
+        serde_json::from_str(&text).ok().as_ref().and_then(OptionSet::from_data).ok_or_else(|| {
             Error::new(format!(
                 "{} does not hold saved options: correct the file or delete it",
                 file.display()
@@ -173,8 +173,8 @@ impl Layer {
 /// - `name`, text, required: the option without its dashes. Lowercase
 ///   letters, digits, and hyphens, starting with a letter.
 /// - `value`, text: what `--help` calls the value. `VALUE` when absent.
-/// - `default`, text: the value when no layer gives the option. When absent,
-///   the options have no field for an option that no layer gives.
+/// - `default`, text: the value when no set gives the option. When absent,
+///   the options have no field for an option that no set gives.
 /// - `help`, text: one line for `--help`.
 #[derive(Clone)]
 pub(crate) struct Spec {
@@ -236,13 +236,13 @@ impl Spec {
     }
 }
 
-/// The layer of the defaults that `specs` declare.
-pub(crate) fn declared_defaults(specs: &[&Spec]) -> Layer {
-    let mut layer = Layer::default();
+/// The set of the defaults that `specs` declare.
+pub(crate) fn declared_defaults(specs: &[&Spec]) -> OptionSet {
+    let mut set = OptionSet::default();
     for spec in specs {
         if let Some(default) = &spec.default {
-            layer.values.insert(spec.name.clone(), default.clone());
+            set.values.insert(spec.name.clone(), default.clone());
         }
     }
-    layer
+    set
 }

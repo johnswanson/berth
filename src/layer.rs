@@ -51,7 +51,7 @@ pub(crate) struct LayerId {
 pub(crate) struct ConfigLayer {
     pub id: LayerId,
     /// The listed component files that loaded, in the order of the list.
-    pub files: Vec<File>,
+    pub files: Vec<ComponentFile>,
     /// The default options of `up`, as the command-line words that the
     /// config file lists. They are not parsed.
     pub default_options: Vec<String>,
@@ -70,7 +70,7 @@ pub(crate) struct ConfigLayer {
 }
 
 /// The components that one component file defined.
-pub(crate) struct File {
+pub(crate) struct ComponentFile {
     pub path: PathBuf,
     pub components: Vec<Component>,
 }
@@ -239,7 +239,7 @@ impl Unloaded {
         });
         let mut error = config.fault.take().map(|fault| in_file(config_file, fault));
         let dir = config_file.parent().unwrap_or(Path::new(""));
-        let mut files: Vec<File> = Vec::new();
+        let mut files: Vec<ComponentFile> = Vec::new();
         for name in &config.components {
             let path = dir.join(name);
             match load_file(&path, &files) {
@@ -268,11 +268,11 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
 
 /// Loads one component file and checks its descriptions beside the
 /// components of `loaded`, the earlier files of the layer.
-fn load_file(path: &Path, loaded: &[File]) -> Result<File, Error> {
+fn load_file(path: &Path, loaded: &[ComponentFile]) -> Result<ComponentFile, Error> {
     let mut components: Vec<Component> = Vec::new();
     for description in &lua::load(path)? {
         let same_name = |name: &str| {
-            let has = |other: &&File| other.components.iter().any(|earlier| earlier.name == name);
+            let has = |other: &&ComponentFile| other.components.iter().any(|earlier| earlier.name == name);
             let owner = match loaded.iter().find(has) {
                 Some(other) => format!("a component of {}", other.path.display()),
                 None => "another component of this file".to_string(),
@@ -282,5 +282,5 @@ fn load_file(path: &Path, loaded: &[File]) -> Result<File, Error> {
         let earlier = loaded.iter().flat_map(|other| &other.components).chain(&components);
         components.push(Component::check_beside(description, earlier, same_name)?);
     }
-    Ok(File { path: path.to_path_buf(), components })
+    Ok(ComponentFile { path: path.to_path_buf(), components })
 }

@@ -16,7 +16,7 @@ use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::layer::{LayerId, in_file};
 use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
-use crate::options::{Layer, Spec, declared_defaults};
+use crate::options::{OptionSet, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -155,15 +155,15 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     let with_replaced: Vec<&Spec> = specs.iter().chain(&replaced).copied().collect();
     for given in &config.default_options {
         match parse_defaults(&given.words, &with_replaced, components_or_none) {
-            Ok(mut layer) => {
+            Ok(mut options) => {
                 let skipped = replaced.iter().filter_map(|spec| {
-                    let value = layer.values.remove(&spec.name)?;
+                    let value = options.values.remove(&spec.name)?;
                     Some((spec.name.clone(), value))
                 });
                 let skipped = skipped.collect();
-                defaults.merged = defaults.merged.under(&layer);
-                let file = layers::shown(&given.config_file, invocation.env);
-                defaults.sources.push(DefaultSource { file, layer, skipped });
+                defaults.merged = defaults.merged.under(&options);
+                let file = layers::tilde_path(&given.config_file, invocation.env);
+                defaults.sources.push(DefaultSource { file, options, skipped });
             }
             Err(error) => {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
@@ -217,7 +217,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         ports: RefCell::default(),
         containers,
         container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
-        layers: &config.layers,
+        config_layers: &config.layers,
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -371,7 +371,7 @@ impl Helpers<'_> {
 struct Defaults {
     /// The options of every source as one: a later source's value for an
     /// option holds.
-    merged: Layer,
+    merged: OptionSet,
     /// The options of each config file that gives some, from the least to
     /// the most personal layer.
     sources: Vec<DefaultSource>,
@@ -381,10 +381,10 @@ impl Defaults {
     /// The defaults that still hold under `higher`, each as the text of its
     /// command-line option, with the config file that gives it: the most
     /// personal one that does.
-    fn kept_under(&self, higher: &Layer) -> Vec<(&str, String)> {
+    fn kept_under(&self, higher: &OptionSet) -> Vec<(&str, String)> {
         let arguments = self.merged.kept_under(higher).arguments().into_iter();
         let with_file = arguments.filter_map(|argument| {
-            let gives = |source: &&DefaultSource| source.layer.arguments().contains(&argument);
+            let gives = |source: &&DefaultSource| source.options.arguments().contains(&argument);
             let source = self.sources.iter().rev().find(gives)?;
             Some((source.file.as_str(), argument))
         });
@@ -397,7 +397,7 @@ struct DefaultSource {
     /// The config file, as a person reads it.
     file: String,
     /// The options, without those of `skipped`.
-    layer: Layer,
+    options: OptionSet,
     /// The options that are left out, each with its value, because the
     /// component that added the option was replaced.
     skipped: Vec<(String, String)>,
@@ -474,7 +474,7 @@ struct Stop<'c> {
 /// The components of a run of `up` or `restart`, and its options.
 struct Selection<'c> {
     /// The options that hooks receive.
-    options: Layer,
+    options: OptionSet,
     /// The memory limit that the options give, in bytes.
     limit: Option<u64>,
     /// The components that are on, in the order of their definition.
@@ -534,7 +534,7 @@ struct Instance<'a> {
     container_program: String,
     /// The configuration layers that apply, from the least to the most
     /// personal.
-    layers: &'a [LayerId],
+    config_layers: &'a [LayerId],
 }
 
 impl Instance<'_> {
@@ -633,7 +633,7 @@ impl Instance<'_> {
     }
 
     /// Whether `component` is on for a run with `options`.
-    fn is_on(&self, component: &Component, options: &Layer) -> Result<bool, Error> {
+    fn is_on(&self, component: &Component, options: &OptionSet) -> Result<bool, Error> {
         if options.without.contains(&component.name) {
             return Ok(false);
         }
@@ -662,7 +662,7 @@ impl Instance<'_> {
 
     /// Selects the components of a run of `up` or `restart` whose saved
     /// options are `saved`.
-    fn select<'c>(&self, components: &'c [Component], saved: &Layer) -> Result<Selection<'c>, Error> {
+    fn select<'c>(&self, components: &'c [Component], saved: &OptionSet) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
         let mut options = declared_defaults(&specs).under(&self.defaults.merged).under(saved);
         // Hooks read the limit from the containment settings.
@@ -696,7 +696,7 @@ impl Instance<'_> {
     /// the files of the run, with `options` as the saved options, and the
     /// memory limit, which containment is given. Returns the limit, in
     /// bytes, with what it covers.
-    fn save_run(&self, options: &Layer, run: &Prepared) -> Result<Option<(u64, MemoryCoverage)>, Error> {
+    fn save_run(&self, options: &OptionSet, run: &Prepared) -> Result<Option<(u64, MemoryCoverage)>, Error> {
         self.save_files(options, &run.settings)?;
         self.apply_memory_limit(&run.settings)
     }
@@ -791,7 +791,7 @@ impl Instance<'_> {
     }
 
     /// The components of `components` that are on for a run with `options`.
-    fn components_on<'c>(&self, components: &'c [Component], options: &Layer) -> Result<Vec<&'c Component>, Error> {
+    fn components_on<'c>(&self, components: &'c [Component], options: &OptionSet) -> Result<Vec<&'c Component>, Error> {
         let mut on = Vec::new();
         for component in components {
             if self.is_on(component, options)? {
@@ -871,7 +871,7 @@ impl Instance<'_> {
 
     /// Writes the files that `up` and `restart` write before they stop or
     /// start anything.
-    fn save_files(&self, options: &Layer, settings: &Data) -> Result<(), Error> {
+    fn save_files(&self, options: &OptionSet, settings: &Data) -> Result<(), Error> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
@@ -898,8 +898,8 @@ impl Instance<'_> {
     ) -> Result<(), Error> {
         options.check_names(components)?;
         self.read_saved_ports();
-        let last = Layer::load(&self.options_file())?;
-        let mut saved = last.under(&options.layer);
+        let last = OptionSet::load(&self.options_file())?;
+        let mut saved = last.under(&options.saved);
         // A default limit comes back unless the saved options say `none`.
         if saved.values.get(memory::OPTION).is_some_and(|value| value == memory::NONE)
             && !self.defaults.merged.values.contains_key(memory::OPTION)
@@ -920,7 +920,7 @@ impl Instance<'_> {
         for (file, argument) in self.defaults.kept_under(&saved) {
             print(out, &format!("from {file}: {argument}\n"))?;
         }
-        for argument in last.kept_under(&options.layer).arguments() {
+        for argument in last.kept_under(&options.saved).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
         let mut run = self.prepare(components, self.select(components, &saved)?, None)?;
@@ -1046,7 +1046,7 @@ impl Instance<'_> {
             )));
         }
         self.read_saved_ports();
-        let saved = Layer::load(&self.options_file())?;
+        let saved = OptionSet::load(&self.options_file())?;
         let selection = self.select(components, &saved)?;
         if !selection.on.iter().any(|on| on.name == name) {
             let by_predicate =

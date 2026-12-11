@@ -105,7 +105,7 @@ pub(crate) fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 
 /// `path` as a person reads it: with `~` in place of the home directory of
 /// the environment `env`, when `path` is in that directory.
-pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
+pub(crate) fn tilde_path(path: &Path, env: &BTreeMap<String, String>) -> String {
     // Every absolute path is in a home that is the root directory.
     let home = home(env).filter(|home| home.is_absolute() && home.parent().is_some());
     // A path that berth made canonical is in the canonical home.
@@ -127,7 +127,7 @@ impl Configuration {
             Applies::Broken(fault) => Some(format!(
                 "warning: the project {} is ignored: {}: {fault}\n",
                 project.name,
-                shown(&project.config_file, env)
+                tilde_path(&project.config_file, env)
             )),
             _ => None,
         });
@@ -140,11 +140,11 @@ impl Configuration {
 /// places where configuration can go, and, when the user directory
 /// `has_projects`, says where to see whether each applies.
 pub(crate) fn nothing_configured(root: &Path, env: &BTreeMap<String, String>, has_projects: bool) -> Error {
-    let repository = shown(&root.join(REPOSITORY_FILE), env);
+    let repository = tilde_path(&root.join(REPOSITORY_FILE), env);
     let (user, project) = match user_dir(env) {
         Some(dir) => {
             let project = dir.join(projects::PROJECTS_DIR).join("NAME").join(projects::PROJECT_FILE);
-            (shown(&dir.join(USER_FILE), env), shown(&project, env))
+            (tilde_path(&dir.join(USER_FILE), env), tilde_path(&project, env))
         }
         // Neither `XDG_CONFIG_HOME` nor `HOME` says where the directory is.
         None => (
@@ -162,7 +162,7 @@ pub(crate) fn nothing_configured(root: &Path, env: &BTreeMap<String, String>, ha
          \x20 {repository}, for everyone who uses the repository\n\
          \x20 {user}, for you in every repository\n\
          \x20 {project}, for you in the repositories that the project names{hint}",
-        shown(root, env)
+        tilde_path(root, env)
     ))
 }
 

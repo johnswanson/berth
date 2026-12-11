@@ -9,7 +9,7 @@ use crate::Error;
 use crate::component::{Component, Data, RunState};
 use crate::layer::Kind;
 use crate::layers;
-use crate::options::Layer;
+use crate::options::OptionSet;
 use crate::state::State;
 
 impl Instance<'_> {
@@ -27,10 +27,10 @@ impl Instance<'_> {
         } else {
             let ordered: Vec<&str> =
                 all_in_order(components)?.iter().map(|component| component.name.as_str()).collect();
-            let layer_lines = self.layers.iter().map(|layer| {
-                format!("layer {}: {}\n", layer.kind.label(), layers::shown(&layer.config_file, self.env))
+            let layer_lines = self.config_layers.iter().map(|layer| {
+                format!("layer {}: {}\n", layer.kind.label(), layers::tilde_path(&layer.config_file, self.env))
             });
-            let layer_lines = match self.layers {
+            let layer_lines = match self.config_layers {
                 [] => "layers: none\n".to_string(),
                 _ => layer_lines.collect(),
             };
@@ -94,7 +94,7 @@ impl Instance<'_> {
         let settings = self.saved_or_bare_settings()?;
         let state = State::load(&self.state_file())?;
         let ports = self.ports.borrow().ports().to_data();
-        let on = self.select(components, &Layer::load(&self.options_file())?)?.on;
+        let on = self.select(components, &OptionSet::load(&self.options_file())?)?.on;
 
         let mut records = serde_json::Map::new();
         for component in all_in_order(components)? {
@@ -135,7 +135,7 @@ impl Instance<'_> {
             .map(|member| json!({ "pid": member.pid, "component": member.component }))
             .collect();
         let layers: Vec<Data> = self
-            .layers
+            .config_layers
             .iter()
             .map(|layer| {
                 let name = match &layer.kind {
@@ -165,7 +165,7 @@ fn extra_fields(said: &Data) -> Data {
 }
 
 /// `value` as a person reads it: a text bare, and other data as JSON.
-fn shown(value: &Data) -> String {
+fn as_text(value: &Data) -> String {
     match value {
         Data::String(text) => text.clone(),
         other => other.to_string(),
@@ -179,8 +179,8 @@ fn shown(value: &Data) -> String {
 fn text_of(report: &Data, layer_lines: &str, ordered: &[&str]) -> String {
     let mut text = format!(
         "instance {}\ndirectory {}\n{layer_lines}",
-        shown(&report["identity"]),
-        shown(&report["instance_dir"])
+        as_text(&report["identity"]),
+        as_text(&report["instance_dir"])
     );
     let mut listed = 0;
     for name in ordered {
@@ -194,7 +194,7 @@ fn text_of(report: &Data, layer_lines: &str, ordered: &[&str]) -> String {
             (false, _) => RunState::Stopped.name().to_string(),
             (true, true) => "running, ready".to_string(),
             (true, false) => match record.get("ready_error") {
-                Some(error) => format!("running, not ready: {}", shown(error)),
+                Some(error) => format!("running, not ready: {}", as_text(error)),
                 None => "running, not ready".to_string(),
             },
         };
@@ -206,15 +206,15 @@ fn text_of(report: &Data, layer_lines: &str, ordered: &[&str]) -> String {
             text += &format!(
                 "  port {label}: {} ({}{unused})\n",
                 given["port"],
-                shown(&given["source"])
+                as_text(&given["source"])
             );
         }
         match &record["log"] {
             Data::Null => text += &format!("  log: berth logs {name}\n"),
-            log => text += &format!("  log: {}\n", shown(log)),
+            log => text += &format!("  log: {}\n", as_text(log)),
         }
         for (field, value) in record["extra"].as_object().into_iter().flatten() {
-            text += &format!("  {field}: {}\n", shown(value));
+            text += &format!("  {field}: {}\n", as_text(value));
         }
     }
     if listed == 0 && report["components"].as_object().is_some_and(|records| !records.is_empty()) {
@@ -228,7 +228,7 @@ fn text_of(report: &Data, layer_lines: &str, ordered: &[&str]) -> String {
     for process in processes {
         let component = match &process["component"] {
             Data::Null => "(no component)".to_string(),
-            component => shown(component),
+            component => as_text(component),
         };
         text += &format!("  {} {component}\n", process["pid"]);
     }

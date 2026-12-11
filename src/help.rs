@@ -63,7 +63,7 @@ pub(crate) fn of_setup(
     for component in components {
         let (file, replaces) = match &component.origin {
             Origin::File { kind, path, replaces } => {
-                (format!("{}, {}:", kind.label(), layers::shown(path, env)), replaces.as_slice())
+                (format!("{}, {}:", kind.label(), layers::tilde_path(path, env)), replaces.as_slice())
             }
             Origin::Caller => ("built into berth:".to_string(), &[][..]),
         };
@@ -97,7 +97,7 @@ pub(crate) fn of_setup(
     }
 
     if let Some(dir) = layers::projects_dir(env).filter(|_| !configuration.projects.is_empty()) {
-        help += &format!("\nProjects in {}:\n", layers::shown(&dir, env));
+        help += &format!("\nProjects in {}:\n", layers::tilde_path(&dir, env));
         let rows: Vec<(String, String)> = configuration
             .projects
             .iter()
