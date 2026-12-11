@@ -9,8 +9,9 @@ use serde_json::json;
 use crate::Error;
 use crate::component::Data;
 
-/// The saved options of `up` from one source: the command line, or the
-/// instance's saved options. A one-run option is never part of a layer, so
+/// The saved options of `up` from one source: the command line, the
+/// instance's saved options, the user's default options, or the defaults that
+/// the option specifications declare. A one-run option is never part of a layer, so
 /// it cannot be saved.
 ///
 /// A name is on at most one of the two lists.

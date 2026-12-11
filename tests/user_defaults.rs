@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use berth::containment::{Containment, Member, MemoryCoverage, Start};
+use berth::containment::{BestEffort, Containment, Member, MemoryCoverage, Start};
 use berth::{Data, Description, Error, Invocation};
 use serde_json::json;
 
@@ -193,8 +193,7 @@ fn opt_in(description: Description) -> Description {
 }
 
 #[test]
-fn an_option_resolves_as_the_command_line_over_the_saved_value_over_the_users_default_over_the_declared_default()
- {
+fn an_option_resolves_as_the_command_line_over_the_saved_over_the_users_default_over_the_declared() {
     let fixture = Fixture::new();
     let components = [fixture.reader()];
 
@@ -465,4 +464,35 @@ fn up_adds_the_instance_directory_to_the_exclude_file_when_it_cannot_ask_git() {
     fixture.run_in(&env, &NoProcesses, &[fixture.fake("web")], &["up"]).unwrap();
 
     assert!(fixture.exclude().ends_with("/local/dev-instance/\n"), "{}", fixture.exclude());
+}
+
+/// Stops every process of the instance of the worktree at `root` when
+/// dropped, so that a failed test leaves nothing behind. The processes are
+/// found by the identity of the test's own temporary worktree.
+struct StopOnDrop(PathBuf);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = BestEffort.stop(&berth::identity_for_root(&self.0), None, Duration::ZERO);
+    }
+}
+
+#[test]
+fn stop_finds_the_processes_of_the_instance_after_the_instance_directory_changes() {
+    let fixture = Fixture::with_config("instance_dir = \"first\"\n");
+    let _guard = StopOnDrop(fixture.root());
+    let script = "echo $$ > web.pid; exec sleep 30";
+    let components = [Description::process("web", common::sh(script))];
+    let env = fixture.env_with_path();
+
+    fixture.run_in(&env, &BestEffort, &components, &["up"]).unwrap();
+    let pid = common::pid_from_file(&fixture.root().join("web.pid"));
+    assert!(fixture.root().join("first/logs/web.log").is_file(), "the log is not in first/");
+
+    fixture.write_config("instance_dir = \"second\"\n");
+    let status = fixture.run_in(&env, &BestEffort, &components, &["status"]).unwrap();
+    assert!(status.ends_with("\nweb: running\n"), "{status}");
+    fixture.run_in(&env, &BestEffort, &components, &["stop"]).unwrap();
+
+    common::wait_for("the process to end", || !common::alive(pid));
 }

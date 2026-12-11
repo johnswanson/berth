@@ -60,6 +60,8 @@ pub struct Invocation<'a> {
     /// also says where the user directory is: `berth` under
     /// `XDG_CONFIG_HOME` when that holds an absolute path, else under
     /// `.config` in `HOME`. With neither variable there is no user directory.
+    /// `up` runs git with this environment, to ask whether the repository
+    /// ignores the instance directory.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
