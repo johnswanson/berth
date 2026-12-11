@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
-use crate::containment::{Containment, Start};
+use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::mapper::UserMapper;
 use crate::options::{Layer, Spec, declared};
@@ -18,7 +18,7 @@ use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View}
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
 use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
-use crate::{Error, help, identity_for_root};
+use crate::{Error, help, identity_for_root, memory};
 
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -40,6 +40,10 @@ Commands:
 Options of up, which the instance saves for the next up:
   --with NAME[:VERSION]  Turn on the component NAME
   --without NAME         Turn off the component NAME
+  --memory-limit SIZE    Limit the memory of the whole instance to SIZE: a
+                         number of bytes, or a number with K, M, G, or T, such
+                         as 4G. Where berth cannot limit the whole instance,
+                         up says so. none removes the limit
 
 Options of up, for one run:
   --wait                 Return only when every component is ready
@@ -255,6 +259,12 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
             Long("without") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 options.layer.add_without(&value.to_string_lossy());
+            }
+            Long(memory::OPTION) if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                let value = value.to_string_lossy().into_owned();
+                memory::parse(&value)?;
+                options.layer.values.insert(memory::OPTION.to_string(), value);
             }
             Long("wait") if subcommand == Some(Subcommand::Up) => options.wait = true,
             Long("timeout") if subcommand == Some(Subcommand::Up) => {
@@ -604,10 +614,25 @@ impl Instance<'_> {
         })
     }
 
-    /// The settings of a run of `up` or `restart` with `options`, as they
-    /// are before the first configure hook.
-    fn settings_of_run(&self, options: Data) -> Data {
+    /// The options of a run of `up` or `restart` whose saved options are
+    /// `saved`: the options that hooks receive, and the memory limit that
+    /// the options give, in bytes.
+    fn resolve(&self, components: &[Component], saved: &Layer) -> Result<(Layer, Option<u64>), Error> {
+        let specs = specs_of(components, self.mapper);
+        let mut resolved = declared(&specs).under(&self.defaults).under(saved);
+        // Hooks read the limit from the containment settings.
+        let limit = match resolved.values.remove(memory::OPTION) {
+            Some(value) => memory::parse(&value)?,
+            None => None,
+        };
+        Ok((resolved, limit))
+    }
+
+    /// The settings of a run of `up` or `restart` with `options` and the
+    /// memory limit `limit`, as they are before the first configure hook.
+    fn settings_of_run(&self, options: Data, limit: Option<u64>) -> Data {
         let mut settings = self.settings(options);
+        settings[memory::CONTAINMENT] = memory::settings(self.containment.kind(), limit);
         settings[ENV] = json!({});
         settings[SECRET_ENV] = json!({});
         settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
@@ -631,6 +656,8 @@ impl Instance<'_> {
             let environment = Environment::of(&settings)
                 .map_err(|e| Error::new(format!("component {}: {e}", component.name)))?;
             self.environment.replace(environment);
+            memory::limit_of(&settings)
+                .map_err(|e| Error::new(format!("component {}: {e}", component.name)))?;
         }
         Ok(settings)
     }
@@ -758,6 +785,15 @@ impl Instance<'_> {
         self.write_environment_file()
     }
 
+    /// Gives containment the memory limit that `settings` hold, or removes
+    /// the limit of the instance when they hold none. Returns the limit, in
+    /// bytes, with what it covers.
+    fn apply_memory_limit(&self, settings: &Data) -> Result<Option<(u64, MemoryCoverage)>, Error> {
+        let limit = memory::limit_of(settings)?;
+        let coverage = self.containment.limit_memory(&self.identity, limit)?;
+        Ok(limit.map(|bytes| (bytes, coverage)))
+    }
+
     fn up(
         &self,
         components: &[Component],
@@ -767,17 +803,22 @@ impl Instance<'_> {
         options.check_names(components)?;
         self.read_saved_ports();
         let last = Layer::load(&self.options_file())?;
-        let saved = last.under(&options.layer);
+        let mut saved = last.under(&options.layer);
+        // A default limit comes back unless the saved options say `none`.
+        if saved.values.get(memory::OPTION).is_some_and(|value| value == memory::NONE)
+            && !self.defaults.values.contains_key(memory::OPTION)
+        {
+            saved.values.remove(memory::OPTION);
+        }
         for argument in self.defaults.kept_under(&saved).arguments() {
             print(out, &format!("from the config file: {argument}\n"))?;
         }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let specs = specs_of(components, self.mapper);
-        let resolved = declared(&specs).under(&self.defaults).under(&saved);
+        let (resolved, limit) = self.resolve(components, &saved)?;
         let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
-        let settings = self.settings_of_run(resolved.to_data());
+        let settings = self.settings_of_run(resolved.to_data(), limit);
         self.assign_ports(components, &ordered, &settings)?;
         let settings = self.configure(&ordered, settings)?;
         let mut state = State::load(&self.state_file())?;
@@ -785,6 +826,16 @@ impl Instance<'_> {
         self.check_ports_free(&plan)?;
 
         self.save_files(&saved, &settings)?;
+        if let Some((bytes, MemoryCoverage::NotEnforced)) = self.apply_memory_limit(&settings)? {
+            print(
+                out,
+                &format!(
+                    "memory limit {}: berth cannot limit the memory of the whole instance on this \
+                     machine, so the limit covers only the components that apply it themselves\n",
+                    memory::size(bytes)
+                ),
+            )?;
+        }
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -902,8 +953,7 @@ impl Instance<'_> {
         }
         self.read_saved_ports();
         let saved = Layer::load(&self.options_file())?;
-        let specs = specs_of(components, self.mapper);
-        let resolved = declared(&specs).under(&self.defaults).under(&saved);
+        let (resolved, limit) = self.resolve(components, &saved)?;
         let on = self.on(components, &resolved)?;
         if !on.iter().any(|on| on.name == name) {
             let by_predicate = component.on.is_some() && !resolved.without.iter().any(|n| n == name);
@@ -920,7 +970,7 @@ impl Instance<'_> {
             }));
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.settings_of_run(resolved.to_data());
+        let settings = self.settings_of_run(resolved.to_data(), limit);
         self.assign_ports(components, &ordered, &settings)?;
         let settings = self.configure(&ordered, settings)?;
         let mut state = State::load(&self.state_file())?;
@@ -928,6 +978,7 @@ impl Instance<'_> {
         let restart_value = self.restart_value(component, &settings)?;
 
         self.save_files(&saved, &settings)?;
+        self.apply_memory_limit(&settings)?;
         let outcome = self
             .stop_one(component, &prior, &state)
             .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state));

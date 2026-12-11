@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{COMPONENT_VAR, Containment, IDENTITY_VAR, Member, MemoryCoverage, Start};
+use super::{COMPONENT_VAR, Containment, IDENTITY_VAR, Kind, Member, MemoryCoverage, Start};
 use crate::Error;
 
 /// Containment by the kernel, through the systemd manager of the user's
@@ -374,5 +374,9 @@ impl Containment for Systemd {
             }
         }
         Ok(MemoryCoverage::WholeInstance)
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::KernelEnforced
     }
 }

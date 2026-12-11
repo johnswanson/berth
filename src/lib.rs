@@ -9,6 +9,7 @@ mod help;
 mod identity;
 mod lua;
 mod mapper;
+mod memory;
 mod options;
 mod ports;
 mod order;
