@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::Error;
 use crate::engine::Helpers;
+use crate::options::Spec;
 
 /// Plain data: what settings, options, component state, and the arguments
 /// and results of hooks are made of.
@@ -60,6 +61,11 @@ impl From<Hook> for Field {
 ///   component off unless `--with` names it.
 /// - `on`, a hook from the options to true or false: decides whether the
 ///   component is on, in place of `on_by_default` and `--with`.
+/// - `options`, a list of option specifications: each adds an option
+///   `--NAME VALUE` to `up`, which the instance saves. A specification is a
+///   record with `name`, text, required, and three optional texts: `value`,
+///   what `--help` calls the value; `default`, the value when the option was
+///   never given; and `help`, one line for `--help`.
 /// - `configure`, a hook from the settings to the settings, changed.
 /// - `start`, a hook from a context to the component's state.
 /// - `ready`, a hook from a context to true or false: false means not yet,
@@ -73,7 +79,9 @@ impl From<Hook> for Field {
 /// The settings are a record with `root`, `instance_dir`, `identity`,
 /// `options`, and whatever configure hooks added. The options of `up` are a
 /// record with `with`, a list of records with a `name` and, when one was
-/// given, a `version`, and `without`, a list of names. A context is a record
+/// given, a `version`; `without`, a list of names; and one text for each
+/// option that a component adds, under the option's name, when the option
+/// was given or has a default. A context is a record
 /// with `settings`, `state`, and, for `stop`, `down`.
 ///
 /// The fields `off_message`, `ports`, `restart_value`, and `logs`
@@ -161,6 +169,8 @@ enum Kind {
     List { of: &'static str },
     Boolean,
     Function,
+    /// A list of option specifications, which `Spec::list` checks further.
+    Options,
 }
 
 /// Every field that a description may have.
@@ -171,6 +181,7 @@ const FIELDS: &[(&str, Kind)] = &[
     ("on_by_default", Kind::Boolean),
     ("on", Kind::Function),
     ("off_message", Kind::Text),
+    ("options", Kind::Options),
     ("ports", Kind::List { of: "labels" }),
     ("configure", Kind::Function),
     ("restart_value", Kind::Function),
@@ -188,6 +199,7 @@ impl Kind {
             (Kind::List { .. }, Field::Data(Data::Array(items))) => items.iter().all(Data::is_string),
             (Kind::Boolean, Field::Data(Data::Bool(_))) => true,
             (Kind::Function, Field::Hook(_)) => true,
+            (Kind::Options, Field::Data(Data::Array(items))) => items.iter().all(Data::is_object),
             _ => false,
         }
     }
@@ -198,6 +210,7 @@ impl Kind {
             Kind::List { of } => format!("a list of {of}"),
             Kind::Boolean => "true or false".to_string(),
             Kind::Function => "a function".to_string(),
+            Kind::Options => "a list of option specifications".to_string(),
         }
     }
 }
@@ -222,6 +235,7 @@ pub(crate) struct Component {
     pub before: Vec<String>,
     pub on_by_default: bool,
     pub on: Option<Hook>,
+    pub options: Vec<Spec>,
     pub configure: Option<Hook>,
     pub start: Option<Hook>,
     pub ready: Option<Hook>,
@@ -271,8 +285,13 @@ impl Component {
                 )));
             }
         }
+        let options = match description.get("options") {
+            Some(Field::Data(field)) => Spec::list(&name, field)?,
+            _ => Vec::new(),
+        };
         Ok(Component {
             name,
+            options,
             after: description.names_field("after"),
             before: description.names_field("before"),
             on_by_default: !matches!(
@@ -299,6 +318,16 @@ impl Component {
                     "two components have the name \"{}\"",
                     component.name
                 )));
+            }
+            for spec in &component.options {
+                let same = |earlier: &&Component| earlier.options.iter().any(|o| o.name == spec.name);
+                if let Some(earlier) = components.iter().find(same) {
+                    return Err(Error::new(format!(
+                        "component {}: the field \"options\": the component {} already adds the \
+                         option --{}",
+                        component.name, earlier.name, spec.name
+                    )));
+                }
             }
             components.push(component);
         }

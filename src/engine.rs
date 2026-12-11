@@ -9,10 +9,11 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
-use crate::{Error, identity_for_root};
+use crate::{Error, help, identity_for_root};
 
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -28,9 +29,11 @@ Commands:
   status  Show which components are running
   stop    Stop every process of the instance, and keep its files
 
-Options of up, for one run:
-  --with NAME[:VERSION]  Turn on the component NAME, which is off by default
+Options of up, which the instance saves for the next up:
+  --with NAME[:VERSION]  Turn on the component NAME
   --without NAME         Turn off the component NAME
+
+Options of up, for one run:
   --wait                 Return only when every component is ready
   --timeout SECONDS      Fail when a component is not ready SECONDS after it
                          started (default 300); the component is left running
@@ -92,9 +95,21 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 /// wait on `clock`.
 pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
     let user = crate::userdir::load(invocation.env, invocation.components);
-    let (root_option, subcommand, options) = parse(invocation.args)?;
+    let descriptions = [invocation.components, &user.components].concat();
+    let checked = Component::check_all(&descriptions);
+    let specs: Vec<&Spec> = match &checked {
+        Ok(components) => components.iter().flat_map(|component| &component.options).collect(),
+        Err(_) => Vec::new(),
+    };
+    let (root_option, subcommand, options) = match parse(invocation.args, &specs) {
+        Ok(parsed) => parsed,
+        // A description that failed its check, or a file that did not load,
+        // may be why an option is unknown.
+        Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
+    };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
+        print(invocation.out, &help::of_components(&checked?))?;
         return user.error.map_or(Ok(()), Err);
     }
     let root = match (&root_option, invocation.root) {
@@ -117,8 +132,7 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
     {
         return Err(error.clone());
     }
-    let descriptions = [invocation.components, &user.components].concat();
-    let components = Component::check_all(&descriptions)?;
+    let components = checked?;
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),
@@ -137,12 +151,12 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
     result.and(user.error.map_or(Ok(()), Err))
 }
 
-/// The options of `up` that say which components are on.
+/// The options of `up`, as the command line gave them.
 #[derive(Default)]
 struct Options {
-    /// Each name with its version, when the option gave one.
-    with: Vec<(String, Option<String>)>,
-    without: Vec<String>,
+    /// The options that `up` saves. An option for one run is a field beside
+    /// this one, and so is never saved.
+    layer: Layer,
     /// Whether `--wait` was given.
     wait: bool,
     /// The value of `--timeout`, when it was given.
@@ -150,34 +164,10 @@ struct Options {
 }
 
 impl Options {
-    /// Takes one value of `--with`: `NAME` or `NAME:VERSION`.
-    fn add_with(&mut self, value: &str) -> Result<(), Error> {
-        let (name, version) = match value.split_once(':') {
-            Some((name, version)) => (name, Some(version)),
-            None => (value, None),
-        };
-        if name.is_empty() || version == Some("") {
-            return Err(Error::new(format!(
-                "--with {value}: the value must be NAME or NAME:VERSION"
-            )));
-        }
-        self.with.retain(|(earlier, _)| earlier != name);
-        self.without.retain(|earlier| earlier != name);
-        self.with.push((name.to_string(), version.map(str::to_string)));
-        Ok(())
-    }
-
-    /// Takes one value of `--without`: a name.
-    fn add_without(&mut self, name: &str) {
-        self.with.retain(|(earlier, _)| earlier != name);
-        self.without.retain(|earlier| earlier != name);
-        self.without.push(name.to_string());
-    }
-
     /// Fails when an option names a component that is not in `components`.
     fn check_names(&self, components: &[Component]) -> Result<(), Error> {
-        let with = self.with.iter().map(|(name, _)| ("--with", name));
-        let without = self.without.iter().map(|name| ("--without", name));
+        let with = self.layer.with.iter().map(|(name, _)| ("--with", name));
+        let without = self.layer.without.iter().map(|name| ("--without", name));
         for (option, name) in with.chain(without) {
             if !components.iter().any(|component| &component.name == name) {
                 return Err(Error::new(if components.is_empty() {
@@ -192,21 +182,9 @@ impl Options {
         }
         Ok(())
     }
-
-    fn to_data(&self) -> Data {
-        let with: Vec<Data> = self
-            .with
-            .iter()
-            .map(|(name, version)| match version {
-                Some(version) => json!({ "name": name, "version": version }),
-                None => json!({ "name": name }),
-            })
-            .collect();
-        json!({ "with": with, "without": self.without })
-    }
 }
 
-fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
+fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
     use lexopt::prelude::*;
 
     let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
@@ -223,11 +201,11 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
             Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
             Long("with") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.add_with(&value.to_string_lossy())?;
+                options.layer.add_with(&value.to_string_lossy())?;
             }
             Long("without") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.add_without(&value.to_string_lossy());
+                options.layer.add_without(&value.to_string_lossy());
             }
             Long("wait") if subcommand == Some(Subcommand::Up) => options.wait = true,
             Long("timeout") if subcommand == Some(Subcommand::Up) => {
@@ -239,6 +217,14 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
                     ))
                 })?;
                 options.timeout = Some(Duration::from_secs(seconds));
+            }
+            Long(name)
+                if subcommand == Some(Subcommand::Up)
+                    && specs.iter().any(|spec| spec.name == name) =>
+            {
+                let name = name.to_string();
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.layer.values.insert(name, value.to_string_lossy().into_owned());
             }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
@@ -310,6 +296,10 @@ struct Instance<'a> {
 }
 
 impl Instance<'_> {
+    fn options_file(&self) -> PathBuf {
+        self.dir.join("options.json")
+    }
+
     fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
     }
@@ -319,7 +309,7 @@ impl Instance<'_> {
     }
 
     /// Whether `component` is on for a run with `options`.
-    fn is_on(&self, component: &Component, options: &Options) -> Result<bool, Error> {
+    fn is_on(&self, component: &Component, options: &Layer) -> Result<bool, Error> {
         if options.without.contains(&component.name) {
             return Ok(false);
         }
@@ -398,20 +388,30 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         options.check_names(components)?;
+        let options_file = self.options_file();
+        let last = Layer::load(&options_file)?;
+        for argument in last.kept_under(&options.layer).arguments() {
+            print(out, &format!("from the last up: {argument}\n"))?;
+        }
+        let saved = last.under(&options.layer);
+        let specs: Vec<&Spec> =
+            components.iter().flat_map(|component| &component.options).collect();
+        let resolved = declared(&specs).under(&saved);
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
-            if self.is_on(component, options)? {
+            if self.is_on(component, &resolved)? {
                 on.push(component);
             }
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.configure(&ordered, self.settings(options.to_data()))?;
+        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
         let context = json!({ "settings": settings, "state": null });
 
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
+        saved.save(&options_file)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
