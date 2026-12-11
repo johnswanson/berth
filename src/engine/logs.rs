@@ -64,11 +64,8 @@ impl Instance<'_> {
             return self.print_log_file(name, options, out);
         };
         self.read_saved_ports();
-        let context = json!({
-            "settings": self.saved_settings()?,
-            "state": State::load(&self.state_file())?.of(name),
-            "logs": { "tail": options.tail, "follow": options.follow },
-        });
+        let mut context = State::load(&self.state_file())?.context(name, &self.saved_settings()?);
+        context["logs"] = json!({ "tail": options.tail, "follow": options.follow });
         let out = RefCell::new(out);
         let printer = |text: &str| {
             let mut out = out.borrow_mut();

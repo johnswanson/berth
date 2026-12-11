@@ -30,6 +30,34 @@ impl Hook {
     }
 }
 
+/// Whether a component runs: the `state` field of what a status hook returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunState {
+    Running,
+    Stopped,
+}
+
+impl RunState {
+    pub fn of(running: bool) -> RunState {
+        if running { RunState::Running } else { RunState::Stopped }
+    }
+
+    /// The text of the state in the result of a status hook.
+    pub fn name(self) -> &'static str {
+        match self {
+            RunState::Running => "running",
+            RunState::Stopped => "stopped",
+        }
+    }
+
+    /// The state that the result `said` of a status hook gives, or `None`
+    /// when the result has no `state` field with the text of a state.
+    pub fn said_by(said: &Data) -> Option<RunState> {
+        let name = said.get("state")?.as_str()?;
+        [RunState::Running, RunState::Stopped].into_iter().find(|state| state.name() == name)
+    }
+}
+
 /// The value of one field of a description.
 #[derive(Clone)]
 pub enum Field {
@@ -180,7 +208,7 @@ impl Description {
             })
             .hook("status", move |helpers, _| {
                 let running = helpers.has_processes(&status_name)?;
-                Ok(json!({ "state": if running { "running" } else { "stopped" } }))
+                Ok(json!({ "state": RunState::of(running).name() }))
             })
     }
 

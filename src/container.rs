@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use serde_json::json;
 
 use crate::Error;
-use crate::component::Data;
+use crate::component::{Data, RunState};
 
 /// The container program that berth runs unless the config file names
 /// another.
@@ -516,7 +516,7 @@ impl Found {
     /// What a status hook returns for the container.
     pub(crate) fn status(&self) -> Data {
         json!({
-            "state": if self.running { "running" } else { "stopped" },
+            "state": RunState::of(self.running).name(),
             "image": self.image,
         })
     }

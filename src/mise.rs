@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::component::{Data, Description};
+use crate::component::{Data, Description, RunState};
 use crate::containment::{COMPONENT_VAR, IDENTITY_VAR};
 use crate::environment::{ENV, SECRET_ENV};
 use crate::Error;
@@ -39,7 +39,7 @@ pub fn component() -> Description {
         .hook("status", |_, context| {
             let file = file_of(&context["settings"]);
             let (_, has_block) = without_block(&file, &read(&file)?)?;
-            Ok(json!({ "state": if has_block { "running" } else { "stopped" } }))
+            Ok(json!({ "state": RunState::of(has_block).name() }))
         })
         .hook("stop", |_, context| stop(context))
 }

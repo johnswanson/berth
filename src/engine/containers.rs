@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::Helpers;
 use crate::Error;
-use crate::component::Data;
+use crate::component::{Data, RunState};
 use crate::container::{Commands, Definition, Found, Wanted, fetch, name_of, no_such_image};
 use crate::versions::{self, Word};
 
@@ -232,7 +232,7 @@ impl Helpers<'_> {
     pub(crate) fn container_status(&self, definition: &Data) -> Result<Data, Error> {
         Ok(match self.containers_of(&name_of(definition)?)?.first() {
             Some(found) => found.status(),
-            None => json!({ "state": "stopped" }),
+            None => json!({ "state": RunState::Stopped.name() }),
         })
     }
 

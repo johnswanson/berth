@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults};
-use crate::component::{Component, Data, Description, Hook, names_of};
+use crate::component::{Component, Data, Description, Hook, RunState, names_of};
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
@@ -196,6 +196,16 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
     result.and(user.error.map_or(Ok(()), Err))
+}
+
+/// Whether the component `name` is ready, when its ready hook returned
+/// `said`. Fails when `said` is neither true nor false.
+fn ready_said_by(name: &str, said: &Data) -> Result<bool, Error> {
+    said.as_bool().ok_or_else(|| {
+        Error::new(format!(
+            "component {name}: the ready hook must return true or false, and it returned {said}"
+        ))
+    })
 }
 
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
@@ -668,10 +678,9 @@ impl Instance<'_> {
         if component.status.is_none() {
             return Ok(with_processes.contains(&component.name));
         }
-        match said.get("state").and_then(Data::as_str) {
-            Some("running") => Ok(true),
-            Some("stopped") => Ok(false),
-            _ => Err(Error::new(format!(
+        match RunState::said_by(said) {
+            Some(state) => Ok(state == RunState::Running),
+            None => Err(Error::new(format!(
                 "component {}: the status hook must return a record whose state is \
                  \"running\" or \"stopped\", and it returned {said}",
                 component.name
@@ -717,8 +726,7 @@ impl Instance<'_> {
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let with_processes = self.with_processes()?;
         let is_running = |component: &Component| {
-            let context = json!({ "settings": prior, "state": state.of(&component.name) });
-            self.is_running(component, &context, &with_processes)
+            self.is_running(component, &state.context(&component.name, &prior), &with_processes)
         };
         let mut steps = Vec::new();
         for component in ordered {
@@ -884,12 +892,7 @@ impl Instance<'_> {
     /// group.
     fn stop_one(&self, component: &Component, settings: &Data, state: &State) -> Result<(), Error> {
         if let Some(stop) = &component.stop {
-            let context = json!({
-                "settings": settings,
-                "state": state.of(&component.name),
-                "down": false,
-            });
-            self.call(stop, &context)?;
+            self.call(stop, &state.stop_context(&component.name, settings, false))?;
         }
         self.containment.stop(&self.identity, Some(&component.name), STOP_GRACE)
     }
@@ -904,7 +907,7 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         let Some(start) = &component.start else { return Ok(()) };
-        let context = json!({ "settings": settings, "state": state.of(&component.name) });
+        let context = state.context(&component.name, settings);
         let out = RefCell::new(out);
         let progress = |text: &str| {
             let mut out = out.borrow_mut();
@@ -985,14 +988,7 @@ impl Instance<'_> {
             let component = components.iter().find(|component| component.name == name);
             let ready = component.and_then(|component| component.ready.as_ref());
             let ready = ready.expect("an awaited component has a ready hook");
-            let context = json!({ "settings": settings, "state": state.of(name) });
-            match self.call(ready, &context)? {
-                Data::Bool(ready) => Ok(ready),
-                other => Err(Error::new(format!(
-                    "component {name}: the ready hook must return true or false, and it \
-                     returned {other}"
-                ))),
-            }
+            ready_said_by(name, &self.call(ready, &state.context(name, settings))?)
         })
     }
 

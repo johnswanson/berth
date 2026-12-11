@@ -46,6 +46,20 @@ impl State {
         self.components.get(name).and_then(|record| record.get("state")).cloned().unwrap_or(Data::Null)
     }
 
+    /// The context of a hook of the component `name` in a command whose
+    /// settings are `settings`: the settings, and the component's state.
+    pub fn context(&self, name: &str, settings: &Data) -> Data {
+        json!({ "settings": settings, "state": self.of(name) })
+    }
+
+    /// The context of the stop hook of the component `name`: its context,
+    /// and `down`, whether `berth down` is removing the instance.
+    pub fn stop_context(&self, name: &str, settings: &Data, down: bool) -> Data {
+        let mut context = self.context(name, settings);
+        context["down"] = json!(down);
+        context
+    }
+
     /// The restart value that the component `name` had when it last started.
     pub fn restart_value(&self, name: &str) -> Option<&Data> {
         self.components.get(name).and_then(|record| record.get("restart_value"))

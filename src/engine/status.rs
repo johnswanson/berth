@@ -4,9 +4,9 @@ use std::io::Write;
 
 use serde_json::json;
 
-use super::{Instance, every, print};
+use super::{Instance, every, print, ready_said_by};
 use crate::Error;
-use crate::component::{Component, Data};
+use crate::component::{Component, Data, RunState};
 use crate::options::Layer;
 use crate::state::State;
 
@@ -86,7 +86,7 @@ impl Instance<'_> {
                 continue;
             }
             let name = &component.name;
-            let context = json!({ "settings": settings, "state": state.of(name) });
+            let context = state.context(name, &settings);
             let said = match &component.status {
                 Some(hook) => self.call(hook, &context)?,
                 None => Data::Null,
@@ -94,7 +94,7 @@ impl Instance<'_> {
             let running = self.is_running_as(component, &said, &with_processes)?;
             let mut record = json!({
                 "on": on.iter().any(|on| on.name == *name),
-                "state": if running { "running" } else { "stopped" },
+                "state": RunState::of(running).name(),
                 "ready": running,
                 "ports": ports.get(name).cloned().unwrap_or_else(|| json!({})),
                 "log": match component.logs {
@@ -105,13 +105,7 @@ impl Instance<'_> {
             });
             if running && let Some(ready) = &component.ready {
                 match self.call(ready, &context) {
-                    Ok(Data::Bool(ready)) => record["ready"] = json!(ready),
-                    Ok(other) => {
-                        return Err(Error::new(format!(
-                            "component {name}: the ready hook must return true or false, and it \
-                             returned {other}"
-                        )));
-                    }
+                    Ok(said) => record["ready"] = json!(ready_said_by(name, &said)?),
                     Err(error) => {
                         record["ready"] = json!(false);
                         record["ready_error"] = json!(error.to_string());
@@ -161,8 +155,9 @@ fn text_of(report: &Data, ordered: &[&str]) -> String {
     for name in ordered {
         let Some(record) = report["components"].get(name) else { continue };
         let on = record["on"] == true;
-        let state = match (record["state"] == "running", record["ready"] == true) {
-            (false, _) if on => "stopped".to_string(),
+        let running = RunState::said_by(record) == Some(RunState::Running);
+        let state = match (running, record["ready"] == true) {
+            (false, _) if on => RunState::Stopped.name().to_string(),
             (false, _) => "off".to_string(),
             (true, true) => "running, ready".to_string(),
             (true, false) => match record.get("ready_error") {

@@ -31,11 +31,7 @@ impl Instance<'_> {
         let state = State::load(&self.state_file()).unwrap_or_default();
         let mut failure = None;
         for component in every(components)?.into_iter().rev() {
-            let context = json!({
-                "settings": settings,
-                "state": state.of(&component.name),
-                "down": down,
-            });
+            let context = state.stop_context(&component.name, &settings, down);
             if let Some(stop) = &component.stop
                 && let Err(error) = self.call(stop, &context)
             {
