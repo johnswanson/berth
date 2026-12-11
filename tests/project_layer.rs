@@ -830,3 +830,35 @@ fn a_remotes_entry_that_is_not_a_url_is_an_error_that_names_the_projects_config_
         assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
     }
 }
+
+/// A path of `to`, which is canonical, relative to the current directory of
+/// the test. It leaves the current directory and enters it again by its
+/// name, so that it has a segment that the canonical path lacks.
+fn relative(to: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let again = Path::new("..").join(here.file_name().unwrap());
+    let up = here.components().skip(1).map(|_| "..");
+    again.join(up.collect::<PathBuf>()).join(to.strip_prefix("/").unwrap())
+}
+
+#[test]
+fn a_deleted_root_that_is_named_by_a_relative_path_keeps_the_project_that_matches_its_path() {
+    let fixture = Fixture::new();
+    fixture.project_here("app", "components = [\"web.lua\"]\n");
+    fixture.in_project("app", "web.lua", &process("web", ""));
+    let project = "layer project app: ~/.config/berth/projects/app/config.toml\n";
+    std::fs::remove_dir_all(fixture.root()).unwrap();
+
+    for root in [fixture.root(), relative(&fixture.root())] {
+        let root = root.to_str().unwrap();
+        fixture.containment.calls.borrow_mut().clear();
+
+        let (status, result) = fixture.run_in(&fixture.home(), &["--root", root, "status"]);
+        result.unwrap();
+        assert!(status.contains(project), "the root {root}: {status}");
+
+        // The stop hook of the project's component runs.
+        fixture.run_in(&fixture.home(), &["--root", root, "stop"]).1.unwrap();
+        assert_eq!(fixture.calls(), ["kill web", "kill every process"], "the root {root}");
+    }
+}

@@ -232,27 +232,25 @@ pub(crate) fn root_of(args: &[String]) -> Option<PathBuf> {
     root
 }
 
-/// Reads the command line `args`: the value of a leading `--root`, the
-/// command, and its options. `specs` are the options that components and the
+/// Reads the command line `args`: the command and its options. A leading
+/// `--root` is read past: [`root_of`] gives its value. `specs` are the options that components and the
 /// port mapper add to `up`.
 pub(crate) fn parse(
     args: &[String],
     specs: &[&Spec],
-) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
+) -> Result<(Subcommand, Options), Error> {
     use lexopt::prelude::*;
 
     let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
     let mut parser = lexopt::Parser::from_args(args);
-    let mut root = None;
     let mut subcommand = None;
     let mut options = Options::default();
     while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
         match arg {
             Long("root") if subcommand.is_none() => {
-                let path = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                root = Some(PathBuf::from(path));
+                parser.value().map_err(|e| usage_error(e.to_string()))?;
             }
-            Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
+            Short('h') | Long("help") => return Ok((Subcommand::Help, options)),
             Long(name) => {
                 let name = name.to_string();
                 let core = OPTIONS
@@ -309,7 +307,7 @@ pub(crate) fn parse(
     if subcommand == Subcommand::Logs && options.component.is_none() {
         return Err(usage_error("logs: name the component whose log to print".to_string()));
     }
-    Ok((root, subcommand, options))
+    Ok((subcommand, options))
 }
 
 /// Reads the user's default options of `up` from `words`, the command-line
@@ -321,7 +319,7 @@ pub(crate) fn parse_defaults(
     components: &[Component],
 ) -> Result<Layer, Error> {
     let args = [&["up".to_string()], words].concat();
-    let (_, subcommand, options) = parse(&args, specs)?;
+    let (subcommand, options) = parse(&args, specs)?;
     let help = (subcommand == Subcommand::Help).then_some("help");
     // The first in the order of the usage text.
     let given = OPTIONS.iter().map(|option| option.name).find(|name| options.one_run.contains(name));

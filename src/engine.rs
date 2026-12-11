@@ -81,15 +81,21 @@ pub struct Machine<'a> {
     pub containers: Option<&'a dyn Runner>,
 }
 
-/// The canonical path of the worktree's root `root`. Fails when `root` is not
-/// a directory. With `may_be_deleted`, a root that does not exist is not a
-/// failure: its path is the canonical path of the nearest directory above it
-/// that exists, and then the rest of `root` as given.
-fn canonical_root(root: &Path, may_be_deleted: bool) -> Result<PathBuf, Error> {
-    let not_a_directory = || Error::new(format!("{} is not a directory", root.display()));
+/// The failure of a command whose root `root` is not a directory.
+fn not_a_directory(root: &Path) -> Error {
+    Error::new(format!("{} is not a directory", root.display()))
+}
+
+/// The canonical path of the worktree's root `root`. A root that does not
+/// exist has a path too, because some commands act on the instance of a
+/// deleted root: the canonical path of the nearest directory above it that
+/// exists, and then the rest of `root` as given. Fails when `root` exists and
+/// is not a directory.
+fn canonical_root(root: &Path) -> Result<PathBuf, Error> {
+    let not_a_directory = || not_a_directory(root);
     match root.canonicalize() {
         Ok(canonical) if canonical.is_dir() => Ok(canonical),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && may_be_deleted => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let absolute = std::path::absolute(root).map_err(|_| not_a_directory())?;
             let existing = absolute.ancestors().find_map(|above| {
                 let canonical = above.canonicalize().ok()?;
@@ -110,13 +116,14 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     let port_is_free = invocation.machine.port_is_free.unwrap_or(&ports::nothing_listens);
     let containers = invocation.machine.containers.unwrap_or(&system_containers);
     // The layers depend on the root, and the parser needs the options that
-    // their components add.
-    let root_of_layers = root_of(invocation.args)
-        .or_else(|| invocation.root.map(Path::to_path_buf))
-        .map(|root| root.canonicalize().unwrap_or(root));
+    // their components add. So the root is resolved here, before the command
+    // is known, as for a command that acts on a deleted root.
+    let given_root = root_of(invocation.args).or_else(|| invocation.root.map(Path::to_path_buf));
+    let root = given_root.as_deref().map(|root| canonical_root(root));
+    let root_of_layers = root.as_ref().and_then(|root| root.as_deref().ok());
     let mut config = Configuration::default();
     let checked = Component::check_all(invocation.components).and_then(|built_in| {
-        config = layers::load(root_of_layers.as_deref(), invocation.env, built_in);
+        config = layers::load(root_of_layers, invocation.env, built_in);
         let components = std::mem::take(&mut config.components);
         // With a broken file, a name can be that of a component of the
         // file. The order ignores such a name.
@@ -130,7 +137,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         Ok(components) => specs_of(components, mapper.as_ref()),
         Err(_) => Vec::new(),
     };
-    let (root_option, subcommand, options) = match parse(invocation.args, &specs) {
+    let (subcommand, options) = match parse(invocation.args, &specs) {
         Ok(parsed) => parsed,
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
@@ -162,17 +169,16 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         print(invocation.out, &setup)?;
         return config.error.map_or(Ok(()), Err);
     }
-    let root = match (&root_option, invocation.root) {
-        (Some(path), _) => path.as_path(),
-        (None, Some(path)) => path,
-        (None, None) => {
-            return Err(Error::new(
-                "the current directory is not in a git worktree: \
-                 run berth in one, or name one with --root PATH",
-            ));
-        }
+    let Some(root) = root else {
+        return Err(Error::new(
+            "the current directory is not in a git worktree: \
+             run berth in one, or name one with --root PATH",
+        ));
     };
-    let root = canonical_root(root, subcommand.acts_on_a_deleted_root())?;
+    let root = root?;
+    if !subcommand.acts_on_a_deleted_root() && !root.is_dir() {
+        return Err(not_a_directory(given_root.as_deref().unwrap_or(&root)));
+    }
     if let Some(error) = &config.error
         && !subcommand.goes_on_without_broken_files()
     {
