@@ -76,8 +76,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         .ok()
         .filter(|root| root.is_dir())
         .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
-    let components: Vec<Component> =
-        invocation.components.iter().map(Component::check).collect::<Result<_, _>>()?;
+    let components = Component::check_all(invocation.components)?;
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),

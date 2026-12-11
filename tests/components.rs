@@ -98,3 +98,68 @@ fn up_calls_the_start_hook_of_a_component() {
     assert_eq!(output, "web: started\n");
     assert_eq!(fixture.calls(), ["start web"]);
 }
+
+#[test]
+fn a_description_with_only_a_name_is_valid() {
+    let fixture = Fixture::new();
+    let components = [Description::named("tweak")];
+
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "");
+    fixture.run(&components, &["stop"]).unwrap();
+}
+
+#[test]
+fn a_description_with_an_unknown_field_is_an_error_that_names_the_component_and_the_field() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web").set("colour", json!("red"))];
+
+    for command in ["up", "status", "stop"] {
+        let error = fixture.run(&components, &[command]).unwrap_err().to_string();
+        assert!(error.contains("component web") && error.contains("\"colour\""), "{error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn a_field_of_the_wrong_kind_is_an_error_that_names_the_component_and_the_field() {
+    let fixture = Fixture::new();
+    let hook = berth::Hook::new(|_, _| Ok(Data::Null));
+    let cases: Vec<(&str, berth::Field, &str)> = vec![
+        ("after", json!("db").into(), "a list of names"),
+        ("before", json!(["db", 3]).into(), "a list of names"),
+        ("on_by_default", json!("no").into(), "true or false"),
+        ("off_message", json!(7).into(), "text"),
+        ("ports", json!({"web": 3000}).into(), "a list of labels"),
+        ("start", json!("sleep 30").into(), "a function"),
+        ("configure", json!(null).into(), "a function"),
+        ("on", json!(true).into(), "a function"),
+        ("after", hook.clone().into(), "a list of names"),
+        ("on_by_default", hook.into(), "true or false"),
+    ];
+    for (field, value, kind) in cases {
+        let components = [fixture.fake("web").set(field, value)];
+        let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+        assert!(
+            error.contains("component web") && error.contains(&format!("\"{field}\"")) && error.contains(kind),
+            "{field}: {error}"
+        );
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn a_description_must_have_a_name_that_no_other_component_has() {
+    let fixture = Fixture::new();
+
+    let error = fixture.run(&[Description::new()], &["up"]).unwrap_err().to_string();
+    assert!(error.contains("\"name\""), "{error}");
+    let error = fixture.run(&[Description::new().set("name", json!(3))], &["up"]).unwrap_err();
+    assert!(error.to_string().contains("\"name\""), "{error}");
+    let error = fixture.run(&[Description::named("")], &["up"]).unwrap_err().to_string();
+    assert!(error.contains("\"name\""), "{error}");
+
+    let components = [fixture.fake("web"), fixture.fake("web")];
+    let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+    assert!(error.contains("web") && error.contains("two components"), "{error}");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}

@@ -97,6 +97,13 @@ impl Description {
             })
     }
 
+    /// Checks the description against the contract: its name, and the name
+    /// and the kind of every field. An error names the component and the
+    /// field.
+    pub fn check(&self) -> Result<(), Error> {
+        Component::check(self).map(|_| ())
+    }
+
     fn get(&self, field: &str) -> Option<&Field> {
         self.fields.iter().find(|(name, _)| name == field).map(|(_, value)| value)
     }
@@ -107,11 +114,87 @@ impl Description {
             _ => None,
         }
     }
+
+    fn names_field(&self, field: &str) -> Vec<String> {
+        match self.get(field) {
+            Some(Field::Data(Data::Array(names))) => {
+                names.iter().filter_map(Data::as_str).map(str::to_string).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// What the value of a field must be.
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    /// A list of texts. `of` says what the texts are, in the plural.
+    List { of: &'static str },
+    Boolean,
+    Function,
+}
+
+/// Every field that a description may have.
+const FIELDS: &[(&str, Kind)] = &[
+    ("name", Kind::Text),
+    ("after", Kind::List { of: "names" }),
+    ("before", Kind::List { of: "names" }),
+    ("on_by_default", Kind::Boolean),
+    ("on", Kind::Function),
+    ("off_message", Kind::Text),
+    ("ports", Kind::List { of: "labels" }),
+    ("configure", Kind::Function),
+    ("restart_value", Kind::Function),
+    ("start", Kind::Function),
+    ("ready", Kind::Function),
+    ("status", Kind::Function),
+    ("stop", Kind::Function),
+    ("logs", Kind::Function),
+];
+
+impl Kind {
+    fn admits(self, value: &Field) -> bool {
+        match (self, value) {
+            (Kind::Text, Field::Data(Data::String(_))) => true,
+            (Kind::List { .. }, Field::Data(Data::Array(items))) => items.iter().all(Data::is_string),
+            (Kind::Boolean, Field::Data(Data::Bool(_))) => true,
+            (Kind::Function, Field::Hook(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn noun(self) -> String {
+        match self {
+            Kind::Text => "text".to_string(),
+            Kind::List { of } => format!("a list of {of}"),
+            Kind::Boolean => "true or false".to_string(),
+            Kind::Function => "a function".to_string(),
+        }
+    }
+}
+
+/// Says what `value` is, for an error message.
+fn noun(value: &Field) -> String {
+    match value {
+        Field::Hook(_) => "a function".to_string(),
+        Field::Data(Data::Null) => "nothing".to_string(),
+        Field::Data(Data::Bool(_)) => "true or false".to_string(),
+        Field::Data(Data::Number(_)) => "a number".to_string(),
+        Field::Data(Data::String(_)) => "text".to_string(),
+        Field::Data(data @ Data::Array(_)) => format!("the list {data}"),
+        Field::Data(Data::Object(_)) => "a record".to_string(),
+    }
 }
 
 /// A description that passed its check.
 pub(crate) struct Component {
     pub name: String,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    pub on_by_default: bool,
+    pub on: Option<Hook>,
+    pub configure: Option<Hook>,
     pub start: Option<Hook>,
     pub status: Option<Hook>,
     pub stop: Option<Hook>,
@@ -120,14 +203,63 @@ pub(crate) struct Component {
 impl Component {
     pub(crate) fn check(description: &Description) -> Result<Component, Error> {
         let name = match description.get("name") {
-            Some(Field::Data(Data::String(name))) => name.clone(),
-            _ => return Err(Error::new("a component has no name")),
+            Some(Field::Data(Data::String(name))) if !name.is_empty() => name.clone(),
+            Some(Field::Data(Data::String(_))) => {
+                return Err(Error::new("the \"name\" field of a component is empty"));
+            }
+            Some(other) => {
+                return Err(Error::new(format!(
+                    "the \"name\" field of a component must be text, and it is {}",
+                    noun(other)
+                )));
+            }
+            None => return Err(Error::new("a component has no \"name\" field")),
         };
+        for (field, value) in &description.fields {
+            let Some((_, kind)) = FIELDS.iter().find(|(known, _)| known == field) else {
+                let known: Vec<&str> = FIELDS.iter().map(|(known, _)| *known).collect();
+                return Err(Error::new(format!(
+                    "component {name}: unknown field \"{field}\" (the fields are: {})",
+                    known.join(", ")
+                )));
+            };
+            if !kind.admits(value) {
+                return Err(Error::new(format!(
+                    "component {name}: the field \"{field}\" must be {}, and it is {}",
+                    kind.noun(),
+                    noun(value)
+                )));
+            }
+        }
         Ok(Component {
             name,
+            after: description.names_field("after"),
+            before: description.names_field("before"),
+            on_by_default: !matches!(
+                description.get("on_by_default"),
+                Some(Field::Data(Data::Bool(false)))
+            ),
+            on: description.hook_field("on"),
+            configure: description.hook_field("configure"),
             start: description.hook_field("start"),
             status: description.hook_field("status"),
             stop: description.hook_field("stop"),
         })
+    }
+
+    /// Checks each description, and that no two have one name.
+    pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
+        let mut components: Vec<Component> = Vec::new();
+        for description in descriptions {
+            let component = Component::check(description)?;
+            if components.iter().any(|earlier| earlier.name == component.name) {
+                return Err(Error::new(format!(
+                    "two components have the name \"{}\"",
+                    component.name
+                )));
+            }
+            components.push(component);
+        }
+        Ok(components)
     }
 }
