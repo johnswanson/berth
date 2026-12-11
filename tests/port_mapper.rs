@@ -57,6 +57,8 @@ struct Fixture {
     taken: RefCell<BTreeSet<u16>>,
     /// The starts of the fake components, as `start NAME`.
     starts: Rc<RefCell<Vec<String>>>,
+    /// The components of [`Fixture::service`] that are running.
+    running: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl Fixture {
@@ -67,6 +69,7 @@ impl Fixture {
             containment: Recording::default(),
             taken: RefCell::default(),
             starts: Rc::default(),
+            running: Rc::default(),
         }
     }
 
@@ -118,6 +121,29 @@ impl Fixture {
                 Ok(Data::Null)
             })
             .hook("status", |_, _| Ok(json!({ "state": "stopped" })))
+    }
+
+    /// A component with the ports `ports` that runs from its start to its
+    /// stop. Its restart value never changes.
+    fn service(&self, name: &str, ports: &[&str]) -> Description {
+        let (started, stopped, asked) = (name.to_string(), name.to_string(), name.to_string());
+        let (starts, stops, running) =
+            (Rc::clone(&self.running), Rc::clone(&self.running), Rc::clone(&self.running));
+        Description::named(name)
+            .set("ports", json!(ports))
+            .hook("restart_value", |_, _| Ok(json!("constant")))
+            .hook("start", move |_, _| {
+                starts.borrow_mut().insert(started.clone());
+                Ok(Data::Null)
+            })
+            .hook("stop", move |_, _| {
+                stops.borrow_mut().remove(&stopped);
+                Ok(Data::Null)
+            })
+            .hook("status", move |_, _| {
+                let state = if running.borrow().contains(&asked) { "running" } else { "stopped" };
+                Ok(json!({ "state": state }))
+            })
     }
 
     /// Runs berth in the worktree with the fixture's configuration home, and
@@ -613,4 +639,64 @@ fn the_function_of_the_mapper_cannot_call_a_helper() {
 
     assert!(error.ends_with("berth.port can be called only from a hook"), "{error}");
     assert_nothing_happened(&fixture);
+}
+
+/// A mapper that gives the port "web" of the component `web` the number 3000.
+const MOVES_WEB: &str = "return { port = function(settings, component, label)\n\
+       if component == 'web' then return 3000 end\n\
+     end }\n";
+
+#[test]
+fn up_restarts_a_running_component_whose_port_the_mapper_moves_and_leaves_the_others() {
+    let fixture = Fixture::new();
+    let components = [fixture.service("web", &["web"]), fixture.service("db", &["sql"])];
+    fixture.up(&components, &[]);
+    let sql = fixture.port("db", "sql");
+
+    fixture.mapper(MOVES_WEB);
+    let (out, result) = fixture.run(&components, &["up"]);
+
+    result.unwrap();
+    assert_eq!(out, "web: restarted\ndb: unchanged\n");
+    assert_eq!(fixture.port("web", "web")["port"], 3000);
+    assert_eq!(fixture.port("db", "sql"), sql);
+}
+
+#[test]
+fn up_fails_before_it_stops_anything_when_something_listens_on_the_port_that_a_running_component_moves_to() {
+    let fixture = Fixture::new();
+    let components = [fixture.service("web", &["web"])];
+    fixture.up(&components, &[]);
+    let before = fixture.saved("ports.json");
+    // The running component listens on its own port, and another program on
+    // the port that the mapper gives.
+    let own = before.as_ref().unwrap()["web"]["web"]["port"].as_u64().unwrap() as u16;
+    fixture.taken.borrow_mut().extend([own, 3000]);
+
+    fixture.mapper(MOVES_WEB);
+    let error = fixture.error(&components, &["up"]);
+
+    assert_eq!(
+        error,
+        "cannot start: something already listens on a port that the instance needs:\n  port \
+         3000 (web web)\nThe instance keeps its port numbers: stop what listens there, then run up \
+         again"
+    );
+    assert_eq!(fixture.saved("ports.json"), before);
+    assert!(fixture.running.borrow().contains("web"));
+}
+
+#[test]
+fn restart_moves_only_the_ports_of_the_component_that_it_restarts() {
+    let fixture = Fixture::new();
+    let components = [fixture.service("web", &["web"]), fixture.service("db", &["sql"])];
+    fixture.up(&components, &[]);
+    let web = fixture.port("web", "web");
+    fixture.mapper(MOVES_WEB);
+
+    fixture.run(&components, &["restart", "db"]).1.unwrap();
+    assert_eq!(fixture.port("web", "web"), web);
+
+    fixture.run(&components, &["restart", "web"]).1.unwrap();
+    assert_eq!(fixture.port("web", "web")["port"], 3000);
 }

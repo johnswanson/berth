@@ -391,21 +391,48 @@ impl View {
         Ok(())
     }
 
+    /// Whether the component `component` uses a port in this run whose number
+    /// is not the number that `saved` holds for the port.
+    pub fn moved(&self, saved: &Ports, component: &str) -> bool {
+        self.moved_ports(saved, component).next().is_some()
+    }
+
+    /// The ports in use of `component` whose number is not the number in
+    /// `saved`, each with its label.
+    fn moved_ports<'a>(
+        &'a self,
+        saved: &'a Ports,
+        component: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a Given)> {
+        let labels = self.ports.by_component.get(component).into_iter().flatten();
+        labels.filter(move |(label, given)| {
+            given.in_use && saved.get(component, label).map(|saved| saved.port) != Some(given.port)
+        })
+    }
+
     /// Fails when something listens on a port that a component in `starting`
-    /// uses, with one message that lists every such port.
+    /// uses, or on a port that a component in `restarting` uses and whose
+    /// number is not the number in `saved`. The one message lists every such
+    /// port.
     pub fn check_free(
         &self,
         starting: &[&str],
+        restarting: &[&str],
+        saved: &Ports,
         is_free: &dyn Fn(u16) -> bool,
     ) -> Result<(), Error> {
         let mut taken = Vec::new();
+        let mut check = |component: &str, label: &String, given: &Given| {
+            if given.in_use && !is_free(given.port) {
+                taken.push(format!("  port {} ({component} {label})\n", given.port));
+            }
+        };
         for component in starting {
             let labels = self.ports.by_component.get(*component).into_iter().flatten();
-            for (label, given) in labels {
-                if given.in_use && !is_free(given.port) {
-                    taken.push(format!("  port {} ({component} {label})\n", given.port));
-                }
-            }
+            labels.for_each(|(label, given)| check(component, label, given));
+        }
+        for component in restarting {
+            self.moved_ports(saved, component).for_each(|(label, given)| check(component, label, given));
         }
         if taken.is_empty() {
             return Ok(());
@@ -891,7 +918,7 @@ mod tests {
         let view = view();
         let (web, repl) = (number(view.ports(), "backend", "web"), number(view.ports(), "backend", "repl"));
 
-        let error = view.check_free(&["backend", "proxy"], &|_| false).unwrap_err();
+        let error = view.check_free(&["backend", "proxy"], &[], &Ports::default(), &|_| false).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -901,7 +928,7 @@ mod tests {
                  port numbers: stop what listens there, then run up again"
             )
         );
-        view.check_free(&["backend", "proxy"], &|_| true).unwrap();
+        view.check_free(&["backend", "proxy"], &[], &Ports::default(), &|_| true).unwrap();
     }
 
     #[test]
@@ -911,12 +938,12 @@ mod tests {
         let web = number(view.ports(), "backend", "web");
 
         // Not starting: backend, and db, which is off.
-        view.check_free(&["proxy"], &|_| false).unwrap();
+        view.check_free(&["proxy"], &[], &Ports::default(), &|_| false).unwrap();
 
         view.take_marks("backend", &before, &mark_unused(&before, "backend", "repl")).unwrap();
-        view.check_free(&["backend"], &|port| port != number(view.ports(), "backend", "repl"))
+        view.check_free(&["backend"], &[], &Ports::default(), &|port| port != number(view.ports(), "backend", "repl"))
             .unwrap();
-        let error = view.check_free(&["backend"], &|port| port != web).unwrap_err();
+        let error = view.check_free(&["backend"], &[], &Ports::default(), &|port| port != web).unwrap_err();
         assert!(error.to_string().contains(&format!("port {web} (backend web)")), "{error}");
     }
 

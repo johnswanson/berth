@@ -513,6 +513,9 @@ fn specs_of<'a>(components: &'a [Component], mapper: Option<&'a UserMapper>) -> 
 struct AsMapper<'a> {
     instance: &'a Instance<'a>,
     mapper: &'a UserMapper,
+    /// When given, the mapper has no opinion about the ports of every other
+    /// component.
+    only: Option<&'a str>,
 }
 
 impl Mapper for AsMapper<'_> {
@@ -526,6 +529,9 @@ impl Mapper for AsMapper<'_> {
 
     fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
         let Question { settings, component, label, .. } = question;
+        if self.only.is_some_and(|only| only != *component) {
+            return Ok(None);
+        }
         let asked = json!({ "settings": settings, "component": component, "label": label });
         let answer = self.instance.call(&self.mapper.port, &asked)?;
         self.mapper.answer(&answer, component, label)
@@ -540,11 +546,13 @@ fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
 
 /// What a run of `up` does with a component that is on.
 enum Action {
-    /// The component is running and its restart value has not changed.
+    /// The component is running, and neither its restart value nor a number
+    /// of its ports has changed.
     Leave,
     /// The component is not running.
     Start,
-    /// The component is running and its restart value has changed.
+    /// The component is running, and its restart value or a number of its
+    /// ports has changed.
     Restart,
 }
 
@@ -614,39 +622,43 @@ impl Instance<'_> {
 
     /// Gives every declared port of `ordered`, the components that are on, a
     /// number, and makes the port lookups read the ports of this run.
-    /// `settings` are the settings before the configure hooks.
+    /// `settings` are the settings before the configure hooks. With `only`,
+    /// the user's mapper is asked about the ports of that component alone,
+    /// so that no other component's port gets another number. Returns the
+    /// ports as the instance had saved them.
     fn assign_ports(
         &self,
         components: &[Component],
         ordered: &[&Component],
         settings: &Data,
-    ) -> Result<(), Error> {
+        only: Option<&str>,
+    ) -> Result<Ports, Error> {
         let saved = Ports::load(&self.ports_file())?;
         let declared: Vec<Declared> = ordered
             .iter()
             .map(|component| Declared { component: &component.name, labels: &component.ports })
             .collect();
         let default = DefaultMapper { is_free: self.port_is_free };
-        let user = self.mapper.map(|mapper| AsMapper { instance: self, mapper });
+        let user = self.mapper.map(|mapper| AsMapper { instance: self, mapper, only });
         let user = user.as_ref().map(|user| user as &dyn Mapper);
         let ports = ports::assign(&declared, &saved, user, &default, settings)?;
         let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
         *self.ports.borrow_mut() = View::of_run(ports, &names, &declared);
-        Ok(())
+        Ok(saved)
     }
 
     /// Fails when something listens on a port of a component that `plan` is
-    /// about to start. A component that is running holds its own ports, so
-    /// the ports of a component that the plan leaves or restarts are not
-    /// checked.
-    fn check_ports_free(&self, plan: &Plan) -> Result<(), Error> {
-        let starting: Vec<&str> = plan
-            .steps
-            .iter()
-            .filter(|step| matches!(step.action, Action::Start))
-            .map(|step| step.component.name.as_str())
-            .collect();
-        self.ports.borrow().check_free(&starting, self.port_is_free)
+    /// about to start, or on a port that a component that the plan restarts
+    /// did not have in `saved`, the ports before this run. A component that
+    /// is running holds its own ports, so those are not checked.
+    fn check_ports_free(&self, plan: &Plan, saved: &Ports) -> Result<(), Error> {
+        let names = |wanted: fn(&Action) -> bool| -> Vec<&str> {
+            let steps = plan.steps.iter().filter(|step| wanted(&step.action));
+            steps.map(|step| step.component.name.as_str()).collect()
+        };
+        let starting = names(|action| matches!(action, Action::Start));
+        let restarting = names(|action| matches!(action, Action::Restart));
+        self.ports.borrow().check_free(&starting, &restarting, saved, self.port_is_free)
     }
 
     fn options_file(&self) -> PathBuf {
@@ -842,13 +854,14 @@ impl Instance<'_> {
 
     /// Decides what a run of `up` with `settings` does with each of
     /// `components`, of which `ordered` are the ones that are on, in order.
-    /// Changes nothing.
+    /// `saved_ports` are the ports before this run. Changes nothing.
     fn plan<'c>(
         &self,
         components: &'c [Component],
         ordered: &[&'c Component],
         settings: &Data,
         state: &State,
+        saved_ports: &Ports,
     ) -> Result<Plan<'c>, Error> {
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let with_processes = self.with_processes()?;
@@ -864,7 +877,9 @@ impl Instance<'_> {
             let restart_value = self.restart_value(component, settings)?;
             let action = if !is_running(component)? {
                 Action::Start
-            } else if state.restart_value(&component.name) == Some(&restart_value) {
+            } else if state.restart_value(&component.name) == Some(&restart_value)
+                && !self.ports.borrow().moved(saved_ports, &component.name)
+            {
                 Action::Leave
             } else {
                 Action::Restart
@@ -937,11 +952,11 @@ impl Instance<'_> {
         let (resolved, limit) = self.resolve(components, &saved)?;
         let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
         let settings = self.settings_of_run(resolved.to_data(), limit);
-        self.assign_ports(components, &ordered, &settings)?;
+        let saved_ports = self.assign_ports(components, &ordered, &settings, None)?;
         let settings = self.configure(&ordered, settings)?;
         let mut state = State::load(&self.state_file())?;
-        let plan = self.plan(components, &ordered, &settings, &state)?;
-        self.check_ports_free(&plan)?;
+        let plan = self.plan(components, &ordered, &settings, &state, &saved_ports)?;
+        self.check_ports_free(&plan, &saved_ports)?;
 
         self.save_files(&saved, &settings)?;
         if let Some((bytes, MemoryCoverage::NotEnforced)) = self.apply_memory_limit(&settings)? {
@@ -1097,9 +1112,10 @@ impl Instance<'_> {
         }
         let ordered = order(&on, OnCycle::Fail)?;
         let settings = self.settings_of_run(resolved.to_data(), limit);
-        self.assign_ports(components, &ordered, &settings)?;
+        let saved_ports = self.assign_ports(components, &ordered, &settings, Some(name))?;
         let settings = self.configure(&ordered, settings)?;
         let mut state = State::load(&self.state_file())?;
+        self.ports.borrow().check_free(&[], &[name], &saved_ports, self.port_is_free)?;
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let restart_value = self.restart_value(component, &settings)?;
 
