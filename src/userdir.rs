@@ -168,11 +168,10 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     directory.instance_dir = config.instance_dir;
     directory.config_file = Some(config_file);
 
-    let existing: Vec<Component> = existing
+    let given: Vec<Component> = existing
         .iter()
         .filter_map(|description| Component::check(description).ok())
         .collect();
-    let given = existing;
     let existing: Vec<String> = given.iter().map(|component| component.name.clone()).collect();
     let mut loaded: Vec<Loaded> = Vec::new();
     for name in &config.components {

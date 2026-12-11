@@ -84,12 +84,15 @@ impl UserMapper {
         if answer.is_null() {
             return Ok(None);
         }
-        // Lua holds the result of a division as a float, also when it is a
-        // whole number.
-        let whole = answer.as_u64().or_else(|| {
-            answer.as_f64().filter(|number| number.fract() == 0.0 && (1.0..=65535.0).contains(number)).map(|number| number as u64)
-        });
-        match whole.and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0) {
+        // Lua holds the result of a division as a float, also when the
+        // result is a whole number.
+        let whole = match answer.as_f64() {
+            Some(number) if number.fract() == 0.0 && (1.0..=65535.0).contains(&number) => {
+                Some(number as u16)
+            }
+            _ => None,
+        };
+        match whole {
             Some(port) => Ok(Some(port)),
             None => Err(Error::new(format!(
                 "{} gave {answer} for the port \"{label}\" of the component {component}, and a \
