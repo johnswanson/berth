@@ -1,8 +1,10 @@
 //! `down`, and what `stop` and `down` share.
 
+use std::io::Write;
+
 use serde_json::json;
 
-use super::{Instance, STOP_GRACE, every};
+use super::{Instance, STOP_GRACE, every, print};
 use crate::Error;
 use crate::component::{Component, Data};
 use crate::state::State;
@@ -42,5 +44,22 @@ impl Instance<'_> {
         }
         self.containment.stop(&self.identity, None, STOP_GRACE)?;
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Removes the instance: stops it as [`Instance::stop_all`] does, with
+    /// each stop hook told that `down` is removing the instance, then removes
+    /// the memory limit and deletes the instance directory. When a stop hook
+    /// fails, the directory is kept, so that the next `down` gives the hooks
+    /// the saved settings and state again.
+    pub(super) fn down(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        self.stop_all(components, true)?;
+        self.containment.limit_memory(&self.identity, None)?;
+        match std::fs::remove_dir_all(&self.dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::new(format!("cannot delete {}: {e}", self.dir.display())));
+            }
+            _ => {}
+        }
+        print(out, &format!("removed {}: deleted {}\n", self.identity, self.dir.display()))
     }
 }

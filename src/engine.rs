@@ -84,6 +84,7 @@ enum Subcommand {
     Up,
     Status,
     Stop,
+    Down,
     Restart,
     Help,
 }
@@ -95,7 +96,7 @@ impl Subcommand {
     /// command that stops or removes an instance goes on, so that a broken
     /// file never keeps an instance running.
     fn goes_on_without_broken_files(self) -> bool {
-        matches!(self, Subcommand::Stop)
+        matches!(self, Subcommand::Stop | Subcommand::Down)
     }
 }
 
@@ -185,6 +186,7 @@ pub fn run_with_ports(
         Subcommand::Up => instance.up(&components, &options, invocation.out),
         Subcommand::Status => instance.status(&components, options.json, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
+        Subcommand::Down => instance.down(&components, invocation.out),
         Subcommand::Restart => {
             let name = options.component.as_deref().expect("parse requires the name");
             instance.restart(&components, name, invocation.out)
@@ -283,6 +285,7 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                     Some("up") => Subcommand::Up,
                     Some("status") => Subcommand::Status,
                     Some("stop") => Subcommand::Stop,
+                    Some("down") => Subcommand::Down,
                     Some("restart") => Subcommand::Restart,
                     _ => return Err(usage_error(format!("unknown command {word:?}"))),
                 });

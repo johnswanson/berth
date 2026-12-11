@@ -383,3 +383,69 @@ fn status_and_stop_run_no_configure_hook_and_give_the_hooks_the_settings_that_th
     assert_eq!(context["settings"]["configured_by"], "tweak");
     assert_eq!(context["down"], false);
 }
+
+#[test]
+fn down_tells_every_stop_hook_that_it_removes_the_instance_then_kills_the_rest_and_deletes_the_directory() {
+    let fixture = Fixture::new();
+    let components = [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        fixture.fake("database").set("ports", json!(["sql"])),
+        fixture.fake("web").set("after", json!(["database"])),
+        fixture.fake("mail").set("on_by_default", json!(false)),
+    ];
+    fixture.run(&components, &["up"]);
+    assert!(fixture.instance_dir().join("ports.json").is_file());
+    fixture.calls();
+
+    let output = fixture.run(&components, &["down"]);
+
+    assert_eq!(
+        fixture.calls(),
+        ["stop mail", "stop web", "stop database", "kill every process", "limit memory to None"]
+    );
+    for call in ["stop mail", "stop web", "stop database"] {
+        let context = fixture.argument(call);
+        assert_eq!(context["down"], true, "{call}");
+        assert_eq!(context["settings"]["configured_by"], "tweak", "{call}");
+    }
+    assert_eq!(fixture.argument("stop web")["state"], json!({ "started": "web" }));
+    assert!(!fixture.instance_dir().exists(), "down left the instance directory");
+    assert_eq!(
+        output,
+        format!("removed {}: deleted {}\n", fixture.identity(), fixture.instance_dir().display())
+    );
+}
+
+#[test]
+fn down_keeps_the_directory_when_a_stop_hook_fails_and_still_calls_the_rest_and_kills() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("database"),
+        Description::named("web")
+            .hook("start", |_, _| Ok(Data::Null))
+            .hook("stop", |_, _| Err(Error::new("the container would not go"))),
+    ];
+    fixture.run(&components, &["up"]);
+    fixture.calls();
+
+    let error = fixture.error(&components, &["down"]);
+
+    assert_eq!(error, "the container would not go");
+    assert_eq!(fixture.calls(), ["stop database", "kill every process"]);
+    assert!(fixture.instance_dir().join("settings.json").is_file());
+}
+
+#[test]
+fn down_goes_on_with_the_components_that_loaded_when_a_file_is_broken_and_then_reports_the_file() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web")];
+    fixture.run(&components, &["up"]);
+    fixture.write_config("components = [\n");
+    fixture.calls();
+
+    let error = fixture.error(&components, &["down"]);
+
+    assert!(error.contains("config.toml"), "{error}");
+    assert_eq!(fixture.calls(), ["stop web", "kill every process", "limit memory to None"]);
+    assert!(!fixture.instance_dir().exists());
+}
