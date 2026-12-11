@@ -492,7 +492,10 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
 
         for line in [
             "  up      Start the instance of the worktree in the background",
-            "  status  Show which components are running",
+            "  status  Show the instance: each component's state, readiness, ports, and",
+            "  down    Stop the instance and delete its directory: its saved options,",
+            "  --json                 Print one JSON object with the fields identity,",
+            "  --tail LINES           Print the last LINES lines (default 200)",
             "  stop    Stop every process of the instance, and keep its files",
             "  --with NAME[:VERSION]  Turn on the component NAME",
             "  --without NAME         Turn off the component NAME",

@@ -62,13 +62,13 @@ Options of up, for one run:
                          started (default 300); the component is left running
 
 Options of status:
-  --json                 Print one JSON object: "identity", "root",
-                         "instance_dir", "components" (by name, each with
-                         "state", "ready", "ports", "log", and "extra", the
-                         other fields of its status hook), "ports" (by
-                         component and label, each with "port", "source", and
-                         "in_use"), and "processes" (each with "pid" and
-                         "component"). The port of a component is at
+  --json                 Print one JSON object with the fields identity,
+                         root, instance_dir, components (by name, each with
+                         state, ready, ports, log, and extra, which holds the
+                         other fields of its status hook), ports (by
+                         component and label, each with port, source, and
+                         in_use), and processes (each with pid and
+                         component). The number of a port is at
                          .ports.COMPONENT.LABEL.port
 
 Options of logs:
@@ -397,8 +397,11 @@ fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
 pub struct Helpers<'a> {
     instance: &'a Instance<'a>,
     /// Writes a text to the output of the command, for a logs hook.
-    printer: Option<&'a dyn Fn(&str) -> Result<(), Error>>,
+    printer: Option<&'a Printer<'a>>,
 }
+
+/// Writes a text to the output of the command.
+type Printer<'a> = dyn Fn(&str) -> Result<(), Error> + 'a;
 
 impl Helpers<'_> {
     /// Starts `command`, a program and its arguments, in the background as a
