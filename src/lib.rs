@@ -13,6 +13,7 @@ mod memory;
 pub mod mise;
 mod options;
 mod ports;
+mod probe;
 mod order;
 mod ready;
 mod state;
