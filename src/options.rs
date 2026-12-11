@@ -69,6 +69,30 @@ impl Layer {
         merged
     }
 
+    /// The part of this layer that still holds under `higher`: what this
+    /// layer says about each name, and each option, that `higher` says
+    /// nothing about.
+    pub fn kept_under(&self, higher: &Layer) -> Layer {
+        let named = |name: &String| {
+            higher.with.iter().any(|(other, _)| other == name) || higher.without.contains(name)
+        };
+        Layer {
+            with: self.with.iter().filter(|(name, _)| !named(name)).cloned().collect(),
+            without: self.without.iter().filter(|name| !named(name)).cloned().collect(),
+        }
+    }
+
+    /// The layer as the command-line options that give it, one text for
+    /// each option with its value.
+    pub fn arguments(&self) -> Vec<String> {
+        let with = self.with.iter().map(|(name, version)| match version {
+            Some(version) => format!("--with {name}:{version}"),
+            None => format!("--with {name}"),
+        });
+        let without = self.without.iter().map(|name| format!("--without {name}"));
+        with.chain(without).collect()
+    }
+
     /// The layer as plain data: the form that hooks receive and that the
     /// saved options file holds.
     pub fn to_data(&self) -> Data {

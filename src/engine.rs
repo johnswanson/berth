@@ -313,7 +313,11 @@ impl Instance<'_> {
     ) -> Result<(), Error> {
         options.check_names(components)?;
         let options_file = self.options_file();
-        let saved = Layer::load(&options_file)?.under(&options.layer);
+        let last = Layer::load(&options_file)?;
+        for argument in last.kept_under(&options.layer).arguments() {
+            print(out, &format!("from the last up: {argument}\n"))?;
+        }
+        let saved = last.under(&options.layer);
         let options = &saved;
         let mut on: Vec<&Component> = Vec::new();
         for component in components {

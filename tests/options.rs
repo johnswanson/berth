@@ -117,3 +117,89 @@ fn a_plain_up_turns_on_the_components_that_an_earlier_up_named_with_with() {
     fixture.run(&components, &["up"]).unwrap();
     assert_eq!(fixture.calls(), ["start web", "start mail"]);
 }
+
+#[test]
+fn a_later_with_adds_an_entry_or_replaces_the_entry_for_its_name() {
+    let fixture = Fixture::new();
+    let components =
+        [fixture.reader("reader"), opt_in(fixture.fake("mail")), opt_in(fixture.fake("db"))];
+
+    fixture.run(&components, &["up", "--with", "mail:1"]).unwrap();
+    fixture.run(&components, &["up", "--with", "db"]).unwrap();
+    assert_eq!(fixture.calls(), ["start mail", "start mail", "start db"]);
+    assert_eq!(
+        fixture.options(),
+        json!({"with": [{"name": "mail", "version": "1"}, {"name": "db"}], "without": []})
+    );
+
+    fixture.run(&components, &["up", "--with", "mail:2"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(
+        fixture.options(),
+        json!({"with": [{"name": "db"}, {"name": "mail", "version": "2"}], "without": []})
+    );
+}
+
+#[test]
+fn a_saved_without_keeps_a_component_off_until_a_with_names_it() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web"),
+        // On whatever the options are, unless --without names it.
+        fixture.fake("db").hook("on", |_, _| Ok(json!(true))),
+        opt_in(fixture.fake("mail")),
+    ];
+
+    fixture.run(&components, &["up", "--with", "mail", "--without", "web", "--without", "db"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start mail", "start mail"]);
+    assert_eq!(fixture.saved(), json!({"with": [{"name": "mail"}], "without": ["web", "db"]}));
+
+    // --without takes the name off the --with list.
+    fixture.run(&components, &["up", "--without", "mail"]).unwrap();
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert_eq!(fixture.saved(), json!({"with": [], "without": ["web", "db", "mail"]}));
+
+    // --with takes the name off the --without list.
+    fixture.run(&components, &["up", "--with", "web", "--with", "db"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web", "start db", "start web", "start db"]);
+    assert_eq!(
+        fixture.saved(),
+        json!({"with": [{"name": "web"}, {"name": "db"}], "without": ["mail"]})
+    );
+}
+
+#[test]
+fn a_name_on_the_with_list_does_not_turn_on_a_component_whose_on_predicate_says_off() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("db").hook("on", |_, _| Ok(json!(false)))];
+
+    fixture.run(&components, &["up", "--with", "db"]).unwrap();
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn up_prints_each_option_that_it_took_from_the_last_run() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web"), opt_in(fixture.fake("mail")), opt_in(fixture.fake("db"))];
+
+    // Options from the command line are not reported.
+    let output = fixture.run(&components, &["up", "--with", "mail:1", "--with", "db", "--without", "web"]).unwrap();
+    assert_eq!(output, "mail: started\ndb: started\n");
+
+    let output = fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(
+        output,
+        "from the last up: --with mail:1\n\
+         from the last up: --with db\n\
+         from the last up: --without web\n\
+         mail: started\ndb: started\n"
+    );
+
+    // An option that the command line replaces is not taken from the last run.
+    let output = fixture.run(&components, &["up", "--with", "mail:2", "--with", "web"]).unwrap();
+    assert_eq!(output, "from the last up: --with db\nweb: started\nmail: started\ndb: started\n");
+}
