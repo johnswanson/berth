@@ -171,3 +171,55 @@ fn a_rerun_stops_and_starts_a_running_component_whose_restart_value_differs() {
     assert_eq!(output, "web: restarted\n");
     assert_eq!(fixture.calls(), ["stop web", "kill web", "start web"]);
 }
+
+#[test]
+fn a_rerun_starts_a_component_that_is_not_running_without_stopping_it() {
+    let fixture = Fixture::new();
+    let components = [restarting_on(with_option(fixture.service("web"), "mode"), "mode")];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+    fixture.running.borrow_mut().clear();
+
+    let output = fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(output, "web: started\n");
+    assert_eq!(fixture.calls(), ["start web"]);
+}
+
+#[test]
+fn a_rerun_stops_in_reverse_order_before_it_starts_in_order() {
+    let fixture = Fixture::new();
+    let components = [
+        restarting_on(fixture.service("web"), "mode").set("after", json!(["db"])),
+        restarting_on(with_option(fixture.service("db"), "mode"), "mode"),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["up", "--mode", "b"]).unwrap();
+
+    assert_eq!(output, "db: restarted\nweb: restarted\n");
+    assert_eq!(
+        fixture.calls(),
+        ["stop web", "kill web", "stop db", "kill db", "start db", "start web"]
+    );
+}
+
+#[test]
+fn a_rerun_stops_a_running_component_that_is_now_off_and_leaves_the_others() {
+    let fixture = Fixture::new();
+    let unchanging = |description: Description| description.hook("restart_value", |_, _| Ok(json!(1)));
+    let components = [unchanging(fixture.service("web")), unchanging(fixture.service("db"))];
+    fixture.run(&components, &["up"]).unwrap();
+    let started_with = fixture.argument("start web")["settings"].clone();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["up", "--without", "web"]).unwrap();
+
+    assert_eq!(output, "web: stopped\ndb: unchanged\n");
+    assert_eq!(fixture.calls(), ["stop web", "kill web"]);
+    assert_eq!(
+        fixture.argument("stop web"),
+        json!({ "settings": started_with, "state": { "start": 1 }, "down": false })
+    );
+}

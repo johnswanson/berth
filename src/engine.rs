@@ -279,13 +279,20 @@ struct Step<'c> {
     restart_value: Data,
 }
 
+/// One component that a plan stops.
+struct Stop<'c> {
+    component: &'c Component,
+    /// Whether the component is off for the run, and so is not started again.
+    off: bool,
+}
+
 /// What a run of `up` does.
 struct Plan<'c> {
     /// The settings that the running components were started with, as far
     /// as the instance saved them: the settings for a stop hook.
     prior: Data,
     /// The components to stop, in the order of the stops.
-    stops: Vec<&'c Component>,
+    stops: Vec<Stop<'c>>,
     /// In the order of the starts.
     steps: Vec<Step<'c>>,
 }
@@ -410,34 +417,48 @@ impl Instance<'_> {
     }
 
     /// Decides what a run of `up` with `settings` does with each of
-    /// `ordered`, the components that are on, in order. Changes nothing.
+    /// `components`, of which `ordered` are the ones that are on, in order.
+    /// Changes nothing.
     fn plan<'c>(
         &self,
+        components: &'c [Component],
         ordered: &[&'c Component],
         settings: &Data,
         state: &State,
     ) -> Result<Plan<'c>, Error> {
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let with_processes = self.with_processes()?;
+        let is_running = |component: &Component| {
+            let context = json!({ "settings": prior, "state": state.of(&component.name) });
+            self.is_running(component, &context, &with_processes)
+        };
         let mut steps = Vec::new();
-        let mut stops = Vec::new();
         for component in ordered {
             if component.start.is_none() {
                 continue;
             }
-            let context = json!({ "settings": prior, "state": state.of(&component.name) });
             let restart_value = self.restart_value(component, settings)?;
-            let action = if !self.is_running(component, &context, &with_processes)? {
+            let action = if !is_running(component)? {
                 Action::Start
             } else if state.restart_value(&component.name) == Some(&restart_value) {
                 Action::Leave
             } else {
-                stops.push(*component);
                 Action::Restart
             };
             steps.push(Step { component, action, restart_value });
         }
-        stops.reverse();
+        let mut stops = Vec::new();
+        for component in every(components)?.into_iter().rev() {
+            let step = steps.iter().find(|step| std::ptr::eq(step.component, component));
+            let stop = match step {
+                Some(step) => matches!(step.action, Action::Restart),
+                None if ordered.iter().any(|on| std::ptr::eq(*on, component)) => false,
+                None => !component.only_configures() && is_running(component)?,
+            };
+            if stop {
+                stops.push(Stop { component, off: step.is_none() });
+            }
+        }
         Ok(Plan { prior, stops, steps })
     }
 
@@ -472,7 +493,7 @@ impl Instance<'_> {
         let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
         let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
         let mut state = State::load(&self.state_file())?;
-        let plan = self.plan(&ordered, &settings, &state)?;
+        let plan = self.plan(components, &ordered, &settings, &state)?;
 
         for argument in kept {
             print(out, &format!("from the last up: {argument}\n"))?;
@@ -516,8 +537,12 @@ impl Instance<'_> {
         since: &mut BTreeMap<&'c str, Duration>,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
-        for component in &plan.stops {
+        for Stop { component, off } in &plan.stops {
             self.stop_one(component, &plan.prior, state)?;
+            if *off {
+                state.stopped(&component.name);
+                print(out, &format!("{}: stopped\n", component.name))?;
+            }
         }
         for Step { component, action, restart_value } in &plan.steps {
             let name = &component.name;
