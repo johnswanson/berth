@@ -59,8 +59,10 @@ pub enum MemoryCoverage {
 /// One way to keep the processes of an instance together.
 ///
 /// Every implementation sets [`IDENTITY_VAR`] and [`COMPONENT_VAR`] on the
-/// commands that it starts, and `members` and `stop` find processes by
-/// [`IDENTITY_VAR`], so that one implementation finds what another started.
+/// commands that it starts. In every implementation, `members` and `stop`
+/// find processes by [`IDENTITY_VAR`] and, when systemd can be asked, in the
+/// slice of the instance, so that one implementation finds what another
+/// started.
 pub trait Containment {
     /// Starts the command in the background, and returns its process id once
     /// the program is running. Does not wait for the command to finish.
@@ -82,8 +84,33 @@ pub trait Containment {
     fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error>;
 }
 
+/// The implementations of [`Containment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// [`Systemd`].
+    KernelEnforced,
+    /// [`BestEffort`].
+    BestEffort,
+}
+
+impl Kind {
+    pub fn containment(self) -> Box<dyn Containment> {
+        match self {
+            Kind::KernelEnforced => Box::new(Systemd),
+            Kind::BestEffort => Box::new(BestEffort),
+        }
+    }
+}
+
+/// Picks the implementation for this machine: kernel-enforced on Linux when
+/// a systemd manager for the user's session, of version 254 or newer, answers
+/// a process that has the environment `env`, and best effort otherwise.
+pub fn detect(env: &BTreeMap<String, String>) -> Kind {
+    if systemd::is_available(env) { Kind::KernelEnforced } else { Kind::BestEffort }
+}
+
 /// Containment without help from the kernel. Each command starts in its own
-/// session and process group, and members are found only by [`IDENTITY_VAR`].
+/// session and process group, and only [`IDENTITY_VAR`] marks it as a member.
 /// A descendant that removes the variable from its environment leaves the
 /// instance.
 pub struct BestEffort;

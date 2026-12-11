@@ -1,6 +1,7 @@
 //! Kernel-enforced containment: the processes of an instance live in a
 //! systemd slice of the user's manager, one scope per component.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -19,6 +20,27 @@ use crate::Error;
 ///
 /// Needs a running systemd user session, of version 254 or newer.
 pub struct Systemd;
+
+/// The oldest version of systemd that [`Systemd`] works with.
+const OLDEST_VERSION: u32 = 254;
+
+/// True when a systemd manager for the user's session, of a version that
+/// [`Systemd`] works with, answers a process that has the environment `env`.
+pub(super) fn is_available(env: &BTreeMap<String, String>) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let version = run(Command::new("systemctl")
+        .args(["--user", "show", "--property=Version", "--value"])
+        .env_clear()
+        .envs(env));
+    let Ok(version) = version else {
+        return false;
+    };
+    // A version reads like `259.9-0ubuntu0.1`.
+    let major: String = version.chars().take_while(char::is_ascii_digit).collect();
+    major.parse::<u32>().is_ok_and(|major| major >= OLDEST_VERSION)
+}
 
 /// How long `start` waits for systemd to move the new process into its scope.
 const SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -278,8 +300,12 @@ impl Containment for Systemd {
                         1 => return Ok(()),
                         // The gate closed: the process is in no scope.
                         0 => return Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
-                        _ if *libc::__errno_location() == libc::EINTR => {}
-                        _ => return Err(std::io::Error::last_os_error()),
+                        _ => {
+                            let error = std::io::Error::last_os_error();
+                            if error.raw_os_error() != Some(libc::EINTR) {
+                                return Err(error);
+                            }
+                        }
                     }
                 }
             });

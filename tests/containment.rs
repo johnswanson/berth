@@ -312,7 +312,7 @@ fn under_systemd_a_command_runs_in_a_scope_named_for_its_component_in_the_slice_
     let identity = instance.identity.replace('-', "\\x2d");
 
     let web = instance.start("web", &sh("exec sleep 30"));
-    let worker = instance.start("worker", &sh("sleep 30 & echo $! > child.pid; wait"));
+    let worker = instance.start("app-worker", &sh("sleep 30 & echo $! > child.pid; wait"));
     let child = pid_from_file(&instance.path("child.pid"));
 
     let slice = format!("/berth.slice/berth-{identity}.slice");
@@ -321,7 +321,7 @@ fn under_systemd_a_command_runs_in_a_scope_named_for_its_component_in_the_slice_
         "{}",
         cgroup_of(web)
     );
-    let worker_scope = format!("{slice}/berth-{identity}-worker.scope");
+    let worker_scope = format!("{slice}/berth-{identity}-app\\x2dworker.scope");
     assert!(cgroup_of(worker).ends_with(&worker_scope), "{}", cgroup_of(worker));
     assert!(cgroup_of(child).ends_with(&worker_scope), "{}", cgroup_of(child));
 }
@@ -334,7 +334,7 @@ fn under_systemd_a_descendant_without_the_identity_variable_is_still_a_member_an
     let instance = Instance::new(&Systemd);
     let bystander = Bystander::in_dir(instance.dir.path());
     instance.start(
-        "web",
+        "app-db",
         &sh("env -u BERTH_IDENTITY -u BERTH_COMPONENT setsid sleep 30 & echo $! > escaped.pid
              wait"),
     );
@@ -349,7 +349,7 @@ fn under_systemd_a_descendant_without_the_identity_variable_is_still_a_member_an
 
     let members = Systemd.members(&instance.identity).unwrap();
     let found = members.iter().find(|member| member.pid == escaped);
-    assert_eq!(found.and_then(|member| member.component.as_deref()), Some("web"));
+    assert_eq!(found.and_then(|member| member.component.as_deref()), Some("app-db"));
 
     instance.stop(GRACE);
 
@@ -462,4 +462,29 @@ fn under_systemd_a_memory_limit_set_before_the_first_start_holds_for_what_starts
     let slice = Path::new(&slice).parent().unwrap().to_path_buf();
     assert_eq!(read(&slice.join("memory.max")), "268435456\n");
     Systemd.limit_memory(&instance.identity, None).unwrap();
+}
+
+#[test]
+fn under_systemd_a_command_that_cannot_get_its_scope_never_runs() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    let first = instance.start("web", &sh("exec sleep 30"));
+
+    // The scope of `web` is taken while the first command lives.
+    let error = Systemd
+        .start(&Start {
+            identity: &instance.identity,
+            component: "web",
+            command: &sh("echo ran > second-ran; exec sleep 30"),
+            env: &instance.env,
+            cwd: instance.dir.path(),
+            log: &instance.path("second.log"),
+        })
+        .unwrap_err();
+
+    assert!(error.to_string().starts_with("cannot start web: "), "{error}");
+    assert_eq!(instance.member_pids(), vec![first]);
+    assert!(!instance.path("second-ran").exists());
 }

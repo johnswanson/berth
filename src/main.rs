@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use berth::containment::BestEffort;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
@@ -16,13 +15,15 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|dir| berth::find_worktree_root(&dir));
 
+    let containment = berth::containment::detect(&env).containment();
+
     let result = berth::run(berth::Invocation {
         args: &args,
         root: root.as_deref(),
         // Components come from the user's files, which a later change loads.
         components: &[],
         env: &env,
-        containment: &BestEffort,
+        containment: containment.as_ref(),
         out: &mut std::io::stdout().lock(),
     });
     match result {
