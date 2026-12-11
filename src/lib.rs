@@ -10,6 +10,7 @@ mod identity;
 mod lua;
 mod mapper;
 mod memory;
+pub mod mise;
 mod options;
 mod ports;
 mod order;
