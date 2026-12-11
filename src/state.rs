@@ -35,9 +35,9 @@ impl State {
         }
     }
 
-    /// Writes the state to `file`.
-    pub fn save(&self, file: &Path) -> Result<(), Error> {
-        save(file, &json!({ "components": self.components }))
+    /// The state as the data that the state file holds.
+    pub fn to_data(&self) -> Data {
+        json!({ "components": self.components })
     }
 
     /// What the start hook of the component `name` last returned, or null
@@ -75,10 +75,4 @@ pub(crate) fn load(file: &Path) -> Result<Option<Data>, Error> {
         .map_err(|e| {
             Error::new(format!("{} is not JSON ({e}): correct the file or delete it", file.display()))
         })
-}
-
-/// Writes `data` to `file` as JSON.
-pub(crate) fn save(file: &Path, data: &Data) -> Result<(), Error> {
-    std::fs::write(file, format!("{data:#}\n"))
-        .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
 }

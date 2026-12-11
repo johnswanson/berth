@@ -167,12 +167,6 @@ impl Layer {
             ))
         })
     }
-
-    /// Writes the layer to `file` as the saved options.
-    pub fn save(&self, file: &Path) -> Result<(), Error> {
-        std::fs::write(file, format!("{:#}\n", self.to_data()))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
-    }
 }
 
 /// The names of the options that berth itself has, or will have. A component

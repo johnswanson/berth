@@ -375,7 +375,7 @@ fn restart_refuses_a_component_that_it_cannot_restart() {
     let edition_is_ee =
         |_: &Helpers, options: &Data| Ok(json!(options["edition"] == "ee"));
     let components = [
-        configuring(&fixture, Description::named("env"), "env"),
+        configuring(&fixture, Description::named("setup"), "setup"),
         fixture.service("web"),
         fixture.service("mail").set("on_by_default", json!(false)),
         fixture.service("search"),
@@ -390,14 +390,14 @@ fn restart_refuses_a_component_that_it_cannot_restart() {
     fixture.calls();
 
     let cases = [
-        ("env", "restart env: the component env only configures, so there is nothing to restart"),
+        ("setup", "restart setup: the component setup only configures, so there is nothing to restart"),
         ("mail", "restart mail: the component mail is off: turn it on with berth up --with mail"),
         ("search", "restart search: the component search is off: turn it on with berth up --with search"),
         ("audit", "audit needs the enterprise edition: run berth up --edition ee"),
         ("sso", "restart sso: the component sso is off: its \"on\" hook turned it off for the saved options"),
         (
             "cache",
-            "restart cache: no component has that name (the components are: env, web, mail, search, audit, sso)",
+            "restart cache: no component has that name (the components are: setup, web, mail, search, audit, sso)",
         ),
     ];
     for (name, message) in cases {
@@ -443,4 +443,68 @@ fn a_component_without_a_restart_value_hook_restarts_on_its_own_version_and_not_
     let output = fixture.run(&components, &["up", "--with", "postgres:18"]).unwrap();
     assert_eq!(output, "from the last up: --with mail\nweb: unchanged\npostgres: restarted\nmail: unchanged\n");
     assert_eq!(fixture.calls(), ["stop postgres", "kill postgres", "start postgres"]);
+}
+
+/// A configure-only component that sets the secret `TOKEN` to the text of
+/// the file `token` in the worktree.
+fn vault() -> Description {
+    Description::named("vault").hook("configure", |_, settings| {
+        let mut settings = settings.clone();
+        let file = std::path::Path::new(settings["root"].as_str().unwrap()).join("token");
+        settings["secret_env"]["TOKEN"] = json!(std::fs::read_to_string(file).unwrap());
+        Ok(settings)
+    })
+}
+
+#[test]
+fn a_restart_value_covers_a_secret_by_its_fingerprint_and_changes_when_the_secret_does() {
+    let fixture = Fixture::new();
+    let token = fixture.dir.path().join("token");
+    std::fs::write(&token, "s3cr3t-first-4b1d").unwrap();
+    let record = fixture.recorder("restart_value web".to_string(), false);
+    let components = [
+        vault(),
+        fixture.service("web").hook("restart_value", move |helpers, settings| {
+            record(helpers, settings)?;
+            Ok(settings["secret_env"].clone())
+        }),
+        fixture.service("db"),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+
+    let received = fixture.argument("restart_value web");
+    assert!(!received.to_string().contains("s3cr3t-first-4b1d"), "{received}");
+    let state: Data = serde_json::from_str(&fixture.saved("state.json").unwrap()).unwrap();
+    for name in ["web", "db"] {
+        let value = state["components"][name]["restart_value"].to_string();
+        assert!(value.contains("sha256:") && !value.contains("[secret TOKEN]"), "{name}: {value}");
+    }
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "web: unchanged\ndb: unchanged\n");
+
+    std::fs::write(&token, "s3cr3t-second-9e2a").unwrap();
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "web: restarted\ndb: restarted\n");
+}
+
+#[test]
+fn restart_rewrites_the_environment_file_and_saves_no_secret_elsewhere() {
+    let fixture = Fixture::new();
+    let token = fixture.dir.path().join("token");
+    std::fs::write(&token, "s3cr3t-first-4b1d").unwrap();
+    let leaky = Description::named("leaky").hook("start", |_, context| {
+        Ok(json!({ "token": context["settings"]["secret_env"]["TOKEN"] }))
+    });
+    let components = [vault(), leaky];
+    fixture.run(&components, &["up"]).unwrap();
+    std::fs::write(&token, "s3cr3t-second-9e2a").unwrap();
+
+    fixture.run(&components, &["restart", "leaky"]).unwrap();
+
+    assert_eq!(fixture.saved("env").unwrap(), "export TOKEN='s3cr3t-second-9e2a'\n");
+    for file in ["options.json", "settings.json", "state.json"] {
+        let text = fixture.saved(file).unwrap();
+        assert!(!text.contains("s3cr3t"), "{file}: {text}");
+    }
+    assert!(fixture.saved("state.json").unwrap().contains("[secret TOKEN]"));
+    assert!(fixture.saved("settings.json").unwrap().contains("[secret TOKEN]"));
 }

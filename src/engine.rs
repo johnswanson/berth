@@ -1,5 +1,6 @@
 //! The engine: parses a command line and carries the command out.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -158,6 +160,7 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         root,
         defaults,
         env: invocation.env,
+        environment: RefCell::default(),
         containment: invocation.containment,
         clock,
     };
@@ -171,6 +174,8 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         }
         Subcommand::Help => unreachable!("handled above"),
     };
+    // Every error of a command leaves here, so no message holds a secret.
+    let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
     result.and(user.error.map_or(Ok(()), Err))
 }
@@ -312,22 +317,30 @@ pub struct Helpers<'a> {
 impl Helpers<'_> {
     /// Starts `command`, a program and its arguments, in the background as a
     /// process of the instance, in the group of the component `component`.
-    /// The process runs in the worktree's root with the caller's environment,
-    /// and its output replaces the component's log file. Returns the process
-    /// id.
+    /// The process runs in the worktree's root, and its output replaces the
+    /// component's log file. Its environment is the caller's, without the
+    /// variables that the settings declare for removal, then the settings'
+    /// environment, then their secret environment. Returns the process id.
     pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
         let instance = self.instance;
         let logs = instance.dir.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+        let env = instance.environment.borrow().for_process(instance.env);
         instance.containment.start(&Start {
             identity: &instance.identity,
             component,
             command,
-            env: instance.env,
+            env: &env,
             cwd: &instance.root,
             log: &logs.join(format!("{component}.log")),
         })
+    }
+
+    /// Whether the instance has a process in the group of the component
+    /// `component`.
+    pub fn has_processes(&self, component: &str) -> Result<bool, Error> {
+        Ok(self.instance.with_processes()?.iter().any(|name| name == component))
     }
 
     /// Stops the processes of the instance that are in the group of the
@@ -389,6 +402,9 @@ struct Instance<'a> {
     /// The user's default options of `up`.
     defaults: Layer,
     env: &'a BTreeMap<String, String>,
+    /// What the settings of the run say about the environment. Empty until a
+    /// configure hook has run.
+    environment: RefCell<Environment>,
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
 }
@@ -404,6 +420,25 @@ impl Instance<'_> {
 
     fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+
+    /// Writes the file that a shell sources to get the environment of the
+    /// instance, from the settings of the run. `up` and `restart` call it
+    /// after the configure hooks.
+    fn write_environment_file(&self) -> Result<(), Error> {
+        self.environment.borrow().write_file(&self.dir.join("env"))
+    }
+
+    /// Writes `data` to `file`, a saved file of the instance, with the
+    /// secrets of the run redacted. Every saved file is written here.
+    fn save(&self, file: &Path, data: &Data) -> Result<(), Error> {
+        self.environment.borrow().save(file, data)
+    }
+
+    /// What a restart value hook receives: `settings` with each secret
+    /// replaced by its fingerprint.
+    fn settings_for_restart_value(&self, settings: &Data) -> Data {
+        self.environment.borrow().with_fingerprints(settings)
     }
 
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
@@ -438,6 +473,16 @@ impl Instance<'_> {
         })
     }
 
+    /// The settings of a run of `up` or `restart` with `options`, as they
+    /// are before the first configure hook.
+    fn settings_of_run(&self, options: Data) -> Data {
+        let mut settings = self.settings(options);
+        settings[ENV] = json!({});
+        settings[SECRET_ENV] = json!({});
+        settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
+        settings
+    }
+
     /// Runs the configure hooks of `ordered`, in order, over `settings`.
     fn configure(&self, ordered: &[&Component], mut settings: Data) -> Result<Data, Error> {
         for component in ordered {
@@ -450,6 +495,9 @@ impl Instance<'_> {
                     component.name
                 )));
             }
+            let environment = Environment::of(&settings)
+                .map_err(|e| Error::new(format!("component {}: {e}", component.name)))?;
+            self.environment.replace(environment);
         }
         Ok(settings)
     }
@@ -495,15 +543,16 @@ impl Instance<'_> {
     }
 
     /// The restart value of `component` for a run with `settings`: what the
-    /// component's hook returns. Without the hook, the value is the settings,
-    /// in which the `--with` list holds only the component's own entry and
-    /// the `--without` list is absent, so that turning another component on
-    /// or off does not restart this one.
+    /// component's hook returns for the settings with each secret replaced
+    /// by its fingerprint. Without the hook, the value is those settings, in
+    /// which the `--with` list holds only the component's own entry and the
+    /// `--without` list is absent, so that turning another component on or
+    /// off does not restart this one.
     fn restart_value(&self, component: &Component, settings: &Data) -> Result<Data, Error> {
+        let mut value = self.settings_for_restart_value(settings);
         if let Some(hook) = &component.restart_value {
-            return self.call(hook, settings);
+            return self.call(hook, &value);
         }
-        let mut value = settings.clone();
         if let Some(options) = value.get_mut("options").and_then(Data::as_object_mut) {
             options.remove("without");
             if let Some(Data::Array(with)) = options.get_mut("with") {
@@ -566,12 +615,13 @@ impl Instance<'_> {
 
     /// Writes the files that `up` and `restart` write before they stop or
     /// start anything.
-    fn save(&self, options: &Layer, settings: &Data) -> Result<(), Error> {
+    fn save_files(&self, options: &Layer, settings: &Data) -> Result<(), Error> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
-        options.save(&self.options_file())?;
-        state::save(&self.settings_file(), settings)
+        self.save(&self.options_file(), &options.to_data())?;
+        self.save(&self.settings_file(), settings)?;
+        self.write_environment_file()
     }
 
     fn up(
@@ -593,11 +643,11 @@ impl Instance<'_> {
             components.iter().flat_map(|component| &component.options).collect();
         let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
-        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
+        let settings = self.configure(&ordered, self.settings_of_run(resolved.to_data()))?;
         let mut state = State::load(&self.state_file())?;
         let plan = self.plan(components, &ordered, &settings, &state)?;
 
-        self.save(&saved, &settings)?;
+        self.save_files(&saved, &settings)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -612,7 +662,7 @@ impl Instance<'_> {
         // A failure of a stop, of a start, or of a wait does not keep the
         // state of the components that did start from being saved.
         let outcome = self.act(&plan, &ordered, &settings, timeout, &mut state, &mut since, out);
-        state.save(&self.state_file())?;
+        self.save(&self.state_file(), &state.to_data())?;
         outcome?;
 
         if options.wait {
@@ -733,16 +783,16 @@ impl Instance<'_> {
             }));
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
+        let settings = self.configure(&ordered, self.settings_of_run(resolved.to_data()))?;
         let mut state = State::load(&self.state_file())?;
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let restart_value = self.restart_value(component, &settings)?;
 
-        self.save(&saved, &settings)?;
+        self.save_files(&saved, &settings)?;
         let outcome = self
             .stop_one(component, &prior, &state)
             .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state));
-        state.save(&self.state_file())?;
+        self.save(&self.state_file(), &state.to_data())?;
         outcome?;
         print(out, &format!("{name}: restarted\n"))
     }
