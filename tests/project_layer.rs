@@ -233,3 +233,98 @@ fn a_path_pattern_can_start_with_the_home_and_hold_a_wildcard_within_one_segment
         assert_eq!(fixture.calls(), started, "the pattern {pattern}");
     }
 }
+
+#[test]
+fn a_project_with_neither_remotes_nor_paths_is_an_error_that_names_its_config_file() {
+    for fields in ["", "remotes = []\npaths = []\n"] {
+        let fixture = Fixture::new();
+        let config =
+            fixture.in_project("app", "config.toml", &format!("{fields}components = [\"web.lua\"]\n"));
+        fixture.in_project("app", "web.lua", &process("web", ""));
+
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "{}: a project needs at least one entry in the field \"remotes\" or in the field \
+                 \"paths\", to say which worktrees it applies to",
+                config.display()
+            ),
+            "with the fields {fields:?}"
+        );
+        // The project applies to no worktree, so none of its files load.
+        assert!(fixture.run_in(&fixture.root(), &["--help"]).0.ends_with("\nComponents:\n  none are loaded\n"));
+    }
+}
+
+#[test]
+fn a_project_with_only_remotes_is_valid_and_does_not_apply() {
+    let fixture = Fixture::new();
+    fixture.in_project(
+        "app",
+        "config.toml",
+        "remotes = [\"git@github.com:example/app.git\"]\ncomponents = [\"web.lua\"]\n",
+    );
+    fixture.in_project("app", "web.lua", &process("web", ""));
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), [] as [&str; 0]);
+}
+
+#[test]
+fn a_field_of_a_project_other_than_the_config_fields_remotes_and_paths_is_an_error() {
+    let fixture = Fixture::new();
+    let config = fixture.project_here("app", "remotes = []\nurls = [\"example.com/app\"]\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: unknown field \"urls\" (the fields are: components, container_program, \
+             default_options, instance_dir, paths, port_mapper, remotes)",
+            config.display()
+        )
+    );
+}
+
+#[test]
+fn a_project_accepts_every_config_field_and_the_users_config_file_takes_no_match_field() {
+    let fixture = Fixture::new();
+    fixture.project_here(
+        "app",
+        "remotes = [\"https://example.com/app\"]\n\
+         components = []\n\
+         default_options = []\n\
+         instance_dir = \"local\"\n\
+         port_mapper = \"ports.lua\"\n\
+         container_program = \"podman\"\n",
+    );
+    fixture.in_project("app", "ports.lua", "return { port = function() return 4100 end }\n");
+    fixture.run(&["up"]).unwrap();
+
+    let config = fixture.in_user_directory("config.toml", "paths = [\"/srv/app\"]\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: unknown field \"paths\" (the fields are: components, container_program, \
+             default_options, instance_dir, port_mapper)",
+            config.display()
+        )
+    );
+}
+
+#[test]
+fn a_path_pattern_that_is_neither_absolute_nor_starts_with_the_home_is_an_error() {
+    for pattern in ["work/app", "~ada/work/app", "./app", ""] {
+        let fixture = Fixture::new();
+        let config = fixture.in_project("app", "config.toml", &format!("paths = [\"{pattern}\"]\n"));
+
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "{}: the field \"paths\": the pattern \"{pattern}\" must be an absolute path, or a \
+                 path from the home directory that starts with \"~/\"",
+                config.display()
+            )
+        );
+    }
+}

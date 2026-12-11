@@ -57,6 +57,9 @@ pub(crate) struct Config {
     port_mapper: Option<String>,
     /// The container program.
     container_program: Option<String>,
+    /// The URLs of the git remotes of the repositories that a project
+    /// applies to.
+    pub remotes: Vec<String>,
     /// The path patterns of the worktree roots that a project applies to.
     pub paths: Vec<String>,
 }
@@ -135,15 +138,22 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
                     )
                 })?);
             }
+            "remotes" if project => {
+                config.remotes = texts(&value).ok_or_else(|| {
+                    Error::new("the field \"remotes\" must be a list of URLs of git remotes")
+                })?;
+            }
             "paths" if project => {
                 config.paths = texts(&value)
                     .ok_or_else(|| Error::new("the field \"paths\" must be a list of path patterns"))?;
             }
             _ => {
-                return Err(Error::new(format!(
-                    "unknown field \"{field}\" (the fields are: components, \
-                     container_program, default_options, instance_dir, port_mapper)"
-                )));
+                let fields = match project {
+                    true => "components, container_program, default_options, instance_dir, paths, \
+                             port_mapper, remotes",
+                    false => "components, container_program, default_options, instance_dir, port_mapper",
+                };
+                return Err(Error::new(format!("unknown field \"{field}\" (the fields are: {fields})")));
             }
         }
     }

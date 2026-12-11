@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::layer::{self, Unloaded};
+use crate::Error;
+use crate::layer::{self, Config, Unloaded};
 
 /// The name of a project's config file, within the project's directory.
 const PROJECT_FILE: &str = "config.toml";
@@ -24,16 +25,41 @@ pub(crate) fn select(
     };
     let mut selected = Vec::new();
     for entry in entries.flatten() {
-        let unloaded = layer::read(&entry.path().join(PROJECT_FILE), true);
-        let matches = match &unloaded.config {
-            Ok(config) => root.is_some_and(|root| config.paths.iter().any(|pattern| pattern_matches(pattern, home, root))),
+        let mut unloaded = layer::read(&entry.path().join(PROJECT_FILE), true);
+        unloaded.config = unloaded.config.and_then(check);
+        let applies = match &unloaded.config {
+            Ok(config) => root.is_some_and(|root| {
+                config.paths.iter().any(|pattern| pattern_matches(pattern, home, root))
+            }),
+            // A project whose config file is broken is a layer in every
+            // worktree, so that the error is seen. It names no file.
             Err(_) => true,
         };
-        if matches {
+        if applies {
             selected.push(unloaded);
         }
     }
     selected
+}
+
+/// Checks the match fields of the record `config` of a project.
+fn check(config: Config) -> Result<Config, Error> {
+    if config.remotes.is_empty() && config.paths.is_empty() {
+        return Err(Error::new(
+            "a project needs at least one entry in the field \"remotes\" or in the field \"paths\", \
+             to say which worktrees it applies to",
+        ));
+    }
+    for pattern in &config.paths {
+        let from_home = pattern.strip_prefix('~').is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if !from_home && !pattern.starts_with('/') {
+            return Err(Error::new(format!(
+                "the field \"paths\": the pattern \"{pattern}\" must be an absolute path, or a path \
+                 from the home directory that starts with \"~/\""
+            )));
+        }
+    }
+    Ok(config)
 }
 
 /// Whether the path pattern `pattern` matches the path `root`, which is
