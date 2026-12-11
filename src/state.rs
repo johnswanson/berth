@@ -65,6 +65,11 @@ impl State {
         self.components.get(name).and_then(|record| record.get("restart_value"))
     }
 
+    /// The names of the components that the state holds.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.components.keys()
+    }
+
     /// Records a start of the component `name`.
     pub fn started(&mut self, name: &str, state: Data, restart_value: Data) {
         self.components

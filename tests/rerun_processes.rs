@@ -39,11 +39,17 @@ impl Worktree {
 
     /// Runs berth in this worktree, and returns what it printed.
     fn run(&self, args: &[&str]) -> String {
+        self.run_with(&self.components, args)
+    }
+
+    /// Runs berth in this worktree with `components` as its components, and
+    /// returns what it printed.
+    fn run_with(&self, components: &[Description], args: &[&str]) -> String {
         let mut out = Vec::new();
         berth::run(Invocation {
             args: &argv(args),
             root: Some(self.dir.path()),
-            components: &self.components,
+            components,
             env: &plain_env(),
             containment: &BestEffort,
             out: &mut out,
@@ -98,4 +104,18 @@ fn restart_replaces_the_process_of_one_component_and_leaves_the_others_running()
     assert!(!alive(web));
     assert!(alive(db) && alive(restarted));
     wait_for("two members", || BestEffort.members(&worktree.identity()).unwrap().len() == 2);
+}
+
+#[test]
+fn up_stops_the_process_of_a_component_that_is_no_longer_defined_and_leaves_the_others_running() {
+    let worktree = Worktree::new();
+    let (db, web) = worktree.up();
+
+    let output = worktree.run_with(&worktree.components[..1], &["up"]);
+
+    assert_eq!(output, "web: stopped\ndb: unchanged\n");
+    assert!(!alive(web));
+    assert!(alive(db));
+    let state = std::fs::read_to_string(worktree.path(".berth/state.json")).unwrap();
+    assert!(!state.contains("web"), "{state}");
 }

@@ -652,3 +652,29 @@ fn a_component_of_a_file_that_another_layer_breaks_replaces_nothing() {
     // No `web` of the repository is in effect, so the user's replaces none.
     check_the_rules_for_a_broken_file(&fixture, &error, &["good", "web", "paint"]);
 }
+
+#[test]
+fn up_stops_a_component_that_no_layer_defines_any_more() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"ticker.lua\"]\n");
+    fixture.in_repository("ticker.lua", &process("ticker", ""));
+    fixture.in_repository("tock.lua", &process("tock", ""));
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    fixture.in_user_directory("mine.lua", &process("mine", ""));
+    assert_eq!(fixture.run(&["up"]).unwrap(), "ticker: started\nmine: started\n");
+    fixture.containment.calls.borrow_mut().clear();
+
+    // The repository lists another file, and the user's file is gone.
+    fixture.in_repository("berth.toml", "components = [\"tock.lua\"]\n");
+    std::fs::remove_file(fixture.config_home.path().join("berth/config.toml")).unwrap();
+
+    // No stop hook exists for either, so berth kills their processes.
+    assert_eq!(fixture.run(&["up"]).unwrap(), "mine: stopped\nticker: stopped\ntock: started\n");
+    assert_eq!(fixture.calls(), ["kill mine", "kill ticker", "start tock: tock"]);
+    assert_eq!(
+        fixture.saved("state.json")["components"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["tock"]
+    );
+    // The next `up` has nothing left to stop.
+    assert_eq!(fixture.run(&["up"]).unwrap(), "tock: started\n");
+}

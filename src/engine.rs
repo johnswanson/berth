@@ -475,6 +475,10 @@ struct Plan<'c> {
     /// The settings that the running components were started with, as far
     /// as the instance saved them: the settings for a stop hook.
     prior: Data,
+    /// The names of the components that the instance started and that are
+    /// no longer defined: no layer that applies defines them now. None has a
+    /// stop hook, so the run stops their processes.
+    gone: Vec<String>,
     /// The components to stop, in the order of the stops.
     stops: Vec<Stop<'c>>,
     /// In the order of the starts.
@@ -834,7 +838,9 @@ impl Instance<'_> {
                 stops.push(Stop { component, off: step.is_none() });
             }
         }
-        Ok(Plan { prior, stops, steps })
+        let defined = |name: &&String| components.iter().any(|component| component.name == **name);
+        let gone = state.names().filter(|name| !defined(name)).cloned().collect();
+        Ok(Plan { prior, gone, stops, steps })
     }
 
     /// The settings that the last `up` or `restart` saved, when one did.
@@ -933,7 +939,8 @@ impl Instance<'_> {
         Ok(())
     }
 
-    /// Carries out `plan`: stops what the plan stops, then starts what the
+    /// Carries out `plan`: stops the processes of the components that are
+    /// gone, stops what the plan stops, then starts what the
     /// plan starts, in order, each once every component that it comes after
     /// is ready. Records each start in `state`, and the time of the start in
     /// `since`.
@@ -946,6 +953,11 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         let Prepared { ordered, settings, state, .. } = run;
+        for name in &plan.gone {
+            self.containment.stop(&self.identity, Some(name), STOP_GRACE)?;
+            state.stopped(name);
+            print(out, &format!("{name}: stopped\n"))?;
+        }
         for Stop { component, off } in &plan.stops {
             self.stop_one(component, &plan.prior, state)?;
             if *off {
