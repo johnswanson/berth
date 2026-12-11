@@ -27,8 +27,6 @@ pub(crate) struct Configuration {
     /// are checked, except that an `after` or a `before` field can name no
     /// component when `error` is set.
     pub components: Vec<Component>,
-    /// Where each of `components` comes from, in the same order.
-    pub origins: Vec<Origin>,
     /// The layers that apply, from the least to the most personal.
     pub layers: Vec<Applied>,
     /// Every project of the user directory, in the order of the names.
@@ -58,14 +56,27 @@ pub(crate) struct Applied {
     pub config_file: PathBuf,
 }
 
-/// Where a component in effect comes from.
-pub(crate) struct Origin {
-    /// The layer of the component, and the file that defines it. `None` for
-    /// a component of berth itself.
-    pub file: Option<(Kind, PathBuf)>,
-    /// The layer of each component that this one replaces, from the least
-    /// personal. `None` stands for berth itself.
-    pub replaces: Vec<Option<Kind>>,
+/// Where a component comes from.
+pub(crate) enum Origin {
+    /// The caller of berth's entry point gave the component's description.
+    /// `--help` says that berth has such a component built in.
+    Caller,
+    /// A component file of a layer defines the component.
+    File {
+        kind: Kind,
+        path: PathBuf,
+        /// What defines each component that this one replaces, from the
+        /// least personal.
+        replaces: Vec<Replaced>,
+    },
+}
+
+/// What defines a component that a component of a layer replaces.
+pub(crate) enum Replaced {
+    /// The caller of berth's entry point.
+    Caller,
+    /// The layer of this kind.
+    Layer(Kind),
 }
 
 /// The default options of `up` that one config file lists.
@@ -278,18 +289,17 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
     };
     let kinds: Vec<Kind> = layers.iter().map(|layer| layer.kind.clone()).collect();
     // What the component `name` of the layer `index` replaces.
-    let replaces = |name: &str, index: usize| -> Vec<Option<Kind>> {
+    let replaces = |name: &str, index: usize| -> Vec<Replaced> {
         let below = defined.iter().filter(|(other, at)| other == name && *at < Some(index));
-        below.map(|(_, at)| at.map(|at| kinds[at].clone())).collect()
+        let replaced = below.map(|(_, at)| match at {
+            Some(at) => Replaced::Layer(kinds[*at].clone()),
+            None => Replaced::Caller,
+        });
+        replaced.collect()
     };
 
-    // Each component in effect, with the file that defines it.
-    let (of_berth, mut dropped): (Vec<Component>, Vec<Component>) =
+    let (mut placed, mut dropped): (Vec<Component>, Vec<Component>) =
         built_in.into_iter().partition(|component| !replaced(&component.name, None));
-    let mut placed: Vec<(Origin, Component)> = of_berth
-        .into_iter()
-        .map(|component| (Origin { file: None, replaces: Vec::new() }, component))
-        .collect();
     let mut mapper_file = None;
     for (index, layer) in layers.into_iter().enumerate() {
         configuration
@@ -309,11 +319,9 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
                 .partition(|component| !replaced(&component.name, Some(index)));
             dropped.extend(replaced_here);
             placed.extend(components.into_iter().map(|component| {
-                let origin = Origin {
-                    file: Some((layer.kind.clone(), file.path.clone())),
-                    replaces: replaces(&component.name, index),
-                };
-                (origin, component)
+                let (kind, path) = (layer.kind.clone(), file.path.clone());
+                let origin = Origin::File { kind, path, replaces: replaces(&component.name, index) };
+                Component { origin, ..component }
             }));
         }
         if !layer.default_options.is_empty() {
@@ -328,10 +336,9 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
 
     // The file stays: the name can be that of a component of a broken file,
     // and `stop` and `down` need the file's stop hooks.
-    let in_effect: Vec<&Component> = placed.iter().map(|(_, component)| component).collect();
+    let in_effect: Vec<&Component> = placed.iter().collect();
     if let Some((component, field, name)) = Component::unknown_order_name(&in_effect)
-        && let Some((Origin { file: Some((_, file)), .. }, _)) =
-            placed.iter().find(|(_, other)| std::ptr::eq(other, component))
+        && let Origin::File { path: file, .. } = &component.origin
     {
         let failure = Error::new(format!(
             "component {}: the field \"{field}\" names \"{name}\", and no component has that name",
@@ -357,6 +364,6 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
             configuration.replaced_options.push(spec);
         }
     }
-    (configuration.origins, configuration.components) = placed.into_iter().unzip();
+    configuration.components = placed;
     configuration
 }

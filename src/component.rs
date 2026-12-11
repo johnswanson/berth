@@ -1,5 +1,6 @@
 //! The component contract: what a description holds, and how it is checked.
 
+use crate::layers::Origin;
 use std::rc::Rc;
 
 use serde_json::json;
@@ -345,6 +346,8 @@ pub(crate) struct Component {
     pub name: String,
     /// Whether the component is one of berth itself.
     pub built_in: bool,
+    /// Where the component comes from.
+    pub origin: Origin,
     pub after: Vec<String>,
     pub before: Vec<String>,
     pub on_by_default: bool,
@@ -404,6 +407,7 @@ impl Component {
         Ok(Component {
             name,
             built_in: description.built_in,
+            origin: Origin::Caller,
             options,
             ports,
             after: description.names_field("after"),

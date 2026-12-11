@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::component::Component;
-use crate::layers::{self, Configuration};
+use crate::layers::{self, Configuration, Origin, Replaced};
 use crate::projects::Applies;
 use crate::options::Spec;
 
@@ -25,8 +25,7 @@ fn table_of_width(indent: &str, width: usize, rows: &[(String, String)]) -> Stri
 
 /// The options that `components` and the user's port mapper add, then the
 /// components, and then the projects of the user directory, as the sections
-/// of `--help` that follow the usage. `components` are those in effect of
-/// `configuration`, in its order. `mapper` holds the option specifications of
+/// of `--help` that follow the usage. `components` are those in effect. `mapper` holds the option specifications of
 /// the port mapper. A path under the home directory of the environment `env`
 /// starts with `~`.
 pub(crate) fn of_setup(
@@ -61,10 +60,12 @@ pub(crate) fn of_setup(
     }
     // The components of each file, under one line for the file.
     let mut files: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for (component, origin) in components.iter().zip(&configuration.origins) {
-        let file = match &origin.file {
-            Some((kind, file)) => format!("{}, {}:", kind.label(), layers::shown(file, env)),
-            None => "built into berth:".to_string(),
+    for component in components {
+        let (file, replaces) = match &component.origin {
+            Origin::File { kind, path, replaces } => {
+                (format!("{}, {}:", kind.label(), layers::shown(path, env)), replaces.as_slice())
+            }
+            Origin::Caller => ("built into berth:".to_string(), &[][..]),
         };
         let name = &component.name;
         let mut said = Vec::new();
@@ -73,12 +74,11 @@ pub(crate) fn of_setup(
         } else if !component.on_by_default {
             said.push(format!("off unless --with {name} turns it on"));
         }
-        let replaced: Vec<String> = origin
-            .replaces
+        let replaced: Vec<String> = replaces
             .iter()
-            .map(|kind| match kind {
-                Some(kind) => format!("that of the {}", kind.label()),
-                None => "the one built into berth".to_string(),
+            .map(|replaced| match replaced {
+                Replaced::Layer(kind) => format!("that of the {}", kind.label()),
+                Replaced::Caller => "the one built into berth".to_string(),
             })
             .collect();
         if !replaced.is_empty() {
