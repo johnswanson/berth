@@ -5,6 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::json;
+
+use crate::component::{Component, Data, Description, Hook};
 use crate::containment::{Containment, Start};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
@@ -26,21 +29,6 @@ Options:
   -h, --help   Print this help
 ";
 
-/// A named part of an instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Component {
-    name: String,
-    command: Vec<String>,
-}
-
-impl Component {
-    /// A component that is one process: `command` is the program and its
-    /// arguments, run in the worktree's root.
-    pub fn process(name: impl Into<String>, command: Vec<String>) -> Component {
-        Component { name: name.into(), command }
-    }
-}
-
 /// One run of berth.
 pub struct Invocation<'a> {
     /// The command-line arguments, without the program's name.
@@ -49,8 +37,9 @@ pub struct Invocation<'a> {
     /// `None` when the current directory is in no worktree. A leading
     /// `--root PATH` in `args` takes its place.
     pub root: Option<&'a Path>,
-    /// The components of the instance.
-    pub components: &'a [Component],
+    /// The descriptions of the components of the instance. Each is checked
+    /// before the command does anything.
+    pub components: &'a [Description],
     /// The caller's environment, which the instance's processes inherit.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
@@ -87,18 +76,19 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         .ok()
         .filter(|root| root.is_dir())
         .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
+    let components: Vec<Component> =
+        invocation.components.iter().map(Component::check).collect::<Result<_, _>>()?;
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),
         root,
-        components: invocation.components,
         env: invocation.env,
         containment: invocation.containment,
     };
     match subcommand {
-        Subcommand::Up => instance.up(invocation.out),
-        Subcommand::Status => instance.status(invocation.out),
-        Subcommand::Stop => instance.stop(invocation.out),
+        Subcommand::Up => instance.up(&components, invocation.out),
+        Subcommand::Status => instance.status(&components, invocation.out),
+        Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Help => unreachable!("handled above"),
     }
 }
@@ -137,11 +127,44 @@ fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
 }
 
+/// What a hook can ask of the engine while the hook runs.
+pub struct Helpers<'a> {
+    instance: &'a Instance<'a>,
+}
+
+impl Helpers<'_> {
+    /// Starts `command`, a program and its arguments, in the background as a
+    /// process of the instance, in the group of the component `component`.
+    /// The process runs in the worktree's root with the caller's environment,
+    /// and its output replaces the component's log file. Returns the process
+    /// id.
+    pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
+        let instance = self.instance;
+        let logs = instance.dir.join("logs");
+        std::fs::create_dir_all(&logs)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+        instance.containment.start(&Start {
+            identity: &instance.identity,
+            component,
+            command,
+            env: instance.env,
+            cwd: &instance.root,
+            log: &logs.join(format!("{component}.log")),
+        })
+    }
+
+    /// Stops the processes of the instance that are in the group of the
+    /// component `component`. Succeeds when there are none.
+    pub fn stop_processes(&self, component: &str) -> Result<(), Error> {
+        let instance = self.instance;
+        instance.containment.stop(&instance.identity, Some(component), STOP_GRACE)
+    }
+}
+
 struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
-    components: &'a [Component],
     env: &'a BTreeMap<String, String>,
     containment: &'a dyn Containment,
 }
@@ -151,61 +174,78 @@ impl Instance<'_> {
         self.dir.join("state.json")
     }
 
-    fn log_file(&self, component: &Component) -> PathBuf {
-        self.dir.join("logs").join(format!("{}.log", component.name))
+    fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
+        hook.call(&Helpers { instance: self }, argument)
     }
 
     /// The names of the components that have a running process.
-    fn running(&self) -> Result<Vec<String>, Error> {
+    fn with_processes(&self) -> Result<Vec<String>, Error> {
         let members = self.containment.members(&self.identity)?;
         Ok(members.into_iter().filter_map(|member| member.component).collect())
     }
 
-    fn up(&self, out: &mut dyn Write) -> Result<(), Error> {
-        let running = self.running()?;
-        let logs = self.dir.join("logs");
-        std::fs::create_dir_all(&logs)
-            .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+    /// Whether `component` is running: what its status hook says, or, for a
+    /// component without one, whether it has a process.
+    fn is_running(&self, component: &Component, with_processes: &[String]) -> Result<bool, Error> {
+        let Some(hook) = &component.status else {
+            return Ok(with_processes.contains(&component.name));
+        };
+        let record = self.call(hook, &json!({}))?;
+        match record.get("state").and_then(Data::as_str) {
+            Some("running") => Ok(true),
+            Some("stopped") => Ok(false),
+            _ => Err(Error::new(format!(
+                "component {}: the status hook must return a record whose state is \
+                 \"running\" or \"stopped\", and it returned {record}",
+                component.name
+            ))),
+        }
+    }
+
+    fn up(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let with_processes = self.with_processes()?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
-        if self.components.is_empty() {
+        if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
 
         let mut started = serde_json::Map::new();
-        for component in self.components {
-            if running.contains(&component.name) {
+        for component in components {
+            let Some(start) = &component.start else { continue };
+            if self.is_running(component, &with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
-            let pid = self.containment.start(&Start {
-                identity: &self.identity,
-                component: &component.name,
-                command: &component.command,
-                env: self.env,
-                cwd: &self.root,
-                log: &self.log_file(component),
-            })?;
-            started.insert(component.name.clone(), serde_json::json!({ "pid": pid }));
+            let state = self.call(start, &json!({}))?;
+            started.insert(component.name.clone(), state);
             print(out, &format!("{}: started\n", component.name))?;
         }
 
-        let state = serde_json::json!({ "components": started });
+        let state = json!({ "components": started });
         let state_file = self.state_file();
         std::fs::write(&state_file, format!("{state:#}\n"))
             .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))
     }
 
-    fn status(&self, out: &mut dyn Write) -> Result<(), Error> {
-        let running = self.running()?;
+    fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let with_processes = self.with_processes()?;
         print(out, &format!("instance {}\n", self.identity))?;
-        for component in self.components {
-            let state = if running.contains(&component.name) { "running" } else { "stopped" };
+        for component in components {
+            let running = self.is_running(component, &with_processes)?;
+            let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
         }
         Ok(())
     }
 
-    fn stop(&self, out: &mut dyn Write) -> Result<(), Error> {
+    fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        for component in components {
+            if let Some(stop) = &component.stop {
+                self.call(stop, &json!({}))?;
+            }
+        }
         self.containment.stop(&self.identity, None, STOP_GRACE)?;
         let state_file = self.state_file();
         match std::fs::remove_file(&state_file) {

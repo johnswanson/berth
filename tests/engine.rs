@@ -9,14 +9,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use berth::containment::{BestEffort, Containment, Member, MemoryCoverage, Start};
-use berth::{Component, Error, Invocation};
+use berth::{Description, Error, Invocation};
 use common::{Bystander, alive, argv, pid_from_file, plain_env, sh, wait_for};
 
 /// A temporary worktree. Every process of its instance is stopped when the
 /// value is dropped.
 struct Worktree {
     dir: tempfile::TempDir,
-    components: Vec<Component>,
+    components: Vec<Description>,
 }
 
 impl Worktree {
@@ -24,7 +24,7 @@ impl Worktree {
     fn with_web(script: &str) -> Worktree {
         Worktree {
             dir: tempfile::tempdir().unwrap(),
-            components: vec![Component::process("web", sh(script))],
+            components: vec![Description::process("web", sh(script))],
         }
     }
 
@@ -61,7 +61,7 @@ impl Drop for Worktree {
     }
 }
 
-fn run_in(root: Option<&Path>, components: &[Component], args: &[&str]) -> Result<String, Error> {
+fn run_in(root: Option<&Path>, components: &[Description], args: &[&str]) -> Result<String, Error> {
     let mut out = Vec::new();
     berth::run(Invocation {
         args: &argv(args),
@@ -237,7 +237,7 @@ fn up_leaves_a_running_component_alone() {
 #[test]
 fn up_fails_with_a_message_that_names_the_component_that_cannot_start() {
     let mut worktree = Worktree::with_web("exec sleep 30");
-    worktree.components = vec![Component::process("web", argv(&["/no/such/program"]))];
+    worktree.components = vec![Description::process("web", argv(&["/no/such/program"]))];
 
     let error = worktree.try_run(&["up"]).unwrap_err().to_string();
 
@@ -374,7 +374,7 @@ impl Containment for Recording {
 }
 
 #[test]
-fn stop_stops_the_whole_instance_with_a_grace_period_of_ten_seconds() {
+fn stop_stops_the_component_and_then_the_whole_instance_with_a_grace_period_of_ten_seconds() {
     let worktree = Worktree::with_web("exec sleep 30");
     let containment = Recording::default();
 
@@ -390,6 +390,9 @@ fn stop_stops_the_whole_instance_with_a_grace_period_of_ten_seconds() {
 
     assert_eq!(
         containment.stops.into_inner(),
-        vec![(worktree.identity(), None, Duration::from_secs(10))]
+        vec![
+            (worktree.identity(), Some("web".to_string()), Duration::from_secs(10)),
+            (worktree.identity(), None, Duration::from_secs(10)),
+        ]
     );
 }
