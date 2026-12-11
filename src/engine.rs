@@ -26,11 +26,12 @@ pub const USAGE: &str = "\
 Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
-  up            Start the instance of the worktree in the background
-  status        Show which components are running
-  stop          Stop every process of the instance, and keep its files
-  restart NAME  Stop and start the component NAME, with the options that the
-                instance saved, and leave the other components as they are
+  up      Start the instance of the worktree in the background
+  status  Show which components are running
+  stop    Stop every process of the instance, and keep its files
+  restart NAME
+          Stop and start the component NAME, with the options that the
+          instance saved, and leave the other components as they are
 
 Options of up, which the instance saves for the next up:
   --with NAME[:VERSION]  Turn on the component NAME
@@ -625,11 +626,32 @@ impl Instance<'_> {
                 )
             }));
         };
+        if component.only_configures() {
+            return Err(Error::new(format!(
+                "restart {name}: the component {name} only configures, so there is nothing to \
+                 restart"
+            )));
+        }
         let saved = Layer::load(&self.options_file())?;
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
         let resolved = declared(&specs).under(&saved);
-        let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
+        let on = self.on(components, &resolved)?;
+        if !on.iter().any(|on| on.name == name) {
+            let by_predicate = component.on.is_some() && !resolved.without.iter().any(|n| n == name);
+            return Err(Error::new(match (by_predicate, &component.off_message) {
+                (true, Some(message)) => message.clone(),
+                (true, None) => format!(
+                    "restart {name}: the component {name} is off: its \"on\" hook turned it off \
+                     for the saved options"
+                ),
+                (false, _) => format!(
+                    "restart {name}: the component {name} is off: turn it on with berth up --with \
+                     {name}"
+                ),
+            }));
+        }
+        let ordered = order(&on, OnCycle::Fail)?;
         let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
         let mut state = State::load(&self.state_file())?;
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());

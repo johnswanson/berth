@@ -368,3 +368,53 @@ fn restart_configures_with_the_saved_options_then_stops_and_starts_the_one_compo
     assert_eq!(fixture.argument("status db")["state"], json!({ "start": 4 }));
     assert_eq!(fixture.argument("status web")["state"], json!({ "start": 2 }));
 }
+
+#[test]
+fn restart_refuses_a_component_that_it_cannot_restart() {
+    let fixture = Fixture::new();
+    let edition_is_ee =
+        |_: &Helpers, options: &Data| Ok(json!(options["edition"] == "ee"));
+    let components = [
+        configuring(&fixture, Description::named("env"), "env"),
+        fixture.service("web"),
+        fixture.service("mail").set("on_by_default", json!(false)),
+        fixture.service("search"),
+        with_option(fixture.service("audit"), "edition")
+            .hook("on", edition_is_ee)
+            .set("off_message", json!("audit needs the enterprise edition: run berth up --edition ee")),
+        fixture.service("sso").hook("on", edition_is_ee),
+    ];
+    fixture.run(&components, &["up", "--without", "search"]).unwrap();
+    let files = ["options.json", "settings.json", "state.json"];
+    let before = files.map(|file| fixture.saved(file).unwrap());
+    fixture.calls();
+
+    let cases = [
+        ("env", "restart env: the component env only configures, so there is nothing to restart"),
+        ("mail", "restart mail: the component mail is off: turn it on with berth up --with mail"),
+        ("search", "restart search: the component search is off: turn it on with berth up --with search"),
+        ("audit", "audit needs the enterprise edition: run berth up --edition ee"),
+        ("sso", "restart sso: the component sso is off: its \"on\" hook turned it off for the saved options"),
+        (
+            "cache",
+            "restart cache: no component has that name (the components are: env, web, mail, search, audit, sso)",
+        ),
+    ];
+    for (name, message) in cases {
+        let error = fixture.run(&components, &["restart", name]).unwrap_err().to_string();
+
+        assert_eq!(error, message);
+        assert_eq!(fixture.calls(), Vec::<String>::new(), "{name}");
+        assert_eq!(files.map(|file| fixture.saved(file).unwrap()), before, "{name}");
+    }
+}
+
+#[test]
+fn restart_without_a_name_is_a_usage_error() {
+    let fixture = Fixture::new();
+
+    let error = fixture.run(&[fixture.service("web")], &["restart"]).unwrap_err().to_string();
+
+    assert_eq!(error, "restart: name the component to restart (see berth --help)");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
