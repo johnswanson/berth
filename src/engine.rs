@@ -495,12 +495,22 @@ impl Instance<'_> {
     }
 
     /// The restart value of `component` for a run with `settings`: what the
-    /// component's hook returns, or, without the hook, the settings.
+    /// component's hook returns. Without the hook, the value is the settings,
+    /// in which the `--with` list holds only the component's own entry and
+    /// the `--without` list is absent, so that turning another component on
+    /// or off does not restart this one.
     fn restart_value(&self, component: &Component, settings: &Data) -> Result<Data, Error> {
-        match &component.restart_value {
-            Some(hook) => self.call(hook, settings),
-            None => Ok(settings.clone()),
+        if let Some(hook) = &component.restart_value {
+            return self.call(hook, settings);
         }
+        let mut value = settings.clone();
+        if let Some(options) = value.get_mut("options").and_then(Data::as_object_mut) {
+            options.remove("without");
+            if let Some(Data::Array(with)) = options.get_mut("with") {
+                with.retain(|entry| entry["name"] == component.name.as_str());
+            }
+        }
+        Ok(value)
     }
 
     /// Decides what a run of `up` with `settings` does with each of

@@ -72,7 +72,8 @@ impl From<Hook> for Field {
 /// - `restart_value`, a hook from the settings to any data. A rerun of `up`
 ///   leaves the component alone when it is running and the value equals the
 ///   value at the component's last start, and otherwise stops and starts
-///   it. Without the hook, the value is the settings.
+///   it. Without the hook, the value is the settings, without the names
+///   of the other components that `--with` and `--without` gave.
 /// - `start`, a hook from a context to the component's state, which the
 ///   instance saves.
 /// - `ready`, a hook from a context to true or false: false means not yet,

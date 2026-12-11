@@ -8,11 +8,10 @@ use std::time::Duration;
 use berth::containment::{BestEffort, Containment};
 use berth::{Description, Invocation};
 use common::{alive, argv, pid_from_file, plain_env, sh, wait_for};
-use serde_json::json;
 
 /// A temporary worktree with two process components, `db` and `web`. Each
-/// writes its pid to `NAME.pid` and sleeps, and has a restart value that
-/// never changes. Every process of the instance is stopped when the value
+/// writes its pid to `NAME.pid` and sleeps, and has no restart value hook.
+/// Every process of the instance is stopped when the value
 /// is dropped.
 struct Worktree {
     dir: tempfile::TempDir,
@@ -23,7 +22,6 @@ impl Worktree {
     fn new() -> Worktree {
         let component = |name: &str| {
             Description::process(name, sh(&format!("echo $$ > {name}.pid; exec sleep 30")))
-                .hook("restart_value", |_, _| Ok(json!("same")))
         };
         Worktree {
             dir: tempfile::tempdir().unwrap(),

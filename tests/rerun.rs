@@ -212,7 +212,7 @@ fn a_rerun_stops_in_reverse_order_before_it_starts_in_order() {
 fn a_rerun_stops_a_running_component_that_is_now_off_and_leaves_the_others() {
     let fixture = Fixture::new();
     let unchanging = |description: Description| description.hook("restart_value", |_, _| Ok(json!(1)));
-    let components = [unchanging(fixture.service("web")), unchanging(fixture.service("db"))];
+    let components = [unchanging(fixture.service("web")), fixture.service("db")];
     fixture.run(&components, &["up"]).unwrap();
     let started_with = fixture.argument("start web")["settings"].clone();
     fixture.calls();
@@ -426,4 +426,21 @@ fn help_lists_restart() {
     let help = fixture.run(&[], &["--help"]).unwrap();
 
     assert!(help.contains("  restart NAME\n"), "{help}");
+}
+
+#[test]
+fn a_component_without_a_restart_value_hook_restarts_on_its_own_version_and_not_on_other_names() {
+    let fixture = Fixture::new();
+    let opt_in = |name: &str| fixture.service(name).set("on_by_default", json!(false));
+    let components = [fixture.service("web"), opt_in("postgres"), opt_in("mail")];
+    fixture.run(&components, &["up", "--with", "postgres:17"]).unwrap();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["up", "--with", "mail"]).unwrap();
+    assert_eq!(output, "from the last up: --with postgres:17\nweb: unchanged\npostgres: unchanged\nmail: started\n");
+    assert_eq!(fixture.calls(), ["start mail"]);
+
+    let output = fixture.run(&components, &["up", "--with", "postgres:18"]).unwrap();
+    assert_eq!(output, "from the last up: --with mail\nweb: unchanged\npostgres: restarted\nmail: unchanged\n");
+    assert_eq!(fixture.calls(), ["stop postgres", "kill postgres", "start postgres"]);
 }
