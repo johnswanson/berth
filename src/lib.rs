@@ -19,6 +19,7 @@ mod order;
 mod ready;
 mod state;
 mod userdir;
+mod versions;
 mod worktree;
 
 pub use component::{Data, Description, Field, Hook};

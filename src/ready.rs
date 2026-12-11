@@ -11,6 +11,11 @@ pub trait Clock {
     fn now(&self) -> Duration;
     /// Waits for `duration`.
     fn sleep(&self, duration: Duration);
+    /// The day that it is now, as a date such as `2026-12-11`. It decides
+    /// which versions of a product are still supported.
+    fn today(&self) -> String {
+        crate::versions::today()
+    }
 }
 
 /// The clock of the machine.

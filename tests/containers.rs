@@ -43,6 +43,10 @@ impl Clock for Instant {
     fn sleep(&self, duration: Duration) {
         *self.now.borrow_mut() += duration;
     }
+    /// The day on which the end-of-life data of `tests/data` was fetched.
+    fn today(&self) -> String {
+        "2026-12-11".to_string()
+    }
 }
 
 /// A container of the fake container program.
@@ -65,6 +69,18 @@ struct FakeDocker {
     exec_failures: RefCell<u32>,
     /// What `logs` prints for every container.
     log: RefCell<Vec<String>>,
+    /// What an HTTP GET of each URL returns. Another URL answers 404.
+    pages: RefCell<BTreeMap<String, String>>,
+    /// The images that the registry has.
+    registry: RefCell<Vec<String>>,
+    /// Whether the machine is without a network.
+    offline: RefCell<bool>,
+}
+
+/// What a command that failed returns, with `stderr` as what it wrote to its
+/// errors.
+fn failure(stderr: &str) -> Result<Output, Error> {
+    Ok(Output { success: false, stdout: String::new(), stderr: format!("{stderr}\n") })
 }
 
 fn output(success: bool, stdout: &str) -> Result<Output, Error> {
@@ -82,8 +98,27 @@ impl Runner for FakeDocker {
         self.commands.borrow_mut().push(command.join(" "));
         let words: Vec<&str> = command.iter().map(String::as_str).collect();
         let last = *words.last().unwrap();
+        if words[0] == "curl" {
+            if *self.offline.borrow() {
+                return failure("curl: (6) Could not resolve host: endoflife.date");
+            }
+            return match self.pages.borrow().get(last) {
+                Some(page) => output(true, page),
+                None => failure("curl: (22) The requested URL returned error: 404"),
+            };
+        }
         let mut containers = self.containers.borrow_mut();
         match words[1] {
+            "manifest" => {
+                if *self.offline.borrow() {
+                    return failure("dial tcp: lookup registry-1.docker.io: no such host");
+                }
+                if self.registry.borrow().iter().any(|image| image == last) {
+                    output(true, "{}\n")
+                } else {
+                    failure(&format!("no such manifest: docker.io/library/{last}"))
+                }
+            }
             "ps" => {
                 let filters: Vec<(&str, &str)> = values(&words, "--filter")
                     .into_iter()
@@ -193,6 +228,13 @@ impl Fixture {
         fixture.write("containers.lua", source);
         for image in ["postgres:16", "postgres:17", "mysql:8.4"] {
             fixture.docker.images.borrow_mut().push(image.to_string());
+        }
+        for (product, data) in [
+            ("postgresql", include_str!("data/postgresql.json")),
+            ("mysql", include_str!("data/mysql.json")),
+        ] {
+            let url = format!("https://endoflife.date/api/{product}.json");
+            fixture.docker.pages.borrow_mut().insert(url, data.to_string());
         }
         fixture
     }
@@ -823,4 +865,46 @@ fn the_command_of_a_definition_replaces_the_command_of_the_image() {
     let commands = fixture.commands();
     let create = commands.iter().find(|command| command.starts_with("docker create")).unwrap();
     assert!(create.ends_with(" postgres:17 postgres -c fsync=off"), "{create}");
+}
+
+/// A PostgreSQL container whose definition names its end-of-life data.
+fn postgres_with_end_of_life() -> String {
+    POSTGRES.replace("version = \"17\",", "version = \"17\", end_of_life = \"postgresql\",")
+}
+
+/// A MySQL container whose definition names its end-of-life data.
+const MYSQL: &str = r#"
+return berth.container_component({
+  name = "mysql",
+  image = "mysql",
+  version = "8.4",
+  end_of_life = "mysql",
+  ports = { port = 3306 },
+})
+"#;
+
+impl Fixture {
+    /// Puts the images `images` in the registry.
+    fn registry(&self, images: &[&str]) {
+        self.docker.registry.borrow_mut().extend(images.iter().map(|image| image.to_string()));
+    }
+}
+
+#[test]
+fn latest_is_the_newest_supported_version_of_the_end_of_life_data() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.registry(&["postgres:19", "postgres:15"]);
+
+    let out = fixture.run(&["up", "--with", "postgres:latest"]);
+
+    assert_eq!(
+        out,
+        "postgres: latest is the version 19\n\
+         postgres: downloading the image postgres:19\n\
+         postgres: started\n"
+    );
+    let containers = fixture.docker.containers.borrow();
+    assert_eq!(containers[0].image, "postgres:19");
+    assert_eq!(containers[0].labels["berth.version"], "19");
+    assert_eq!(containers[0].labels["berth.requested"], "latest");
 }

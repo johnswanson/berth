@@ -8,7 +8,8 @@ use serde_json::json;
 use super::Helpers;
 use crate::Error;
 use crate::component::Data;
-use crate::container::{Commands, Definition, Found, Wanted, name_of};
+use crate::container::{Commands, Definition, Found, Wanted, fetch, name_of, no_such_image};
+use crate::versions::{self, Word};
 
 /// How long a readiness check waits for a port to accept a connection.
 const CONNECT: Duration = Duration::from_secs(1);
@@ -50,6 +51,85 @@ impl Helpers<'_> {
         }
         let requested = definition.requested(settings);
         Ok(Wanted { image: definition.image.clone(), version: requested.clone(), requested, ports })
+    }
+
+    /// `wanted` with a version of the image in place of the word `oldest` or
+    /// `latest`: the oldest or the newest version that the end-of-life data
+    /// of `definition` lists as supported and that has an image. Prints which
+    /// version that is. Fetches the data, and asks the registry about an
+    /// image that the machine lacks. `wanted` itself when it asks for a
+    /// version of the image.
+    fn container_resolved(&self, definition: &Definition, wanted: Wanted) -> Result<Wanted, Error> {
+        let (Some(word), Some(product)) = (Word::parse(&wanted.requested), &definition.end_of_life)
+        else {
+            return Ok(wanted);
+        };
+        let name = &definition.name;
+        let requested = &wanted.requested;
+        let fail = |reason: String| {
+            Error::new(format!(
+                "component {name}: cannot find the version that {requested} stands for, which \
+                 berth looks up when it creates the container: {reason}. Ask for a version of \
+                 the image {} in place of {requested}",
+                wanted.image
+            ))
+        };
+        let url = versions::url(product);
+        let page = self.instance.containers.run(&fetch(&url))?;
+        if !page.success {
+            return Err(fail(format!(
+                "cannot fetch the end-of-life data of {product} from {url} ({})",
+                page.stderr.trim()
+            )));
+        }
+        let mut candidates = versions::supported(&page.stdout, &self.instance.clock.today())
+            .map_err(|wrong| fail(format!("cannot read the end-of-life data at {url}: {wrong}")))?;
+        if word == Word::Latest {
+            candidates.reverse();
+        }
+        if candidates.is_empty() {
+            return Err(fail(format!("the end-of-life data at {url} lists no supported version")));
+        }
+        let commands = self.container_commands();
+        let mut without_image = Vec::new();
+        for version in &candidates {
+            let image = format!("{}:{version}", wanted.image);
+            let mut exists = self.instance.containers.run(&commands.has_image(&image))?.success;
+            if !exists {
+                let asked = self.instance.containers.run(&commands.registry_has_image(&image))?;
+                if !asked.success && !no_such_image(&asked.stderr) {
+                    return Err(fail(format!(
+                        "cannot ask the registry whether the image {image} exists ({})",
+                        asked.stderr.trim()
+                    )));
+                }
+                exists = asked.success;
+            }
+            if !exists {
+                without_image.push(version.as_str());
+                continue;
+            }
+            if let Some(progress) = self.progress {
+                let passed_over = match without_image.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(
+                        " (the {} supported version {one} has no image)",
+                        word.passed_over()
+                    ),
+                    many => format!(
+                        " (the {} supported versions {} have no image)",
+                        word.passed_over(),
+                        many.join(", ")
+                    ),
+                };
+                progress(&format!("{name}: {requested} is the version {version}{passed_over}\n"))?;
+            }
+            return Ok(Wanted { version: version.clone(), ..wanted.clone() });
+        }
+        Err(fail(format!(
+            "no supported version of {product} has an image (the supported versions are {})",
+            candidates.join(", ")
+        )))
     }
 
     /// Fails when the container `found` differs from `wanted` in its image,
@@ -98,6 +178,7 @@ impl Helpers<'_> {
                 (found.id, found.image)
             }
             None => {
+                let wanted = self.container_resolved(&definition, wanted)?;
                 let image = wanted.image_name();
                 if !self.instance.containers.run(&commands.has_image(&image))?.success {
                     if let Some(progress) = self.progress {

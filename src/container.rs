@@ -25,8 +25,9 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Runs the command lines of the container program. A test replaces the
-/// machine's runner with one that records the commands.
+/// Runs the command lines of the container program, and the command line
+/// of `curl` that fetches end-of-life data. A test replaces the machine's
+/// runner with one that records the commands.
 pub trait Runner {
     /// Runs `command`, a program and its arguments, and waits for it to end.
     /// Fails only when the program cannot be run.
@@ -58,12 +59,26 @@ impl System<'_> {
     }
 }
 
-/// The error for a container program that cannot be run.
+/// The program that berth fetches a page of the web with.
+pub(crate) const FETCH_PROGRAM: &str = "curl";
+
+/// The command line that prints the page at `url`, and fails when the server
+/// does not answer with the page.
+pub(crate) fn fetch(url: &str) -> Vec<String> {
+    [FETCH_PROGRAM, "--fail", "--silent", "--show-error", "--location", "--max-time", "30", url]
+        .map(str::to_string)
+        .to_vec()
+}
+
+/// The error for a program that cannot be run.
 fn cannot_run(command: &[String], error: std::io::Error) -> Error {
+    let program = &command[0];
+    if program == FETCH_PROGRAM {
+        return Error::new(format!("cannot run {program}: {error}"));
+    }
     Error::new(format!(
-        "cannot run {}: {error} (berth runs containers with this program; the field \
-         \"container_program\" of the config file names another)",
-        command[0]
+        "cannot run {program}: {error} (berth runs containers with this program; the field \
+         \"container_program\" of the config file names another)"
     ))
 }
 
@@ -130,8 +145,8 @@ pub(crate) struct Definition {
     pub image: String,
     /// The version when `--with NAME:VERSION` gives none.
     pub version: String,
-    /// The product whose end-of-life data lists the supported versions.
-    /// Nothing reads it yet.
+    /// The product of endoflife.date whose data lists the supported
+    /// versions, which the versions `oldest` and `latest` are chosen from.
     pub end_of_life: Option<String>,
     /// The port inside the container for each port label.
     pub ports: BTreeMap<String, u16>,
@@ -391,6 +406,13 @@ impl Commands<'_> {
         self.of(&["image", "inspect", "--format", "{{.Id}}", image])
     }
 
+    /// Succeeds when the registry has the image `image`. When the registry
+    /// lacks it, what the command writes to its errors satisfies
+    /// [`no_such_image`].
+    pub(crate) fn registry_has_image(&self, image: &str) -> Vec<String> {
+        self.of(&["manifest", "inspect", image])
+    }
+
     pub(crate) fn pull(&self, image: &str) -> Vec<String> {
         self.of(&["pull", "--quiet", image])
     }
@@ -459,6 +481,14 @@ impl Commands<'_> {
         arguments.push(id);
         self.of(&arguments)
     }
+}
+
+/// Whether `stderr`, which the command of [`Commands::registry_has_image`]
+/// wrote to its errors as it failed, says that the registry lacks the image.
+/// Another failure says nothing about the image.
+pub(crate) fn no_such_image(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    stderr.contains("no such manifest") || stderr.contains("manifest unknown")
 }
 
 /// A container that the container program listed.
