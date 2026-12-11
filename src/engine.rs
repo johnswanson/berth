@@ -143,25 +143,35 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         // may be why an option is unknown.
         Err(error) => return Err(checked.err().or(config.error).unwrap_or(error)),
     };
-    // Each list is checked alone, so that an error names its file. The lists
-    // that pass are read as one, and so a later layer's value for an option
-    // wins.
-    let mut default_words: Vec<String> = Vec::new();
-    let mut default_sources: Vec<(String, Layer)> = Vec::new();
+    // Each list is checked alone, so that an error names its file. An option
+    // of a component that was replaced is read, so that its value is not
+    // taken for a word of its own, and then left out. A later layer's value
+    // for an option wins.
+    let mut defaults = Layer::default();
+    let mut default_sources: Vec<DefaultSource> = Vec::new();
     let components_or_none = checked.as_deref().unwrap_or_default();
-    for defaults in &config.default_options {
-        match parse_defaults(&defaults.words, &specs, components_or_none) {
-            Ok(layer) => {
-                default_words.extend(defaults.words.iter().cloned());
-                default_sources.push((layers::shown(&defaults.config_file, invocation.env), layer));
+    // The port mapper can add an option that a replaced component added.
+    let replaced = config.replaced_options.iter().filter(|spec| !specs.iter().any(|other| other.name == spec.name));
+    let replaced: Vec<&Spec> = replaced.collect();
+    let with_replaced: Vec<&Spec> = specs.iter().chain(&replaced).copied().collect();
+    for given in &config.default_options {
+        match parse_defaults(&given.words, &with_replaced, components_or_none) {
+            Ok(mut layer) => {
+                let skipped = replaced.iter().filter_map(|spec| {
+                    let value = layer.values.remove(&spec.name)?;
+                    Some((spec.name.clone(), value))
+                });
+                let skipped = skipped.collect();
+                defaults = defaults.under(&layer);
+                let file = layers::shown(&given.config_file, invocation.env);
+                default_sources.push(DefaultSource { file, layer, skipped });
             }
             Err(error) => {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
-                config.error.get_or_insert(in_file(&defaults.config_file, error));
+                config.error.get_or_insert(in_file(&given.config_file, error));
             }
         }
     }
-    let defaults = parse_defaults(&default_words, &specs, components_or_none).unwrap_or_default();
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
         let of_mapper = mapper.as_ref().map(|mapper| mapper.options.as_slice());
@@ -358,6 +368,17 @@ impl Helpers<'_> {
     }
 }
 
+/// The default options of `up` that one config file gives.
+struct DefaultSource {
+    /// The config file, as a person reads it.
+    file: String,
+    /// The options, without those of `skipped`.
+    layer: Layer,
+    /// The options that are left out, each with its value, because the
+    /// component that added the option was replaced.
+    skipped: Vec<(String, String)>,
+}
+
 /// The option specifications of `components`, and then those of `mapper`.
 fn specs_of<'a>(components: &'a [Component], mapper: Option<&'a UserMapper>) -> Vec<&'a Spec> {
     let of_components = components.iter().flat_map(|component| &component.options);
@@ -468,9 +489,9 @@ struct Instance<'a> {
     relative_dir: PathBuf,
     /// The default options of `up` that the layers give, as one.
     defaults: Layer,
-    /// The default options of each config file that gives some, with the
-    /// file as a person reads it, from the least to the most personal layer.
-    default_sources: Vec<(String, Layer)>,
+    /// The default options of each config file that gives some, from the
+    /// least to the most personal layer.
+    default_sources: Vec<DefaultSource>,
     env: &'a BTreeMap<String, String>,
     /// What the settings of the run say about the environment. Empty until a
     /// configure hook has run.
@@ -858,11 +879,22 @@ impl Instance<'_> {
         {
             saved.values.remove(memory::OPTION);
         }
+        for DefaultSource { file, skipped, .. } in &self.default_sources {
+            for (name, value) in skipped {
+                print(
+                    out,
+                    &format!(
+                        "from {file}: skipped --{name} {value}: the component that added the option \
+                         --{name} was replaced\n"
+                    ),
+                )?;
+            }
+        }
         for argument in self.defaults.kept_under(&saved).arguments() {
             // The most personal layer that gives the option is the one whose
             // value holds.
-            let gives = |(_, layer): &&(String, Layer)| layer.arguments().contains(&argument);
-            let file = self.default_sources.iter().rev().find(gives).map(|(file, _)| file.as_str());
+            let gives = |source: &&DefaultSource| source.layer.arguments().contains(&argument);
+            let file = self.default_sources.iter().rev().find(gives).map(|source| source.file.as_str());
             print(out, &format!("from {}: {argument}\n", file.unwrap_or("the config file")))?;
         }
         for argument in last.kept_under(&options.layer).arguments() {

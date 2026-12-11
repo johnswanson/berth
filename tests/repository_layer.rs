@@ -355,22 +355,54 @@ fn default_options_stack_and_the_users_value_for_an_option_wins() {
 }
 
 #[test]
-fn a_default_option_that_no_component_in_effect_declares_is_an_error_that_names_its_file() {
+fn a_default_option_of_a_component_that_was_replaced_is_skipped_and_up_says_so() {
     let fixture = Fixture::new();
     let config = fixture.in_repository(
         "berth.toml",
-        "components = [\"settings.lua\"]\ndefault_options = [\"--edition\", \"ee\"]\n",
+        "components = [\"settings.lua\"]\n\
+         default_options = [\"--edition\", \"ee\", \"--token\", \"pro\", \"--with\", \"extra\"]\n",
     );
     fixture.in_repository("settings.lua", WITH_OPTIONS);
-    fixture.run(&["up"]).unwrap();
-
-    // The user's component replaces the one that declares the option.
+    // The user's component replaces the one that declares `--edition`, and
+    // declares `--token` itself.
     fixture.in_user_directory("config.toml", "components = [\"settings.lua\"]\n");
-    fixture.in_user_directory("settings.lua", "return { name = 'settings' }\n");
+    fixture.in_user_directory(
+        "settings.lua",
+        "return { name = 'settings', options = { { name = 'token' } } }\n",
+    );
+
+    assert_eq!(
+        fixture.run(&["up"]).unwrap(),
+        format!(
+            "from {config}: skipped --edition ee: the component that added the option --edition was \
+             replaced\n\
+             from {config}: --with extra\n\
+             from {config}: --token pro\n",
+            config = config.display()
+        )
+    );
+    assert_eq!(
+        fixture.saved("settings.json")["options"],
+        serde_json::json!({ "with": [{ "name": "extra" }], "without": [], "token": "pro" })
+    );
+    // No other command says it, and none fails.
+    let status = fixture.run(&["status"]).unwrap();
+    assert!(!status.contains("skipped"), "{status}");
+    assert!(!fixture.run(&["--help"]).unwrap().contains("--edition"));
+}
+
+#[test]
+fn a_default_option_that_no_component_of_a_layer_declares_is_an_error_that_names_its_file() {
+    let fixture = Fixture::new();
+    let config = fixture.in_repository(
+        "berth.toml",
+        "components = [\"settings.lua\"]\ndefault_options = [\"--edition\", \"ee\", \"--colour\", \"red\"]\n",
+    );
+    fixture.in_repository("settings.lua", WITH_OPTIONS);
 
     let error = fixture.error(&["up"]);
     let start = format!("{}: the field \"default_options\": ", config.display());
-    assert!(error.starts_with(&start) && error.contains("--edition"), "{error}");
+    assert!(error.starts_with(&start) && error.contains("--colour"), "{error}");
 }
 
 /// Lua source of the component `probe`, which has one port, and whose status

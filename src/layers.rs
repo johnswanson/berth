@@ -10,6 +10,7 @@ use crate::Error;
 use crate::component::Component;
 use crate::layer::{self, ConfigLayer, Kind, Unloaded, in_file};
 use crate::mapper::UserMapper;
+use crate::options::Spec;
 use crate::projects::{self, Applies, Project};
 
 /// The name of the repository's config file, at the root of the worktree.
@@ -35,6 +36,9 @@ pub(crate) struct Configuration {
     /// The default options of `up` of each layer that gives some, the least
     /// personal layer first.
     pub default_options: Vec<Defaults>,
+    /// The options that the components that were replaced add, and that no
+    /// component in effect adds.
+    pub replaced_options: Vec<Spec>,
     /// The instance directory, as a path from the root of the worktree, when
     /// a layer gives one.
     pub instance_dir: Option<PathBuf>,
@@ -280,9 +284,10 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
     };
 
     // Each component in effect, with the file that defines it.
-    let mut placed: Vec<(Origin, Component)> = built_in
+    let (of_berth, mut dropped): (Vec<Component>, Vec<Component>) =
+        built_in.into_iter().partition(|component| !replaced(&component.name, None));
+    let mut placed: Vec<(Origin, Component)> = of_berth
         .into_iter()
-        .filter(|component| !replaced(&component.name, None))
         .map(|component| (Origin { file: None, replaces: Vec::new() }, component))
         .collect();
     let mut mapper_file = None;
@@ -298,9 +303,12 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
                 error.get_or_insert(failure);
                 continue;
             }
-            let components =
-                file.components.into_iter().filter(|component| !replaced(&component.name, Some(index)));
-            placed.extend(components.map(|component| {
+            let (components, replaced_here): (Vec<Component>, Vec<Component>) = file
+                .components
+                .into_iter()
+                .partition(|component| !replaced(&component.name, Some(index)));
+            dropped.extend(replaced_here);
+            placed.extend(components.into_iter().map(|component| {
                 let origin = Origin {
                     file: Some((layer.kind.clone(), file.path.clone())),
                     replaces: replaces(&component.name, index),
@@ -341,6 +349,12 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
             Err(failure) => {
                 error.get_or_insert(in_file(&file, failure));
             }
+        }
+    }
+    for spec in dropped.into_iter().flat_map(|component| component.options) {
+        let has = |specs: &[Spec]| specs.iter().any(|other| other.name == spec.name);
+        if !in_effect.iter().any(|component| has(&component.options)) && !has(&configuration.replaced_options) {
+            configuration.replaced_options.push(spec);
         }
     }
     (configuration.origins, configuration.components) = placed.into_iter().unzip();
