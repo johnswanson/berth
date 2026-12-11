@@ -26,7 +26,8 @@ const END: &str = "# <<< berth <<<\n";
 /// The start hook writes the block, and so runs after every configure hook
 /// of the run. It fails when the file sets one of the block's variables
 /// outside the block. The stop hook removes the block, and removes the file
-/// when nothing else is in it.
+/// when nothing else is in it. The component is running while the file has
+/// the block.
 pub fn component() -> Description {
     Description::named("mise")
         .set("on_by_default", json!(false))
@@ -34,6 +35,11 @@ pub fn component() -> Description {
             let settings = &context["settings"];
             write_block(&file_of(settings), &variables(settings))?;
             Ok(Data::Null)
+        })
+        .hook("status", |_, context| {
+            let file = file_of(&context["settings"]);
+            let (_, has_block) = without_block(&file, &read(&file)?)?;
+            Ok(json!({ "state": if has_block { "running" } else { "stopped" } }))
         })
         .hook("stop", |_, context| {
             remove_block(&file_of(&context["settings"]))?;

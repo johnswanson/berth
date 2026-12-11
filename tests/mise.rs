@@ -2,8 +2,10 @@
 //! worktree is a temporary directory, no test reads a user directory, and no
 //! test starts a process.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use berth::containment::BestEffort;
 use berth::{Data, Description, Invocation};
@@ -20,21 +22,26 @@ const END: &str = "# <<< berth <<<\n";
 struct Fixture {
     worktree: tempfile::TempDir,
     components: Vec<Description>,
+    /// The environment that `app` sets in the next run.
+    env: Rc<RefCell<Data>>,
 }
 
 impl Fixture {
     /// The instance's environment is `env`, and its secret environment is
     /// `secret_env`.
     fn new(env: Data, secret_env: Data) -> Fixture {
+        let env = Rc::new(RefCell::new(env));
+        let set = env.clone();
         let app = Description::named("app").hook("configure", move |_, settings| {
             let mut settings = settings.clone();
-            settings["env"] = env.clone();
+            settings["env"] = set.borrow().clone();
             settings["secret_env"] = secret_env.clone();
             Ok(settings)
         });
         Fixture {
             worktree: tempfile::tempdir().unwrap(),
             components: vec![berth::mise::component(), app],
+            env,
         }
     }
 
@@ -314,4 +321,71 @@ fn stop_leaves_a_file_without_a_block_as_it_is() {
     std::fs::remove_file(fixture.file()).unwrap();
     fixture.run(&["stop"]).unwrap();
     assert_eq!(fixture.content(), None);
+}
+
+#[test]
+fn up_without_mise_removes_the_block_from_an_instance_that_has_it() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write(THEIRS);
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    let out = fixture.run(&["up", "--without", "mise"]).unwrap();
+
+    assert_eq!(out, "mise: stopped\n");
+    assert_eq!(fixture.content().unwrap(), THEIRS);
+    assert_eq!(fixture.run(&["up"]).unwrap(), "from the last up: --without mise\n");
+    assert_eq!(fixture.content().unwrap(), THEIRS);
+}
+
+#[test]
+fn a_rerun_with_the_same_environment_leaves_the_file_untouched() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+    let written = std::fs::metadata(fixture.file()).unwrap().modified().unwrap();
+    let block = fixture.content().unwrap();
+
+    let out = fixture.run(&["up"]).unwrap();
+
+    assert_eq!(out, "from the last up: --with mise\nmise: unchanged\n");
+    assert_eq!(fixture.content().unwrap(), block);
+    assert_eq!(std::fs::metadata(fixture.file()).unwrap().modified().unwrap(), written);
+}
+
+#[test]
+fn a_rerun_with_another_environment_replaces_the_block() {
+    let fixture = Fixture::new(json!({ "A": "1", "GONE": "x" }), json!({}));
+    fixture.write(THEIRS);
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+    *fixture.env.borrow_mut() = json!({ "A": "2", "NEW": "y" });
+
+    let out = fixture.run(&["up"]).unwrap();
+
+    assert_eq!(out, "from the last up: --with mise\nmise: restarted\n");
+    assert_eq!(
+        fixture.content().unwrap(),
+        format!("{THEIRS}{BEGIN}[env]\nA = \"2\"\nNEW = \"y\"\n{END}")
+    );
+}
+
+#[test]
+fn a_rerun_writes_the_block_again_when_the_user_took_it_out() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+    let block = fixture.content().unwrap();
+    fixture.write(THEIRS);
+
+    let out = fixture.run(&["up"]).unwrap();
+
+    assert_eq!(out, "from the last up: --with mise\nmise: started\n");
+    assert_eq!(fixture.content().unwrap(), format!("{THEIRS}{block}"));
+}
+
+#[test]
+fn status_says_whether_the_file_has_the_block() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    assert!(fixture.run(&["status"]).unwrap().ends_with("\nmise: stopped\n"));
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    assert!(fixture.run(&["status"]).unwrap().ends_with("\nmise: running\n"));
 }
