@@ -217,9 +217,13 @@ end
 /// - `image`, text, required: the image without a version, such as
 ///   `postgres`.
 /// - `version`, text, required: the version of the image when the
-///   component's `--with NAME:VERSION` entry gives none.
-/// - `end_of_life`, text: the product whose end-of-life data lists the
-///   supported versions. Nothing reads it yet.
+///   component's `--with NAME:VERSION` entry gives none. Here and in the
+///   entry, `oldest` and `latest` stand for the oldest and the newest
+///   supported version that has an image. berth looks that version up when
+///   it creates the container, and the container keeps it.
+/// - `end_of_life`, text: the product of endoflife.date whose data lists the
+///   supported versions, such as `postgresql`. Without it, `oldest` and
+///   `latest` are errors.
 /// - `ports`, a table from each port label to the number of the port inside
 ///   the container. berth publishes each on the loopback address, on the
 ///   number that the instance gave the label.

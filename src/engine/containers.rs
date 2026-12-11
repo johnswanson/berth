@@ -37,6 +37,9 @@ impl Helpers<'_> {
     }
 
     /// What a run with `settings` wants the container of `definition` to be.
+    /// Its version is the version that the run asks for, which can be the
+    /// word `oldest` or `latest`. Fails when the run asks for such a word and
+    /// the definition names no end-of-life data.
     fn container_wanted(&self, definition: &Definition, settings: &Data) -> Result<Wanted, Error> {
         let mut ports = std::collections::BTreeMap::new();
         for (label, inside) in &definition.ports {
@@ -50,6 +53,16 @@ impl Helpers<'_> {
             ports.insert(label.clone(), (port, *inside));
         }
         let requested = definition.requested(settings);
+        if Word::parse(&requested).is_some() && definition.end_of_life.is_none() {
+            return Err(Error::new(format!(
+                "component {name}: the version {requested} stands for a version that berth \
+                 looks up in end-of-life data, and the container definition of {name} names no \
+                 such data (its field \"end_of_life\" would name a product of endoflife.date). \
+                 Ask for a version of the image {image} in place of {requested}",
+                name = definition.name,
+                image = definition.image
+            )));
+        }
         Ok(Wanted { image: definition.image.clone(), version: requested.clone(), requested, ports })
     }
 
@@ -163,7 +176,9 @@ impl Helpers<'_> {
 
     /// For a start hook, with the hook's context: starts the container of
     /// `definition`, which it creates first when the component has none.
-    /// Before it downloads an image, it prints a line that says so. Returns
+    /// As it creates the container, it finds the version that `oldest` or
+    /// `latest` stands for, and prints a line that says which version that
+    /// is. Before it downloads an image, it prints a line that says so. Returns
     /// the component's state: a record with `container`, the container's id,
     /// and `image`, the image with its version.
     pub(crate) fn container_start(&self, definition: &Data, context: &Data) -> Result<Data, Error> {

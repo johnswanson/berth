@@ -73,17 +73,38 @@ pub(crate) fn supported(data: &str, today: &str) -> Result<Vec<String>, String> 
 
 /// The day that it is now, in UTC, as a date such as `2026-12-11`.
 pub(crate) fn today() -> String {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    // The civil date of a count of days since 1970-01-01, by Howard
-    // Hinnant's `civil_from_days`.
-    let days = (seconds / 86_400) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
+    date(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()))
+}
+
+/// The day in UTC that holds the moment `seconds` after the start of 1970,
+/// as a date such as `2026-12-11`.
+fn date(seconds: u64) -> String {
+    // Howard Hinnant's `civil_from_days`, for a day that is not before 1970.
+    let days = seconds / 86_400 + 719_468;
+    let (era, day_of_era) = (days / 146_097, days % 146_097);
     let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_index + 2) / 5 + 1;
     let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::date;
+
+    #[test]
+    fn a_moment_is_in_the_day_of_its_date_in_utc() {
+        // Each count of seconds is from `date --utc --date=DATE +%s`.
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(86_399), "1970-01-01");
+        assert_eq!(date(951_782_400), "2000-02-29");
+        assert_eq!(date(1_709_251_199), "2024-02-29");
+        assert_eq!(date(1_709_251_200), "2024-03-01");
+        assert_eq!(date(1_796_947_200), "2026-12-11");
+        assert_eq!(date(1_798_761_599), "2026-12-31");
+        assert_eq!(date(1_798_761_600), "2027-01-01");
+    }
 }

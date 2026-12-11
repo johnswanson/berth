@@ -75,6 +75,8 @@ struct FakeDocker {
     registry: RefCell<Vec<String>>,
     /// Whether the machine is without a network.
     offline: RefCell<bool>,
+    /// Whether the registry refuses every question.
+    registry_down: RefCell<bool>,
 }
 
 /// What a command that failed returns, with `stderr` as what it wrote to its
@@ -112,6 +114,9 @@ impl Runner for FakeDocker {
             "manifest" => {
                 if *self.offline.borrow() {
                     return failure("dial tcp: lookup registry-1.docker.io: no such host");
+                }
+                if *self.registry_down.borrow() {
+                    return failure("toomanyrequests: You have reached your pull rate limit");
                 }
                 if self.registry.borrow().iter().any(|image| image == last) {
                     output(true, "{}\n")
@@ -907,4 +912,270 @@ fn latest_is_the_newest_supported_version_of_the_end_of_life_data() {
     assert_eq!(containers[0].image, "postgres:19");
     assert_eq!(containers[0].labels["berth.version"], "19");
     assert_eq!(containers[0].labels["berth.requested"], "latest");
+}
+
+/// The commands in `commands` that use the network to find a version.
+fn lookups(commands: &[String]) -> Vec<&String> {
+    let lookup = |command: &&String| command.starts_with("curl ") || command.starts_with("docker manifest");
+    commands.iter().filter(lookup).collect()
+}
+
+#[test]
+fn oldest_is_the_supported_version_that_was_released_first() {
+    // In the data, the version 14 ended on a date before the day of the
+    // test, and the versions 6.0 to 6.2 have ended without a date.
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.registry(&["postgres:19", "postgres:15", "postgres:14"]);
+
+    let out = fixture.run(&["up", "--with", "postgres:oldest"]);
+
+    assert_eq!(
+        out,
+        "postgres: oldest is the version 15\n\
+         postgres: downloading the image postgres:15\n\
+         postgres: started\n"
+    );
+    let containers = fixture.docker.containers.borrow();
+    assert_eq!(containers[0].image, "postgres:15");
+    assert_eq!(containers[0].labels["berth.version"], "15");
+    assert_eq!(containers[0].labels["berth.requested"], "oldest");
+}
+
+#[test]
+fn a_version_without_an_announced_end_is_supported() {
+    // In the data, the newest version of MySQL, 26.10, has `"eol": false`.
+    let fixture = Fixture::new(MYSQL);
+    fixture.registry(&["mysql:26.10"]);
+
+    let out = fixture.run(&["up", "--with", "mysql:latest"]);
+
+    assert!(out.starts_with("mysql: latest is the version 26.10\n"), "{out}");
+    assert_eq!(fixture.docker.containers.borrow()[0].image, "mysql:26.10");
+}
+
+#[test]
+fn the_end_of_life_data_is_fetched_from_the_page_of_the_product() {
+    let fixture = Fixture::new(MYSQL);
+
+    fixture.run(&["up", "--with", "mysql:oldest"]);
+
+    let commands = fixture.commands();
+    assert_eq!(
+        lookups(&commands),
+        ["curl --fail --silent --show-error --location --max-time 30 https://endoflife.date/api/mysql.json"]
+    );
+    // The machine has the image mysql:8.4, so the registry is not asked.
+    assert_eq!(fixture.docker.containers.borrow()[0].image, "mysql:8.4");
+}
+
+#[test]
+fn latest_is_the_newest_supported_version_that_has_an_image() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.registry(&["postgres:18"]);
+
+    let out = fixture.run(&["up", "--with", "postgres:latest"]);
+
+    assert_eq!(
+        out,
+        "postgres: latest is the version 18 (the newer supported version 19 has no image)\n\
+         postgres: downloading the image postgres:18\n\
+         postgres: started\n"
+    );
+    let containers = fixture.docker.containers.borrow();
+    assert_eq!(containers[0].image, "postgres:18");
+    assert_eq!(containers[0].labels["berth.version"], "18");
+}
+
+#[test]
+fn oldest_is_the_oldest_supported_version_that_has_an_image() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.docker.images.borrow_mut().clear();
+    fixture.registry(&["postgres:17", "postgres:18"]);
+
+    let out = fixture.run(&["up", "--with", "postgres:oldest"]);
+
+    assert!(
+        out.starts_with(
+            "postgres: oldest is the version 17 (the older supported versions 15, 16 have no image)\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(fixture.docker.containers.borrow()[0].image, "postgres:17");
+}
+
+#[test]
+fn a_container_keeps_the_version_that_its_word_stood_for_and_needs_no_network_again() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.registry(&["postgres:18"]);
+    fixture.run(&["up", "--with", "postgres:latest"]);
+    // A newer version gets an image, and then the network goes away.
+    fixture.registry(&["postgres:19"]);
+    *fixture.docker.offline.borrow_mut() = true;
+    fixture.commands();
+
+    assert_eq!(fixture.run(&["up"]), "from the last up: --with postgres:latest\npostgres: unchanged\n");
+    fixture.run(&["stop"]);
+    assert_eq!(fixture.run(&["up", "--with", "postgres:latest"]), "postgres: started\n");
+
+    let commands = fixture.commands();
+    assert!(lookups(&commands).is_empty(), "{commands:#?}");
+    let containers = fixture.docker.containers.borrow();
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].image, "postgres:18");
+    assert!(containers[0].running);
+}
+
+#[test]
+fn a_definition_without_end_of_life_data_rejects_oldest_and_latest() {
+    for word in ["oldest", "latest"] {
+        let fixture = Fixture::new(POSTGRES);
+
+        let error = fixture.error(&["up", "--with", &format!("postgres:{word}")]);
+
+        assert_eq!(
+            error,
+            format!(
+                "component postgres: the version {word} stands for a version that berth looks \
+                 up in end-of-life data, and the container definition of postgres names no such \
+                 data (its field \"end_of_life\" would name a product of endoflife.date). Ask \
+                 for a version of the image postgres in place of {word}"
+            )
+        );
+        assert!(fixture.commands().is_empty(), "the container program ran");
+    }
+}
+
+#[test]
+fn a_definition_can_have_a_word_as_its_version() {
+    let fixture = Fixture::new(&postgres_with_end_of_life().replace("version = \"17\"", "version = \"oldest\""));
+    fixture.registry(&["postgres:15"]);
+
+    let out = fixture.run(&["up", "--with", "postgres"]);
+
+    assert!(out.starts_with("postgres: oldest is the version 15\n"), "{out}");
+    assert_eq!(fixture.docker.containers.borrow()[0].image, "postgres:15");
+    assert_eq!(fixture.run(&["up"]), "from the last up: --with postgres\npostgres: unchanged\n");
+}
+
+/// Asserts that an `up` that asks for `postgres:latest` fails with `reason`
+/// and creates no container.
+fn assert_unresolved(fixture: &Fixture, reason: &str) {
+    let error = fixture.error(&["up", "--with", "postgres:latest"]);
+
+    assert_eq!(
+        error,
+        format!(
+            "component postgres: cannot find the version that latest stands for, which berth \
+             looks up when it creates the container: {reason}. Ask for a version of the image \
+             postgres in place of latest"
+        )
+    );
+    assert!(fixture.docker.containers.borrow().is_empty());
+}
+
+#[test]
+fn up_fails_when_the_end_of_life_data_cannot_be_fetched() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    *fixture.docker.offline.borrow_mut() = true;
+
+    assert_unresolved(
+        &fixture,
+        "cannot fetch the end-of-life data of postgresql from \
+         https://endoflife.date/api/postgresql.json (curl: (6) Could not resolve host: \
+         endoflife.date)",
+    );
+}
+
+#[test]
+fn up_fails_when_the_product_has_no_end_of_life_data() {
+    let fixture = Fixture::new(&postgres_with_end_of_life().replace("\"postgresql\"", "\"postgrez\""));
+
+    assert_unresolved(
+        &fixture,
+        "cannot fetch the end-of-life data of postgrez from \
+         https://endoflife.date/api/postgrez.json (curl: (22) The requested URL returned error: \
+         404)",
+    );
+}
+
+#[test]
+fn up_fails_when_the_registry_cannot_say_whether_an_image_exists() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.registry(&["postgres:18"]);
+    *fixture.docker.registry_down.borrow_mut() = true;
+
+    assert_unresolved(
+        &fixture,
+        "cannot ask the registry whether the image postgres:19 exists (toomanyrequests: You \
+         have reached your pull rate limit)",
+    );
+}
+
+#[test]
+fn up_fails_when_no_supported_version_has_an_image() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    fixture.docker.images.borrow_mut().clear();
+
+    assert_unresolved(
+        &fixture,
+        "no supported version of postgresql has an image (the supported versions are 19, 18, \
+         17, 16, 15)",
+    );
+}
+
+#[test]
+fn up_fails_when_the_end_of_life_data_cannot_be_read() {
+    for (page, wrong) in [
+        ("<html>", "it is not JSON (expected value at line 1 column 1)"),
+        (r#"{"cycle": "19"}"#, "it is not a list of versions"),
+        (r#"[{"cycle": "19", "releaseDate": "2026-11-19"}]"#, "the \"eol\" of the version 19 is neither a date nor true nor false"),
+        (r#"[{"cycle": "6.2", "eol": true}]"#, ""),
+    ] {
+        let fixture = Fixture::new(&postgres_with_end_of_life());
+        let url = "https://endoflife.date/api/postgresql.json";
+        fixture.docker.pages.borrow_mut().insert(url.to_string(), page.to_string());
+
+        let reason = match wrong {
+            "" => format!("the end-of-life data at {url} lists no supported version"),
+            wrong => format!("cannot read the end-of-life data at {url}: {wrong}"),
+        };
+        assert_unresolved(&fixture, &reason);
+    }
+}
+
+#[test]
+fn a_fetch_program_that_is_not_installed_is_named_in_the_error() {
+    let fixture = Fixture::new(&postgres_with_end_of_life());
+    let args = ["up", "--with", "postgres:latest"].map(str::to_string);
+    // The search path is empty, so the machine's runner finds neither the
+    // container program nor curl. The first command of the container program
+    // is the listing of the containers, so it is given by its path.
+    let docker = fixture.worktree.path().join("docker");
+    std::fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&docker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fixture.write(
+        "config.toml",
+        &format!("components = [\"containers.lua\"]\ncontainer_program = \"{}\"\n", docker.display()),
+    );
+    let empty = tempfile::tempdir().unwrap();
+    let env = BTreeMap::from([
+        ("XDG_CONFIG_HOME".to_string(), fixture.config_home.path().to_str().unwrap().to_string()),
+        ("PATH".to_string(), empty.path().to_str().unwrap().to_string()),
+    ]);
+    let result = berth::run_with_ports(
+        Invocation {
+            args: &args,
+            root: Some(fixture.worktree.path()),
+            components: &[],
+            env: &env,
+            containment: &NoProcesses,
+            out: &mut Vec::new(),
+        },
+        &fixture.clock,
+        &|_| true,
+    );
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.starts_with("cannot run curl: "), "{error}");
+    assert!(!error.contains("container_program"), "{error}");
 }
