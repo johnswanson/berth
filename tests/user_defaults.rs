@@ -177,3 +177,85 @@ fn an_option_resolves_as_the_command_line_over_the_saved_value_over_the_users_de
     fixture.run(&components, &["up", "--edition", "oss"]).unwrap();
     assert_eq!(fixture.options()["edition"], "oss", "the command line over the saved value");
 }
+
+#[test]
+fn a_default_with_is_in_every_instance_until_a_without_takes_it_off_one_and_that_is_saved() {
+    let fixture = Fixture::with_config("default_options = [\"--with\", \"postgres:17\"]\n");
+    let components = [fixture.reader(), fixture.fake("web"), opt_in(fixture.fake("postgres"))];
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web", "start postgres"]);
+    assert_eq!(fixture.options()["with"], json!([{ "name": "postgres", "version": "17" }]));
+
+    fixture.run(&components, &["up", "--without", "postgres"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web"]);
+    assert_eq!(fixture.saved(), json!({ "with": [], "without": ["postgres"] }));
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web"], "the saved --without holds over the default");
+    assert_eq!(fixture.options()["with"], json!([]));
+
+    // Another worktree's instance still has the default.
+    let other = Fixture::with_config("default_options = [\"--with\", \"postgres:17\"]\n");
+    let components = [other.fake("web"), opt_in(other.fake("postgres"))];
+    other.run(&components, &["up"]).unwrap();
+    assert_eq!(other.calls(), ["start web", "start postgres"]);
+}
+
+#[test]
+fn default_with_entries_combine_with_the_saved_ones_and_the_saved_entry_for_a_name_wins() {
+    let fixture = Fixture::with_config(
+        "default_options = [\"--with\", \"postgres:17\", \"--without\", \"web\", \"--with=mail\"]\n",
+    );
+    let components = [
+        fixture.reader(),
+        fixture.fake("web"),
+        opt_in(fixture.fake("postgres")),
+        opt_in(fixture.fake("mail")),
+        opt_in(fixture.fake("ldap")),
+    ];
+
+    fixture.run(&components, &["up", "--with", "ldap", "--with", "postgres:16"]).unwrap();
+    assert_eq!(fixture.calls(), ["start postgres", "start mail", "start ldap"]);
+    fixture.run(&components, &["up", "--with", "web"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start web", "start postgres", "start mail", "start ldap"]);
+    let with = fixture.options()["with"].clone();
+    assert!(with.as_array().unwrap().contains(&json!({ "name": "postgres", "version": "16" })), "{with}");
+    assert!(with.as_array().unwrap().contains(&json!({ "name": "mail" })), "{with}");
+    assert_eq!(fixture.options()["without"], json!([]));
+    assert_eq!(
+        fixture.saved(),
+        json!({
+            "with": [{ "name": "ldap" }, { "name": "postgres", "version": "16" }, { "name": "web" }],
+            "without": [],
+        }),
+        "the defaults are not saved"
+    );
+}
+
+#[test]
+fn up_prints_which_options_came_from_the_config_file() {
+    let fixture = Fixture::with_config(
+        "default_options = [\"--with\", \"postgres:17\", \"--with\", \"mail\", \"--edition\", \"ee\", \"--token\", \"pro\"]\n",
+    );
+    let components =
+        [fixture.reader(), opt_in(fixture.fake("postgres")), opt_in(fixture.fake("mail"))];
+
+    let first = fixture.run(&components, &["up", "--without", "mail", "--token", "none"]).unwrap();
+    assert_eq!(
+        first,
+        "from the config file: --with postgres:17\n\
+         from the config file: --edition ee\n\
+         postgres: started\n"
+    );
+
+    let second = fixture.run(&components, &["up", "--edition", "oss"]).unwrap();
+    assert_eq!(
+        second,
+        "from the config file: --with postgres:17\n\
+         from the last up: --without mail\n\
+         from the last up: --token none\n\
+         postgres: started\n"
+    );
+}

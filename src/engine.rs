@@ -411,10 +411,13 @@ impl Instance<'_> {
         options.check_names(components)?;
         let options_file = self.options_file();
         let last = Layer::load(&options_file)?;
+        let saved = last.under(&options.layer);
+        for argument in self.defaults.kept_under(&saved).arguments() {
+            print(out, &format!("from the config file: {argument}\n"))?;
+        }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let saved = last.under(&options.layer);
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
         let resolved = declared(&specs).under(&self.defaults).under(&saved);
