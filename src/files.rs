@@ -34,3 +34,9 @@ pub(crate) fn replace(file: &Path, partial: &Path, content: &str, mode: u32) -> 
         let _ = std::fs::remove_file(partial);
     })
 }
+
+/// Whether `file` may exist: false only when it is known not to. A file
+/// that cannot be looked at may exist, so that reading it reports why.
+pub(crate) fn may_exist(file: &Path) -> bool {
+    !matches!(file.try_exists(), Ok(false))
+}

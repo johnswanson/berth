@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::layer::{self, Config, Kind, Unloaded};
 use crate::remotes;
+use crate::{files, layers};
 
 /// The name of a project's config file, within the project's directory.
 pub(crate) const PROJECT_FILE: &str = "config.toml";
@@ -51,8 +52,8 @@ pub(crate) fn select(
     env: &BTreeMap<String, String>,
 ) -> Vec<(Project, Option<Unloaded>)> {
     // The root is canonical, so the home must be too.
-    let home = env.get("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
-    let home = home.map(|home| home.canonicalize().unwrap_or(home));
+    let home = layers::home(env).filter(|home| home.is_absolute());
+    let home = home.map(|home| home.canonicalize().unwrap_or_else(|_| home.to_path_buf()));
     let Ok(entries) = std::fs::read_dir(user_dir.join(PROJECTS_DIR)) else {
         return Vec::new();
     };
@@ -60,7 +61,7 @@ pub(crate) fn select(
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .map(|entry| entry.path().join(PROJECT_FILE))
-        .filter(|file| !matches!(file.try_exists(), Ok(false)))
+        .filter(|file| files::may_exist(file))
         .collect();
     config_files.sort();
     // The normal forms of the URLs of the repository's remotes, once a

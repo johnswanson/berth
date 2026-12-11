@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::component::Component;
+use crate::files;
 use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, in_file};
 use crate::mapper::UserMapper;
 use crate::options::Spec;
@@ -80,13 +81,18 @@ pub(crate) struct Defaults {
     pub words: Vec<String>,
 }
 
+/// The home directory that the environment `env` names, as `HOME` gives it.
+pub(crate) fn home(env: &BTreeMap<String, String>) -> Option<&Path> {
+    env.get("HOME").filter(|home| !home.is_empty()).map(Path::new)
+}
+
 /// Returns the user directory for the environment `env`: `berth` under
 /// `XDG_CONFIG_HOME` when that holds an absolute path, else under `.config`
 /// in `HOME`. Returns `None` when `env` gives neither.
 fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let config_home = match env.get("XDG_CONFIG_HOME").map(Path::new) {
         Some(path) if path.is_absolute() => path.to_path_buf(),
-        _ => Path::new(env.get("HOME").filter(|home| !home.is_empty())?).join(".config"),
+        _ => home(env)?.join(".config"),
     };
     Some(config_home.join("berth"))
 }
@@ -101,7 +107,7 @@ pub(crate) fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 /// the environment `env`, when `path` is in that directory.
 pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
     // Every absolute path is in a home that is the root directory.
-    let home = env.get("HOME").map(Path::new).filter(|home| home.is_absolute() && home.parent().is_some());
+    let home = home(env).filter(|home| home.is_absolute() && home.parent().is_some());
     // A path that berth made canonical is in the canonical home.
     let homes = home.into_iter().flat_map(|home| [home.canonicalize().ok(), Some(home.to_path_buf())]);
     let mut within = homes.flatten().filter_map(|home| path.strip_prefix(home).ok().map(Path::to_path_buf));
@@ -171,7 +177,7 @@ fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> (Vec<Unloaded>
     let user_dir = user_dir(env);
     let user = user_dir.as_ref().map(|dir| (dir.join(USER_FILE), Kind::User));
     let shared = repository.into_iter().chain(user);
-    let shared = shared.filter(|(file, _)| !matches!(file.try_exists(), Ok(false)));
+    let shared = shared.filter(|(file, _)| files::may_exist(file));
     let mut selected: Vec<Unloaded> = shared.map(|(file, kind)| layer::read(&file, kind)).collect();
     let mut all = Vec::new();
     for (project, unloaded) in user_dir.iter().flat_map(|dir| projects::select(dir, root, env)) {
