@@ -97,6 +97,12 @@ fn listens_says_whether_something_listens_on_the_port() {
 /// closes the connection and the listener. Returns the port, and a handle
 /// whose `join` gives the request.
 fn serve_once(answer: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+    serve_once_after(Duration::ZERO, answer)
+}
+
+/// The server of [`serve_once`], which waits for `delay` between the request
+/// and the answer.
+fn serve_once_after(delay: Duration, answer: &'static str) -> (u16, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     let (listener, port) = listener();
     let server = std::thread::spawn(move || {
@@ -106,7 +112,9 @@ fn serve_once(answer: &'static str) -> (u16, std::thread::JoinHandle<String>) {
         while !request.ends_with(b"\r\n\r\n") && connection.read(&mut byte).unwrap() == 1 {
             request.push(byte[0]);
         }
-        connection.write_all(answer.as_bytes()).unwrap();
+        std::thread::sleep(delay);
+        // A probe that gave up has closed the connection, and the write may fail.
+        let _ = connection.write_all(answer.as_bytes());
         String::from_utf8(request).unwrap()
     });
     (port, server)
@@ -186,4 +194,111 @@ fn a_probe_that_is_misused_fails_with_an_error_that_names_the_helper() {
         let error = from_a_hook(move |helpers| helpers.listens(host, port, timeout)).unwrap_err();
         assert!(error.to_string().starts_with("berth.listens takes "), "{error}");
     }
+}
+
+/// Evaluates the Lua expression `expression` in the start hook of a Lua
+/// component, and returns the value as Lua's `tostring` shows it.
+fn from_a_lua_hook(expression: &str) -> Result<String, Error> {
+    let config_home = tempfile::tempdir().unwrap();
+    let user_dir = config_home.path().join("berth");
+    let answer = config_home.path().join("answer");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), "components = [\"prober.lua\"]\n").unwrap();
+    std::fs::write(
+        user_dir.join("prober.lua"),
+        format!(
+            "return {{\n\
+               name = 'prober',\n\
+               start = function(context)\n\
+                 local answer = tostring({expression})\n\
+                 local file = assert(io.open({answer:?}, 'w'))\n\
+                 file:write(answer)\n\
+                 file:close()\n\
+               end,\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    let env = BTreeMap::from([(
+        "XDG_CONFIG_HOME".to_string(),
+        config_home.path().to_str().unwrap().to_string(),
+    )]);
+    up(&[], &env)?;
+    Ok(std::fs::read_to_string(answer).unwrap())
+}
+
+#[test]
+fn a_lua_hook_asks_whether_something_listens_on_a_port() {
+    let (listener, port) = listener();
+
+    assert_eq!(from_a_lua_hook(&format!("berth.listens('127.0.0.1', {port})")).unwrap(), "true");
+
+    drop(listener);
+    assert_eq!(from_a_lua_hook(&format!("berth.listens('127.0.0.1', {port})")).unwrap(), "false");
+    assert_eq!(from_a_lua_hook(&format!("berth.listens('127.0.0.1', {port}, 0.05)")).unwrap(), "false");
+}
+
+#[test]
+fn a_lua_hook_gets_the_status_code_or_nil() {
+    let (port, server) = serve_once("HTTP/1.1 200 OK\r\n\r\nok");
+    let call = format!("berth.http_status('http://127.0.0.1:{port}/api/health')");
+
+    assert_eq!(from_a_lua_hook(&call).unwrap(), "200");
+
+    // The server has closed its listener.
+    server.join().unwrap();
+    assert_eq!(from_a_lua_hook(&call).unwrap(), "nil");
+}
+
+#[test]
+fn a_lua_hook_sets_the_timeout_in_seconds() {
+    let slow = Duration::from_millis(600);
+
+    let (port, server) = serve_once_after(slow, "HTTP/1.1 200 OK\r\n\r\n");
+    let answer = from_a_lua_hook(&format!("berth.http_status('http://127.0.0.1:{port}/')"));
+    assert_eq!(answer.unwrap(), "nil", "with the default timeout");
+    server.join().unwrap();
+
+    let (port, server) = serve_once_after(slow, "HTTP/1.1 200 OK\r\n\r\n");
+    let answer = from_a_lua_hook(&format!("berth.http_status('http://127.0.0.1:{port}/', 30)"));
+    assert_eq!(answer.unwrap(), "200", "with a timeout of 30 seconds");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_lua_hook_that_misuses_a_probe_gets_an_error_that_names_the_helper() {
+    for call in [
+        "berth.listens()",
+        "berth.listens('127.0.0.1')",
+        "berth.listens(80, '127.0.0.1')",
+        "berth.listens('127.0.0.1', 70000)",
+        "berth.listens('127.0.0.1', 80.5)",
+        "berth.listens('127.0.0.1', 80, 0)",
+        "berth.listens('127.0.0.1', 80, 'soon')",
+        "berth.listens('127.0.0.1', 80, 1, 2)",
+    ] {
+        let error = from_a_lua_hook(call).unwrap_err().to_string();
+        assert!(error.starts_with("berth.listens takes "), "{call}: {error}");
+    }
+    for call in [
+        "berth.http_status()",
+        "berth.http_status(80)",
+        "berth.http_status('https://127.0.0.1/')",
+        "berth.http_status('http://127.0.0.1/', -1)",
+        "berth.http_status('http://127.0.0.1/', 'soon')",
+        "berth.http_status('http://127.0.0.1/', 1, 2)",
+    ] {
+        let error = from_a_lua_hook(call).unwrap_err().to_string();
+        assert!(error.starts_with("berth.http_status takes "), "{call}: {error}");
+    }
+}
+
+#[test]
+fn a_nil_timeout_from_lua_is_the_default_timeout() {
+    let (port, server) = serve_once("HTTP/1.1 204 No Content\r\n\r\n");
+
+    let answer = from_a_lua_hook(&format!("berth.http_status('http://127.0.0.1:{port}/', nil)"));
+
+    assert_eq!(answer.unwrap(), "204");
+    server.join().unwrap();
 }

@@ -8,11 +8,63 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use crate::Error;
+use crate::component::Data;
 use crate::engine::Helpers;
 
 /// How long a probe waits when the caller names no timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
+
+const LISTENS_USAGE: &str = "berth.listens takes a host, a port from 1 to 65535, and optionally \
+                             a timeout in seconds, which is more than 0";
+
+const HTTP_STATUS_USAGE: &str = "berth.http_status takes a URL of the form \
+                                 http://HOST[:PORT][/PATH], without a user name, and optionally \
+                                 a timeout in seconds, which is more than 0; https is not \
+                                 supported";
+
+/// `berth.listens(host, port [, timeout])`, as Lua calls it: whether
+/// something accepts a TCP connection on the port within the timeout, a
+/// number of seconds that is 0.25 when absent. Returns true or false, and
+/// raises an error only for a bad argument. [`Helpers::listens`] says more.
+pub(crate) fn listens_from_lua(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let usage = || Error::new(LISTENS_USAGE);
+    let ([Data::String(host), port] | [Data::String(host), port, _]) = arguments else {
+        return Err(usage());
+    };
+    let port = port.as_u64().and_then(|port| u16::try_from(port).ok()).ok_or_else(usage)?;
+    let timeout = timeout_from_lua(arguments.get(2)).ok_or_else(usage)?;
+    Ok(json!(helpers.listens(host, port, timeout)?))
+}
+
+/// `berth.http_status(url [, timeout])`, as Lua calls it: the status code
+/// that the server at the `http://` URL answers a GET request with, or
+/// nothing when no HTTP answer arrives within the timeout, a number of
+/// seconds that is 0.25 when absent. Raises an error only for a bad
+/// argument. [`Helpers::http_status`] says what is not supported.
+pub(crate) fn http_status_from_lua(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let usage = || Error::new(HTTP_STATUS_USAGE);
+    let ([Data::String(url)] | [Data::String(url), _]) = arguments else {
+        return Err(usage());
+    };
+    let timeout = timeout_from_lua(arguments.get(1)).ok_or_else(usage)?;
+    Ok(json!(helpers.http_status(url, timeout)?))
+}
+
+/// The timeout that a Lua call gave as the argument `argument`, a number of
+/// seconds: `Some(None)` when the call gave none, and `None` when the
+/// argument is not a number of seconds that is more than 0.
+fn timeout_from_lua(argument: Option<&Data>) -> Option<Option<Duration>> {
+    match argument {
+        None | Some(Data::Null) => Some(None),
+        Some(seconds) => {
+            let timeout = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
+            (!timeout.is_zero()).then_some(Some(timeout))
+        }
+    }
+}
 
 impl Helpers<'_> {
     /// Whether a TCP connection to the port `port` of `host` is accepted
@@ -23,11 +75,9 @@ impl Helpers<'_> {
     /// Fails, with an error that names the helper, when `host` is empty,
     /// `port` is 0, or `timeout` is zero.
     pub fn listens(&self, host: &str, port: u16, timeout: Option<Duration>) -> Result<bool, Error> {
-        const USAGE: &str = "berth.listens takes a host, a port from 1 to 65535, and optionally a \
-                             timeout in seconds, which is more than 0";
         let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
         if host.is_empty() || port == 0 || timeout.is_zero() {
-            return Err(Error::new(USAGE));
+            return Err(Error::new(LISTENS_USAGE));
         }
         Ok(connect(host, port, Instant::now() + timeout).is_some())
     }
@@ -54,11 +104,7 @@ impl Helpers<'_> {
     pub fn http_status(&self, url: &str, timeout: Option<Duration>) -> Result<Option<u16>, Error> {
         let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
         let Some(target) = Target::parse(url).filter(|_| !timeout.is_zero()) else {
-            return Err(Error::new(format!(
-                "berth.http_status takes a URL of the form http://HOST[:PORT][/PATH], without a \
-                 user name, and optionally a timeout in seconds, which is more than 0; https is \
-                 not supported. It got the URL {url:?}"
-            )));
+            return Err(Error::new(format!("{HTTP_STATUS_USAGE}. It got the URL {url:?}")));
         };
         Ok(target.status(Instant::now() + timeout))
     }

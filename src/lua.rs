@@ -22,6 +22,8 @@ type Helper = fn(&Helpers<'_>, &[Data]) -> Result<Data, Error>;
 /// Every helper that Lua can call, by its name in the table `berth`. A helper
 /// can be called only while a hook runs.
 const HELPERS: &[(&str, Helper)] = &[
+    ("listens", crate::probe::listens_from_lua),
+    ("http_status", crate::probe::http_status_from_lua),
     ("start_process", start_process),
     ("stop_processes", stop_processes),
     ("port", port),
