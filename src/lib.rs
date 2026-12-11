@@ -5,7 +5,9 @@ pub mod containment;
 mod engine;
 mod error;
 mod identity;
+mod lua;
 mod order;
+mod userdir;
 mod worktree;
 
 pub use component::{Data, Description, Field, Hook};
