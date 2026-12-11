@@ -143,9 +143,11 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         return Err(error.clone());
     }
     let components = checked?;
+    let instance_dir = user.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
     let instance = Instance {
         identity: identity_for_root(&root),
-        dir: root.join(INSTANCE_DIR),
+        dir: root.join(&instance_dir),
+        relative_dir: instance_dir,
         root,
         defaults,
         env: invocation.env,
@@ -325,6 +327,8 @@ struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
+    /// The instance directory, as a path from the root.
+    relative_dir: PathBuf,
     /// The user's default options of `up`.
     defaults: Layer,
     env: &'a BTreeMap<String, String>,
@@ -450,7 +454,7 @@ impl Instance<'_> {
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root)?;
+        ignore_instance_dir(&self.root, &self.relative_dir)?;
         saved.save(&options_file)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;

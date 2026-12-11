@@ -338,3 +338,46 @@ fn stop_goes_on_when_the_default_options_are_rejected_and_then_reports_them() {
     assert_eq!(fixture.calls(), ["stop web"]);
     assert!(error.ends_with("--wait is an option for one run, and cannot be a default"), "{error}");
 }
+
+#[test]
+fn the_instance_directory_is_where_the_config_file_says_relative_to_the_worktree() {
+    let fixture = Fixture::with_config("instance_dir = \"local/dev-instance\"\n");
+    let components = [fixture.reader(), fixture.fake("web")];
+    let dir = fixture.root().join("local/dev-instance");
+
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+
+    assert_eq!(fixture.settings.borrow()["instance_dir"], dir.to_str().unwrap());
+    assert!(dir.join("options.json").is_file(), "the saved options are not in {}", dir.display());
+    assert!(dir.join("state.json").is_file(), "the state is not in {}", dir.display());
+    assert!(!fixture.root().join(".berth").exists(), "berth made the default directory too");
+
+    let second = fixture.run(&components, &["up"]).unwrap();
+    assert!(second.contains("from the last up: --edition ee\n"), "{second}");
+    fixture.run(&components, &["stop"]).unwrap();
+    assert!(!dir.join("state.json").exists(), "stop kept the state");
+}
+
+#[test]
+fn an_instance_directory_that_is_not_a_path_within_the_worktree_is_an_error() {
+    for (value, given) in [
+        ("\"/var/berth\"", "\"/var/berth\""),
+        ("\"../outside\"", "\"../outside\""),
+        ("\"local/../..\"", "\"local/../..\""),
+        ("\"\"", "\"\""),
+        ("\".\"", "\".\""),
+        ("7", "not text"),
+    ] {
+        let fixture = Fixture::with_config(&format!("instance_dir = {value}\n"));
+
+        assert_eq!(
+            fixture.error(&[fixture.fake("web")], &["up"]),
+            format!(
+                "{}: the field \"instance_dir\" must be a path within the worktree, relative to \
+                 the worktree's root, and it is {given}",
+                fixture.config_file().display()
+            )
+        );
+        assert_eq!(fixture.calls(), [] as [&str; 0]);
+    }
+}

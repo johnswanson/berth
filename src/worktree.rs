@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
-/// The name of the instance directory within a worktree.
+/// The instance directory within a worktree, unless the user's config file
+/// names another.
 pub(crate) const INSTANCE_DIR: &str = ".berth";
 
 /// Returns the root of the git worktree that contains `dir`: the nearest of
@@ -16,14 +17,15 @@ pub fn find_worktree_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Adds the instance directory to the local exclude file of the git worktree
-/// at `root`, unless the file already lists it. Does nothing when `root` is
-/// not the root of a git worktree.
-pub(crate) fn ignore_instance_dir(root: &Path) -> Result<(), Error> {
+/// Adds the instance directory `instance_dir`, a path from `root`, to the
+/// local exclude file of the git worktree at `root`, unless the file already
+/// lists it. Does nothing when `root` is not the root of a git worktree.
+pub(crate) fn ignore_instance_dir(root: &Path, instance_dir: &Path) -> Result<(), Error> {
     let Some(exclude) = exclude_file(root) else {
         return Ok(());
     };
-    let pattern = format!("/{INSTANCE_DIR}/");
+    let names: Vec<_> = instance_dir.iter().map(|name| name.to_string_lossy()).collect();
+    let pattern = format!("/{}/", names.join("/"));
     let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
     if content.lines().any(|line| line.trim_end() == pattern) {
         return Ok(());
