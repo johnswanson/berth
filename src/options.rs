@@ -237,7 +237,7 @@ impl Spec {
 }
 
 /// The layer of the defaults that `specs` declare.
-pub(crate) fn declared(specs: &[&Spec]) -> Layer {
+pub(crate) fn declared_defaults(specs: &[&Spec]) -> Layer {
     let mut layer = Layer::default();
     for spec in specs {
         if let Some(default) = &spec.default {

@@ -14,7 +14,7 @@ use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::mapper::UserMapper;
-use crate::options::{Layer, Spec, declared};
+use crate::options::{Layer, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -360,7 +360,7 @@ impl Mapper for AsMapper<'_> {
 
 /// Every component, in order. Never fails for a cycle, so that `stop` and
 /// `status` work on components that `up` refuses.
-fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
+fn all_in_order(components: &[Component]) -> Result<Vec<&Component>, Error> {
     order(&components.iter().collect::<Vec<_>>(), OnCycle::Break)
 }
 
@@ -564,7 +564,7 @@ impl Instance<'_> {
     }
 
     /// The settings as they are before the first configure hook.
-    fn settings(&self, options: Data) -> Data {
+    fn bare_settings(&self, options: Data) -> Data {
         json!({
             "root": self.root.to_string_lossy(),
             "instance_dir": self.dir.to_string_lossy(),
@@ -577,13 +577,13 @@ impl Instance<'_> {
     /// options are `saved`.
     fn select<'c>(&self, components: &'c [Component], saved: &Layer) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
-        let mut options = declared(&specs).under(&self.defaults).under(saved);
+        let mut options = declared_defaults(&specs).under(&self.defaults).under(saved);
         // Hooks read the limit from the containment settings.
         let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,
             None => None,
         };
-        let on = self.on(components, &options)?;
+        let on = self.components_on(components, &options)?;
         Ok(Selection { options, limit, on })
     }
 
@@ -598,7 +598,7 @@ impl Instance<'_> {
         only: Option<&str>,
     ) -> Result<Prepared<'c>, Error> {
         let ordered = order(&selection.on, OnCycle::Fail)?;
-        let settings = self.settings_of_run(selection.options.to_data(), selection.limit);
+        let settings = self.settings_before_configure(selection.options.to_data(), selection.limit);
         let saved_ports = self.assign_ports(components, &ordered, &settings, only)?;
         let settings = self.configure(&ordered, settings)?;
         let state = State::load(&self.state_file())?;
@@ -629,8 +629,8 @@ impl Instance<'_> {
 
     /// The settings of a run of `up` or `restart` with `options` and the
     /// memory limit `limit`, as they are before the first configure hook.
-    fn settings_of_run(&self, options: Data, limit: Option<u64>) -> Data {
-        let mut settings = self.settings(options);
+    fn settings_before_configure(&self, options: Data, limit: Option<u64>) -> Data {
+        let mut settings = self.bare_settings(options);
         settings[memory::CONTAINMENT] = memory::settings(self.containment.kind(), limit);
         settings[ENV] = json!({});
         settings[SECRET_ENV] = json!({});
@@ -704,7 +704,7 @@ impl Instance<'_> {
     }
 
     /// The components of `components` that are on for a run with `options`.
-    fn on<'c>(&self, components: &'c [Component], options: &Layer) -> Result<Vec<&'c Component>, Error> {
+    fn components_on<'c>(&self, components: &'c [Component], options: &Layer) -> Result<Vec<&'c Component>, Error> {
         let mut on = Vec::new();
         for component in components {
             if self.is_on(component, options)? {
@@ -738,7 +738,7 @@ impl Instance<'_> {
     /// `components`. Changes nothing.
     fn plan<'c>(&self, components: &'c [Component], run: &Prepared<'c>) -> Result<Plan<'c>, Error> {
         let Prepared { ordered, settings, state, saved_ports } = run;
-        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
+        let prior = self.saved_settings()?.unwrap_or_else(|| settings.clone());
         let with_processes = self.with_processes()?;
         let is_running = |component: &Component| {
             self.is_running(component, &state.context(&component.name, &prior), &with_processes)
@@ -761,7 +761,7 @@ impl Instance<'_> {
             steps.push(Step { component, action, restart_value });
         }
         let mut stops = Vec::new();
-        for component in every(components)?.into_iter().rev() {
+        for component in all_in_order(components)?.into_iter().rev() {
             let step = steps.iter().find(|step| std::ptr::eq(step.component, component));
             let stop = match step {
                 Some(step) => matches!(step.action, Action::Restart),
@@ -776,7 +776,7 @@ impl Instance<'_> {
     }
 
     /// The settings that the last `up` or `restart` saved, when one did.
-    fn prior_settings(&self) -> Result<Option<Data>, Error> {
+    fn saved_settings(&self) -> Result<Option<Data>, Error> {
         state::load(&self.settings_file())
     }
 
@@ -962,7 +962,7 @@ impl Instance<'_> {
         }
         let mut run = self.prepare(components, selection, Some(name))?;
         self.ports.borrow().check_free(&[], &[name], &run.saved_ports, self.port_is_free)?;
-        let prior = self.prior_settings()?.unwrap_or_else(|| run.settings.clone());
+        let prior = self.saved_settings()?.unwrap_or_else(|| run.settings.clone());
         let restart_value = self.restart_value(component, &run.settings)?;
 
         self.save_run(&saved, &run)?;

@@ -4,7 +4,7 @@ use std::io::Write;
 
 use serde_json::json;
 
-use super::{Instance, every, print, ready_said_by};
+use super::{Instance, all_in_order, print, ready_said_by};
 use crate::Error;
 use crate::component::{Component, Data, RunState};
 use crate::options::Layer;
@@ -24,7 +24,7 @@ impl Instance<'_> {
             format!("{report:#}\n")
         } else {
             let ordered: Vec<&str> =
-                every(components)?.iter().map(|component| component.name.as_str()).collect();
+                all_in_order(components)?.iter().map(|component| component.name.as_str()).collect();
             text_of(&report, &ordered)
         };
         // A status hook supplies some of the text.
@@ -75,13 +75,13 @@ impl Instance<'_> {
         let members = self.containment.members(&self.identity)?;
         let with_processes: Vec<String> =
             members.iter().filter_map(|member| member.component.clone()).collect();
-        let settings = self.saved_settings()?;
+        let settings = self.saved_or_bare_settings()?;
         let state = State::load(&self.state_file())?;
         let ports = self.ports.borrow().ports().to_data();
         let on = self.select(components, &Layer::load(&self.options_file())?)?.on;
 
         let mut records = serde_json::Map::new();
-        for component in every(components)? {
+        for component in all_in_order(components)? {
             if component.only_configures() {
                 continue;
             }

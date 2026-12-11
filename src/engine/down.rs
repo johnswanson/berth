@@ -4,7 +4,7 @@ use std::io::Write;
 
 use serde_json::json;
 
-use super::{Instance, STOP_GRACE, every, print};
+use super::{Instance, STOP_GRACE, all_in_order, print};
 use crate::Error;
 use crate::component::{Component, Data};
 use crate::state::State;
@@ -14,8 +14,8 @@ impl Instance<'_> {
     /// the settings that the last `up` or `restart` saved. Without saved
     /// settings, they hold only the root, the instance directory, the
     /// identity, and empty options.
-    pub(super) fn saved_settings(&self) -> Result<Data, Error> {
-        Ok(self.prior_settings()?.unwrap_or_else(|| self.settings(json!({}))))
+    pub(super) fn saved_or_bare_settings(&self) -> Result<Data, Error> {
+        Ok(self.saved_settings()?.unwrap_or_else(|| self.bare_settings(json!({}))))
     }
 
     /// Stops the instance: calls the stop hook of each of `components`, in
@@ -27,10 +27,10 @@ impl Instance<'_> {
     /// rest from stopping: the first failure is returned at the end.
     pub(super) fn stop_all(&self, components: &[Component], down: bool) -> Result<(), Error> {
         self.read_saved_ports();
-        let settings = self.saved_settings().unwrap_or_else(|_| self.settings(json!({})));
+        let settings = self.saved_or_bare_settings().unwrap_or_else(|_| self.bare_settings(json!({})));
         let state = State::load(&self.state_file()).unwrap_or_default();
         let mut failure = None;
-        for component in every(components)?.into_iter().rev() {
+        for component in all_in_order(components)?.into_iter().rev() {
             let context = state.stop_context(&component.name, &settings, down);
             if let Some(stop) = &component.stop
                 && let Err(error) = self.call(stop, &context)
