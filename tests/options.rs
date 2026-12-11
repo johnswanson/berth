@@ -493,7 +493,7 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
 
         for line in [
             "  up      Start the instance of the worktree in the background",
-            "  status  Show the instance: each component's state, readiness, ports, and",
+            "  status  Show the instance: the state, readiness, ports, and log of each",
             "  down    Stop the instance and delete its directory: its saved options,",
             "  --json                 Print one JSON object with the fields identity,",
             "  --tail LINES           Print the last LINES lines (default 200)",
