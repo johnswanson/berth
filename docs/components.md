@@ -341,8 +341,10 @@ An error that Lua itself raises carries its position, as in `berth: c.lua:1: att
 
 **A broken file** is one that does not load, that returns something other than a component or a list of components,
 or that has a component that fails a check: an unknown field, a field of the wrong kind, a name that another
-component of the same config file already has, or an option that another component in effect already has. berth
-drops every component of a broken file, and reports the first error with the file's path:
+component of the same config file already has, or an option that another component already has. The other component
+is one of the same config file, or one in effect from a more personal
+[layer](configuration.md#how-the-layers-combine). berth drops every component of a broken file, and reports the
+first error with the file's path:
 
 ```console
 $ berth up

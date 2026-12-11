@@ -86,7 +86,8 @@ Notes on the fields:
   worktree's root for `berth.toml`, the user directory for the global config file, and `projects/NAME` for a
   project.
 - `default_options` takes only the options that `up` saves: `--wait` and `--timeout` are errors there. An option
-  that no loaded component declares is an error that names the config file.
+  that no component of any layer declares is an error that names the config file. An option that only a
+  [replaced component](#how-the-layers-combine) declared is skipped.
 - `instance_dir` must stay within the worktree. A change of the field does not move an existing instance directory:
   run `berth down` before you change it.
 - `container_program` must accept the command lines of `docker`, as `podman` does.
@@ -134,6 +135,13 @@ applies. The more personal layer wins wherever two layers disagree:
 - **A component replaces a component of the same name from a less personal layer.** The component that is replaced
   is dropped whole: none of its hooks run, and its options are gone. Any layer can replace the built-in `mise`
   component in the same way. Within one config file, two components of one name are an error.
+- **A default option of a replaced component is skipped.** When a config file's `default_options` gives an option
+  that only a replaced component declared, berth leaves the option out, and `up` prints one line that names the
+  file: `from ~/work/app/berth.toml: skipped --color blue: the component that added the option --color was
+  replaced`. So you can replace a repository's component by one without its options.
+- **When components of two layers add the same option, the file of the less personal layer is the broken one.** Its
+  error names the more personal component, and that component stays in effect. A component of a
+  [broken file](#a-broken-file) replaces nothing.
 - **Default options stack.** berth reads the `default_options` of the repository, then those of the global config
   file, then those of each project, and the last value of an option wins. The instance's saved options and the
   command line win over every layer's defaults, as [Saved options](usage.md#saved-options) describes.
@@ -162,8 +170,9 @@ ticker: started
 ## How a project matches
 
 A project is a directory `projects/NAME` in the user directory that holds a `config.toml`. It applies to a worktree
-when one entry of its `remotes` or one entry of its `paths` matches. A project with no entry in either field is an
-error. berth reads the worktree's remotes and its path, and nothing else, to decide.
+when one entry of its `remotes` or one entry of its `paths` matches. A project with no entry in either field is
+[ignored, with a warning](#what-a-project-that-does-not-match-costs). berth reads the worktree's remotes and its
+path, and nothing else, to decide.
 
 ### By the URL of a remote
 
@@ -215,16 +224,23 @@ the whole path, so a pattern for a directory does not match the worktrees below 
 berth reads the config file of every project for every command in every worktree, to decide whether the project
 matches. It loads the component files of a project only when the project matches. So:
 
-- A broken component file of a project disturbs only the worktrees that the project matches.
-- **A broken config file of a project is an error in every worktree**, because berth cannot tell which worktrees
-  the project is for. The config file is broken when it is not valid TOML, has an unknown field, has no entry in
-  `remotes` or `paths`, or has a path pattern that is neither absolute nor from `~`. [A broken
-  file](#a-broken-file) says what then fails:
+- A broken component file of a project disturbs only the worktrees that the project matches. So does a fault in a
+  field of the project's config file other than `remotes` and `paths`, such as an unknown field: in a worktree that
+  the project matches, the config file is [a broken file](#a-broken-file), and in every other worktree berth says
+  nothing of it.
+- **A project whose config file does not say where it applies is ignored in every worktree**, and no command fails
+  for it. That is a config file that is not valid TOML, that has no entry in `remotes` or `paths`, or that has a
+  fault in one of those two fields, such as a path pattern that is neither absolute nor from `~`. None of the
+  project's files load. `up` and `status` print one warning line, and `--help` lists the project with the fault:
 
   ```console
   $ berth up
-  berth: /home/you/.config/berth/projects/third/config.toml: a project needs at least one entry in the field "remotes" or in the field "paths", to say which worktrees it applies to
+  warning: the project third is ignored: ~/.config/berth/projects/third/config.toml: a project needs at least one entry in the field "remotes" or in the field "paths", to say which worktrees it applies to
+  web: unchanged
+  ticker: unchanged
   ```
+
+  `status --json` prints no warning.
 
 An entry of `projects` that is not a directory, and a directory there without a `config.toml`, are ignored.
 
@@ -280,7 +296,7 @@ Projects in ~/.config/berth/projects:
   site  does not apply to this worktree
 ```
 
-A project whose config file is broken is listed with `has a broken config file`. When a project that you expected
+A project that is ignored is listed with `is ignored: its config file is broken:` and the fault. When a project that you expected
 does not apply, compare its `remotes` with the output of `git config --local --get-regexp '^remote\..*\.url$'`, and
 its `paths` with the `directory` line of `berth status`: the instance directory, as a path within the real path of
 the root.
@@ -305,20 +321,28 @@ configuration went away can always be stopped.
 
 ## A broken file
 
-A config file, a component file, or the mapper file of any layer can be broken. Then:
+A config file, a component file, or the mapper file of any layer that applies can be broken. Then:
 
 - `up`, `status`, `logs`, and `restart` fail with the first error, which names the file, and do nothing.
 - `stop` and `down` go on with the components that did load, kill every process of the instance, and then report
   the error and exit with the status 1. So a broken file never keeps an instance running.
 - `--help` prints what loaded, then the error.
 
+A config file with a fault in one field, or with an unknown field, still gives its other fields. So `stop` and
+`down` call the stop hooks of the components that it lists, and `down` deletes the instance directory that it
+names. A config file that is not valid TOML gives nothing.
+
 [Errors and broken files](components.md#errors-and-broken-files) says when a component file is broken.
 
 ## A change under a running instance
 
-A layer can change while an instance runs: a branch switch changes `berth.toml`, or you edit a project. The next
-`berth up` restarts a running component whose restart value changed, as after any other change.
+A layer can change while an instance runs: a branch switch changes `berth.toml`, you edit a project, or a project
+stops matching. The next `berth up` follows the rules of any rerun:
 
-`up` does not stop a running component that no layer defines any more (ticket `mb-qn2.7`). Its processes go on
-running, and `berth status` lists them under `processes` and no longer lists the component. `berth stop` and
-`berth down` kill them: both kill every process of the instance, whatever the layers define now.
+- It restarts a running component whose restart value changed.
+- It stops a component that the instance started and that no layer defines any more, and prints `NAME: stopped`.
+  The component's stop hook is gone with its file, so berth kills the component's processes. What the component
+  started outside the instance's processes, such as a container, keeps running: stop it before you remove the
+  component, or by hand.
+
+`berth stop` and `berth down` kill every process of the instance, whatever the layers define now.
