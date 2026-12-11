@@ -283,6 +283,7 @@ fn configure_hooks_run_in_order_before_any_start_and_each_returns_the_settings_c
     // What up adds before the first configure hook.
     settings["env"] = json!({});
     settings["secret_env"] = json!({});
+    settings["env_remove"] = json!({"names": [], "prefixes": []});
     assert_eq!(fixture.argument("configure tweak"), settings);
     settings["trail"] = json!(["tweak"]);
     assert_eq!(fixture.argument("configure web"), settings);
@@ -528,6 +529,7 @@ fn up_does_not_start_a_component_whose_status_hook_says_running() {
     // What up adds before the first configure hook.
     settings["env"] = json!({});
     settings["secret_env"] = json!({});
+    settings["env_remove"] = json!({"names": [], "prefixes": []});
     settings["trail"] = json!(["web"]);
     assert_eq!(fixture.argument("status web"), json!({"settings": settings, "state": null}));
 }

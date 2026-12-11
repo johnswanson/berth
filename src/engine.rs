@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
-use crate::environment::{ENV, Environment, SECRET_ENV};
+use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -418,6 +418,7 @@ impl Instance<'_> {
         let mut settings = self.settings(resolved.to_data());
         settings[ENV] = json!({});
         settings[SECRET_ENV] = json!({});
+        settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
         let settings = self.configure(&ordered, settings)?;
         let context = json!({ "settings": settings, "state": null });
 

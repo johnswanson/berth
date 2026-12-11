@@ -13,28 +13,45 @@ pub(crate) const ENV: &str = "env";
 /// The field of the settings that holds the secret environment.
 pub(crate) const SECRET_ENV: &str = "secret_env";
 
+/// The field of the settings that declares the inherited variables to
+/// remove: a record with `names`, a list of exact names, and `prefixes`, a
+/// list of prefixes of names.
+pub(crate) const ENV_REMOVE: &str = "env_remove";
+
 /// What the settings say about the environment of the instance's processes.
 #[derive(Default)]
 pub(crate) struct Environment {
     env: BTreeMap<String, String>,
     secret_env: BTreeMap<String, String>,
+    remove_names: Vec<String>,
+    remove_prefixes: Vec<String>,
 }
 
 impl Environment {
     /// Reads the environment from `settings`. An absent field is empty. An
     /// error says which field is wrong, and never holds a value.
     pub(crate) fn of(settings: &Data) -> Result<Environment, Error> {
+        let (remove_names, remove_prefixes) = removals(settings)?;
         Ok(Environment {
             env: variables(settings, ENV)?,
             secret_env: variables(settings, SECRET_ENV)?,
+            remove_names,
+            remove_prefixes,
         })
     }
 
     /// The whole environment of a process of the instance, started by a
-    /// caller whose environment is `inherited`: the inherited variables, then
-    /// the environment over them, then the secret environment over both.
+    /// caller whose environment is `inherited`: the inherited variables
+    /// without those declared for removal, then the environment over them,
+    /// then the secret environment over both. Every other inherited variable
+    /// passes, `PATH` and `HOME` among them: nothing but a declaration
+    /// removes a variable, and no variable is kept against a declaration.
     pub(crate) fn for_process(&self, inherited: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut env = inherited.clone();
+        env.retain(|name, _| {
+            !self.remove_names.contains(name)
+                && !self.remove_prefixes.iter().any(|prefix| name.starts_with(prefix.as_str()))
+        });
         env.extend(self.env.clone());
         env.extend(self.secret_env.clone());
         env
@@ -59,7 +76,48 @@ fn variables(settings: &Data, field: &str) -> Result<BTreeMap<String, String>, E
                 "the setting \"{field}\": the value of {name} must be text"
             )));
         };
+        let mut characters = name.chars();
+        let first = characters.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        if !first || !characters.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(Error::new(format!(
+                "the setting \"{field}\": \"{name}\" cannot name a variable: a name has letters, \
+                 digits, and underscores, and does not start with a digit"
+            )));
+        }
         variables.insert(name.clone(), value.clone());
     }
     Ok(variables)
+}
+
+/// The exact names and the prefixes in the field [`ENV_REMOVE`] of
+/// `settings`.
+fn removals(settings: &Data) -> Result<(Vec<String>, Vec<String>), Error> {
+    let wrong = || {
+        Error::new(format!(
+            "the setting \"{ENV_REMOVE}\" must be a record with the fields \"names\" and \
+             \"prefixes\", each a list of texts"
+        ))
+    };
+    let record = match settings.get(ENV_REMOVE) {
+        None | Some(Data::Null) => return Ok((Vec::new(), Vec::new())),
+        Some(Data::Object(record)) => record,
+        Some(_) => return Err(wrong()),
+    };
+    let (mut names, mut prefixes) = (Vec::new(), Vec::new());
+    for (field, value) in record {
+        let list = match field.as_str() {
+            "names" => &mut names,
+            "prefixes" => &mut prefixes,
+            _ => return Err(wrong()),
+        };
+        for item in value.as_array().ok_or_else(wrong)? {
+            list.push(item.as_str().ok_or_else(wrong)?.to_string());
+        }
+    }
+    if prefixes.iter().any(String::is_empty) {
+        return Err(Error::new(format!(
+            "the setting \"{ENV_REMOVE}\": an empty prefix would remove every inherited variable"
+        )));
+    }
+    Ok((names, prefixes))
 }

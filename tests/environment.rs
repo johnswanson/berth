@@ -170,3 +170,114 @@ fn a_process_of_the_instance_gets_the_environment_and_the_secret_environment_tha
     assert_eq!(started.cwd, fixture.root());
     assert_eq!(started.log, fixture.instance_dir().join("logs/server.log"));
 }
+
+#[test]
+fn a_configure_hook_declares_inherited_variables_to_remove_by_exact_name_or_by_prefix() {
+    let fixture = Fixture::new()
+        .inherit("PATH", "/bin")
+        .inherit("JAVA_OPTS", "-Xmx1g")
+        .inherit("JAVA_OPTS_EXTRA", "kept: the name JAVA_OPTS is exact")
+        .inherit("MB_DB_HOST", "elsewhere")
+        .inherit("MB_SITE_NAME", "inherited")
+        .inherit("MB", "kept: MB_ is not a prefix of MB");
+    let components = [
+        configures("settings", |settings| {
+            settings["env_remove"]["names"] = json!(["JAVA_OPTS"]);
+            settings["env_remove"]["prefixes"] = json!(["MB_"]);
+            // The removal is of inherited variables, not of the instance's.
+            settings["env"]["MB_SITE_NAME"] = json!("instance");
+        }),
+        server(),
+    ];
+
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(
+        fixture.started().env,
+        map(&[
+            ("PATH", "/bin"),
+            ("JAVA_OPTS_EXTRA", "kept: the name JAVA_OPTS is exact"),
+            ("MB", "kept: MB_ is not a prefix of MB"),
+            ("MB_SITE_NAME", "instance"),
+        ])
+    );
+}
+
+#[test]
+fn a_lua_configure_hook_reads_and_sets_both_environments_and_the_removals() {
+    let fixture = Fixture::new().inherit("PATH", "/bin").inherit("MB_DB_HOST", "elsewhere").lua(
+        "return {\n\
+           { name = 'settings',\n\
+             configure = function(settings)\n\
+               settings.env.PORT = '3000'\n\
+               settings.secret_env.TOKEN = 's3cr3t-9f1c7e-token'\n\
+               table.insert(settings.env_remove.prefixes, 'MB_')\n\
+               table.insert(settings.env_remove.names, 'XDG_CONFIG_HOME')\n\
+               return settings\n\
+             end },\n\
+           { name = 'reader', after = { 'settings' },\n\
+             configure = function(settings)\n\
+               settings.env.SEEN = settings.env.PORT .. ' ' .. settings.secret_env.TOKEN\n\
+               return settings\n\
+             end },\n\
+           { name = 'server', after = { 'reader' },\n\
+             start = function() return { pid = berth.start_process('server', { 'serve' }) } end },\n\
+         }\n",
+    );
+
+    fixture.run(&[], &["up"]).unwrap();
+
+    let seen = format!("3000 {SECRET}");
+    assert_eq!(
+        fixture.started().env,
+        map(&[("PATH", "/bin"), ("PORT", "3000"), ("SEEN", &seen), ("TOKEN", SECRET)])
+    );
+}
+
+#[test]
+fn a_configure_hook_that_leaves_a_wrong_environment_is_an_error_that_names_the_component_and_starts_nothing() {
+    let cases: [(fn(&mut Data), &str); 7] = [
+        (
+            |settings| settings["env"] = json!(["PORT=3000"]),
+            "component settings: the setting \"env\" must be a record of variable names to values",
+        ),
+        (
+            |settings| settings["env"]["PORT"] = json!(3000),
+            "component settings: the setting \"env\": the value of PORT must be text",
+        ),
+        (
+            |settings| settings["secret_env"]["TOKEN"] = json!(["s3cr3t-9f1c7e-token"]),
+            "component settings: the setting \"secret_env\": the value of TOKEN must be text",
+        ),
+        (
+            |settings| settings["env"]["MY PORT"] = json!("3000"),
+            "component settings: the setting \"env\": \"MY PORT\" cannot name a variable: a name \
+             has letters, digits, and underscores, and does not start with a digit",
+        ),
+        (
+            |settings| settings["env_remove"] = json!(["MB_"]),
+            "component settings: the setting \"env_remove\" must be a record with the fields \
+             \"names\" and \"prefixes\", each a list of texts",
+        ),
+        (
+            |settings| settings["env_remove"]["prefix"] = json!(["MB_"]),
+            "component settings: the setting \"env_remove\" must be a record with the fields \
+             \"names\" and \"prefixes\", each a list of texts",
+        ),
+        (
+            |settings| settings["env_remove"]["prefixes"] = json!([""]),
+            "component settings: the setting \"env_remove\": an empty prefix would remove every \
+             inherited variable",
+        ),
+    ];
+    for (change, message) in cases {
+        let fixture = Fixture::new();
+        let components = [configures("settings", change), server()];
+
+        let error = fixture.run(&components, &["up"]).unwrap_err();
+
+        assert_eq!(error.to_string(), message);
+        assert!(fixture.containment.started.borrow().is_empty());
+        assert!(!fixture.instance_dir().exists());
+    }
+}
