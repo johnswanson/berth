@@ -48,6 +48,7 @@ pub struct Invocation<'a> {
     pub out: &'a mut dyn Write,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
     Up,
     Status,
@@ -58,7 +59,7 @@ enum Subcommand {
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
-    let (root_option, subcommand) = parse(invocation.args)?;
+    let (root_option, subcommand, options) = parse(invocation.args)?;
     if let Subcommand::Help = subcommand {
         return print(invocation.out, USAGE);
     }
@@ -86,27 +87,69 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         containment: invocation.containment,
     };
     match subcommand {
-        Subcommand::Up => instance.up(&components, invocation.out),
+        Subcommand::Up => instance.up(&components, &options, invocation.out),
         Subcommand::Status => instance.status(&components, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Help => unreachable!("handled above"),
     }
 }
 
-fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand), Error> {
+/// The options of `up` that say which components are on.
+#[derive(Default)]
+struct Options {
+    /// Each name with its version, when the option gave one.
+    with: Vec<(String, Option<String>)>,
+}
+
+impl Options {
+    /// Takes one value of `--with`: `NAME` or `NAME:VERSION`.
+    fn add_with(&mut self, value: &str) -> Result<(), Error> {
+        let (name, version) = match value.split_once(':') {
+            Some((name, version)) => (name, Some(version)),
+            None => (value, None),
+        };
+        if name.is_empty() || version == Some("") {
+            return Err(Error::new(format!(
+                "--with {value}: the value must be NAME or NAME:VERSION"
+            )));
+        }
+        self.with.retain(|(earlier, _)| earlier != name);
+        self.with.push((name.to_string(), version.map(str::to_string)));
+        Ok(())
+    }
+
+    fn to_data(&self) -> Data {
+        let with: Vec<Data> = self
+            .with
+            .iter()
+            .map(|(name, version)| match version {
+                Some(version) => json!({ "name": name, "version": version }),
+                None => json!({ "name": name }),
+            })
+            .collect();
+        json!({ "with": with, "without": [] })
+    }
+}
+
+fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
     use lexopt::prelude::*;
 
     let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
     let mut parser = lexopt::Parser::from_args(args);
     let mut root = None;
     let mut subcommand = None;
+    let mut options = Options::default();
     while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
         match arg {
             Long("root") if subcommand.is_none() => {
                 let path = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 root = Some(PathBuf::from(path));
             }
-            Short('h') | Long("help") => return Ok((root, Subcommand::Help)),
+            Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
+            Long("with") if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.add_with(&value.to_string_lossy())?;
+            }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
                     Some("up") => Subcommand::Up,
@@ -119,7 +162,7 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand), Error> {
         }
     }
     let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
-    Ok((root, subcommand))
+    Ok((root, subcommand, options))
 }
 
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
@@ -184,6 +227,12 @@ impl Instance<'_> {
         hook.call(&Helpers { instance: self }, argument)
     }
 
+    /// Whether `component` is on for a run with `options`.
+    fn is_on(&self, component: &Component, options: &Options) -> Result<bool, Error> {
+        let with = options.with.iter().any(|(name, _)| name == &component.name);
+        Ok(with || component.on_by_default)
+    }
+
     /// The settings as they are before the first configure hook.
     fn settings(&self, options: Data) -> Data {
         json!({
@@ -239,11 +288,20 @@ impl Instance<'_> {
         }
     }
 
-    fn up(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
-        let on: Vec<&Component> = components.iter().collect();
+    fn up(
+        &self,
+        components: &[Component],
+        options: &Options,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let mut on: Vec<&Component> = Vec::new();
+        for component in components {
+            if self.is_on(component, options)? {
+                on.push(component);
+            }
+        }
         let ordered = order(&on, OnCycle::Fail)?;
-        let options = json!({ "with": [], "without": [] });
-        let settings = self.configure(&ordered, self.settings(options))?;
+        let settings = self.configure(&ordered, self.settings(options.to_data()))?;
         let context = json!({ "settings": settings, "state": null });
 
         let with_processes = self.with_processes()?;

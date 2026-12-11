@@ -317,3 +317,37 @@ fn a_configure_hook_that_does_not_return_settings_is_an_error_and_nothing_starts
     assert_eq!(fixture.calls(), Vec::<String>::new());
     assert!(!fixture.root().join(".berth").exists());
 }
+
+#[test]
+fn a_component_that_is_off_by_default_is_turned_on_with_the_with_option() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web"),
+        fixture
+            .fake("mail")
+            .set("on_by_default", json!(false))
+            .hook("configure", fixture.configure("mail")),
+    ];
+
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "web: started\n");
+    assert_eq!(fixture.calls(), ["start web"]);
+
+    let output = fixture.run(&components, &["up", "--with", "mail"]).unwrap();
+    assert_eq!(output, "web: started\nmail: started\n");
+    assert_eq!(fixture.calls(), ["configure mail", "start web", "start mail"]);
+    assert_eq!(
+        fixture.argument("configure mail")["options"],
+        json!({"with": [{"name": "mail"}], "without": []})
+    );
+
+    fixture.run(&components, &["up", "--with=mail:1.2"]).unwrap();
+    assert_eq!(fixture.calls(), ["configure mail", "start web", "start mail"]);
+    assert_eq!(
+        fixture.argument("configure mail")["options"],
+        json!({"with": [{"name": "mail", "version": "1.2"}], "without": []})
+    );
+
+    // The option acts on its own run only.
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web"]);
+}
