@@ -61,8 +61,24 @@ impl UserMapper {
 
     /// Reads `answer`, what the function of the mapper returned for the port
     /// `label` of the component `component`: the number, or `None` for "no
-    /// opinion".
-    pub fn answer(&self, answer: &Data, _component: &str, _label: &str) -> Result<Option<u16>, Error> {
-        Ok(answer.as_u64().and_then(|port| u16::try_from(port).ok()))
+    /// opinion", which is nothing. Fails for any other value that is not a
+    /// whole number from 1 to 65535.
+    pub fn answer(&self, answer: &Data, component: &str, label: &str) -> Result<Option<u16>, Error> {
+        if answer.is_null() {
+            return Ok(None);
+        }
+        // Lua holds the result of a division as a float, also when it is a
+        // whole number.
+        let whole = answer.as_u64().or_else(|| {
+            answer.as_f64().filter(|number| number.fract() == 0.0 && (1.0..=65535.0).contains(number)).map(|number| number as u64)
+        });
+        match whole.and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0) {
+            Some(port) => Ok(Some(port)),
+            None => Err(Error::new(format!(
+                "{} gave {answer} for the port \"{label}\" of the component {component}, and a \
+                 port must be a whole number from 1 to 65535",
+                self.name()
+            ))),
+        }
     }
 }

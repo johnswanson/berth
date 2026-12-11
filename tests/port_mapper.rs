@@ -333,3 +333,53 @@ fn help_lists_an_option_of_the_mapper() {
         "{help}"
     );
 }
+
+/// Asserts that `up` failed before it started or saved anything.
+fn assert_nothing_happened(fixture: &Fixture) {
+    assert_eq!(*fixture.starts.borrow(), [] as [&str; 0]);
+    assert_eq!(fixture.saved("ports.json"), None);
+    assert_eq!(fixture.saved("options.json"), None);
+}
+
+#[test]
+fn up_fails_before_it_starts_anything_when_the_mapper_gives_a_value_that_is_not_a_port() {
+    for (lua, shown) in [
+        ("0", "0"),
+        ("65536", "65536"),
+        ("-1", "-1"),
+        ("3000.5", "3000.5"),
+        ("'3000'", "\"3000\""),
+        ("true", "true"),
+        ("{ 3000 }", "[3000]"),
+    ] {
+        let fixture = Fixture::new();
+        let file = fixture.mapper(&format!("return {{ port = function() return {lua} end }}\n"));
+
+        let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+
+        assert_eq!(
+            error,
+            format!(
+                "the port mapper {} gave {shown} for the port \"web\" of the component backend, \
+                 and a port must be a whole number from 1 to 65535",
+                file.display()
+            )
+        );
+        assert_nothing_happened(&fixture);
+    }
+}
+
+#[test]
+fn the_mapper_can_give_the_first_and_the_last_port_and_a_whole_number_that_lua_holds_as_a_float() {
+    let fixture = Fixture::new();
+    fixture.mapper(
+        "local numbers = { low = 1, high = 65535, half = 6000 / 2 }\n\
+         return { port = function(settings, component, label) return numbers[label] end }\n",
+    );
+
+    fixture.up(&[fixture.fake("backend", &["low", "high", "half"])], &[]);
+
+    assert_eq!(fixture.port("backend", "low")["port"], 1);
+    assert_eq!(fixture.port("backend", "high")["port"], 65535);
+    assert_eq!(fixture.port("backend", "half")["port"], 3000);
+}
