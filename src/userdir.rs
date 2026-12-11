@@ -26,6 +26,8 @@ pub(crate) struct UserDirectory {
     /// The port mapper of the file that the config file names, when that
     /// file loaded and passed its check.
     pub mapper: Option<UserMapper>,
+    /// The container program, when the config file names one.
+    pub container_program: Option<String>,
     /// The config file, when there is a user directory.
     pub config_file: Option<PathBuf>,
     /// The first failure, when the config file or a listed file is broken.
@@ -55,6 +57,8 @@ struct Config {
     instance_dir: Option<PathBuf>,
     /// The port mapper file, as a path from the user directory.
     port_mapper: Option<String>,
+    /// The container program.
+    container_program: Option<String>,
 }
 
 /// Reads `value` as a list of texts.
@@ -122,10 +126,19 @@ fn read_config(path: &Path) -> Result<Config, Error> {
                     Error::new("the field \"port_mapper\" must be the name of one file")
                 })?);
             }
+            "container_program" => {
+                let program = value.as_str().filter(|program| !program.is_empty());
+                config.container_program = Some(program.map(str::to_string).ok_or_else(|| {
+                    Error::new(
+                        "the field \"container_program\" must be the program that runs \
+                         containers, such as \"podman\"",
+                    )
+                })?);
+            }
             _ => {
                 return Err(Error::new(format!(
-                    "unknown field \"{field}\" (the fields are: components, default_options, \
-                     instance_dir, port_mapper)"
+                    "unknown field \"{field}\" (the fields are: components, \
+                     container_program, default_options, instance_dir, port_mapper)"
                 )));
             }
         }
@@ -153,6 +166,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
         default_options: Vec::new(),
         instance_dir: None,
         mapper: None,
+        container_program: None,
         config_file: None,
         error: None,
     };
@@ -166,6 +180,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     });
     directory.default_options = config.default_options;
     directory.instance_dir = config.instance_dir;
+    directory.container_program = config.container_program;
     directory.config_file = Some(config_file);
 
     let given: Vec<Component> = existing
