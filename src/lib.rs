@@ -20,6 +20,7 @@ mod options;
 mod ports;
 mod probe;
 mod projects;
+mod remotes;
 mod order;
 mod ready;
 mod state;

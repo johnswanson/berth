@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::layer::{self, Config, Unloaded};
+use crate::remotes;
 
 /// The name of a project's config file, within the project's directory.
 const PROJECT_FILE: &str = "config.toml";
@@ -16,8 +17,11 @@ const PROJECT_FILE: &str = "config.toml";
 /// `env`, in the order of the projects' names. An entry of `projects` that
 /// is not a directory with a config file is not a project.
 ///
-/// A project applies when one of its path patterns matches `root`. A project
-/// whose config file is broken applies to every worktree.
+/// A project applies when one of its path patterns matches `root`, or when
+/// one of its remotes is a remote of the git repository that holds `root`. A
+/// project whose config file is broken applies to every worktree.
+///
+/// git is run, with `env`, only when a project names a remote.
 pub(crate) fn select(
     user_dir: &Path,
     root: Option<&Path>,
@@ -36,6 +40,8 @@ pub(crate) fn select(
         .filter(|file| !matches!(file.try_exists(), Ok(false)))
         .collect();
     config_files.sort();
+    // The remotes of the repository, once a project has asked for them.
+    let mut remotes: Option<Vec<String>> = None;
     let mut selected = Vec::new();
     for config_file in config_files {
         let mut unloaded = layer::read(&config_file, true);
@@ -43,6 +49,10 @@ pub(crate) fn select(
         let applies = match &unloaded.config {
             Ok(config) => root.is_some_and(|root| {
                 config.paths.iter().any(|pattern| pattern_matches(pattern, home.as_deref(), root))
+                    || (!config.remotes.is_empty() && {
+                        let remotes = remotes.get_or_insert_with(|| remotes::urls(root, env));
+                        config.remotes.iter().any(|url| remotes.contains(url))
+                    })
             }),
             // The error of a broken config file must be seen, and berth
             // cannot tell which worktrees the project is for.

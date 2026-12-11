@@ -1,7 +1,8 @@
 //! The project layers: a directory `projects/NAME` in the user directory, with
 //! a `config.toml` that says which worktrees it applies to, through the
 //! engine's entry point. Every test here has its own temporary home, which
-//! holds the user directory and the worktree, and no test starts a process.
+//! holds the user directory and the worktree. No test starts a process but
+//! git, which the tests of the remote match run without the network.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -90,6 +91,8 @@ fn process(name: &str, fields: &str) -> String {
 /// worktree, `work/app`.
 struct Fixture {
     home: tempfile::TempDir,
+    /// The `PATH` of the invocation's environment, when it has one.
+    path: Option<String>,
     containment: Recording,
     containers: NoContainers,
 }
@@ -98,11 +101,36 @@ impl Fixture {
     fn new() -> Fixture {
         let fixture = Fixture {
             home: tempfile::tempdir().unwrap(),
+            path: None,
             containment: Recording::default(),
             containers: NoContainers::default(),
         };
         std::fs::create_dir_all(fixture.root()).unwrap();
         fixture
+    }
+
+    /// A fixture whose worktree is the main worktree of a new git repository,
+    /// and whose invocations have the `PATH` of the test, so that berth finds
+    /// git.
+    fn in_git_repository() -> Fixture {
+        let fixture = Fixture::new().with_path(&std::env::var("PATH").unwrap());
+        git(&fixture.root(), &["init", "--quiet"]);
+        fixture
+    }
+
+    /// The fixture, with `path` as the `PATH` of its invocations.
+    fn with_path(mut self, path: &str) -> Fixture {
+        self.path = Some(path.to_string());
+        self
+    }
+
+    /// Writes the config file of the project `project`: a `remotes` field
+    /// that holds `url`, and the component file `web.lua`, whose component
+    /// `web` starts the process `web`.
+    fn project_of_remote(&self, project: &str, url: &str) {
+        let config = format!("remotes = [{url:?}]\ncomponents = [\"web.lua\"]\n");
+        self.in_project(project, "config.toml", &config);
+        self.in_project(project, "web.lua", &process("web", ""));
     }
 
     /// The canonical path of the home.
@@ -150,8 +178,9 @@ impl Fixture {
     /// that no test probes a port of the machine.
     fn run_in(&self, root: &Path, args: &[&str]) -> (String, Result<(), Error>) {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        let env =
+        let mut env =
             BTreeMap::from([("HOME".to_string(), self.home().to_str().unwrap().to_string())]);
+        env.extend(self.path.iter().map(|path| ("PATH".to_string(), path.clone())));
         let mut out = Vec::new();
         let result = berth::run(Invocation {
             args: &args,
@@ -185,6 +214,28 @@ impl Fixture {
         let text = std::fs::read_to_string(self.root().join(".berth").join(name)).unwrap();
         serde_json::from_str(&text).unwrap()
     }
+}
+
+/// Runs git in the directory `dir` with the arguments `args`, with no
+/// configuration but the repository's and with a fixed author, and panics
+/// when git fails.
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Ada")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+        .env("GIT_COMMITTER_NAME", "Ada")
+        .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn write(path: &Path, content: &str) -> PathBuf {
@@ -549,4 +600,15 @@ fn an_entry_of_projects_without_a_config_file_is_not_a_project() {
     fixture.in_project("drafts", "web.lua", &process("web", ""));
 
     assert_eq!(fixture.run(&["up"]).unwrap(), "web: started\n");
+}
+
+#[test]
+fn a_project_whose_remotes_entry_names_a_remote_of_the_repository_applies() {
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    fixture.project_of_remote("app", "https://example.com/team/app");
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "web: started\n");
+
+    assert_eq!(fixture.calls(), ["start web: web"]);
 }
