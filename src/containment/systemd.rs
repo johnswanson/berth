@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{COMPONENT_VAR, Containment, IDENTITY_VAR, Kind, Member, MemoryCoverage, Start};
@@ -45,8 +46,26 @@ pub(super) fn is_available(env: &BTreeMap<String, String>) -> bool {
 /// How long `start` waits for systemd to move the new process into its scope.
 const SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What `start` writes to the gate of a new process that is in its scope.
+const GATE_OPEN: u8 = 1;
+
+/// What `start` writes to the gate of a new process that is to end without
+/// running its program.
+const GATE_SHUT: u8 = 0;
+
 /// How often `start` looks again at where the new process is.
 const POLL: Duration = Duration::from_millis(5);
+
+/// Held by `start` from before it creates the gate of a new process until
+/// that process has left the gate, so that one process waits at a gate at a
+/// time.
+///
+/// A process at its gate is a copy of this one, and holds every descriptor
+/// that was open when it was created, until it becomes its program. Two
+/// processes at their gates at once can each hold the writing end of the
+/// other's gate. Then neither gate closes when this process dies, and both
+/// wait for ever.
+static ONE_AT_THE_GATE: Mutex<()> = Mutex::new(());
 
 /// Escapes `text` for use as one part of a unit name. In a slice's name `-`
 /// separates the levels of the hierarchy, so `-` is escaped too.
@@ -260,6 +279,9 @@ impl Containment for Systemd {
         let slice = slice_name(start.identity);
         let scope = scope_name(start.identity, start.component);
 
+        let _one_at_the_gate =
+            ONE_AT_THE_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
         // The new process reports its pid, and then waits at the gate until
         // it is in its scope. So the program never runs outside the scope,
         // and nothing that it starts can be outside either.
@@ -294,12 +316,13 @@ impl Containment for Systemd {
                 if libc::write(report_fd, pid.as_ptr().cast(), pid.len()) != pid.len() as isize {
                     return Err(std::io::Error::last_os_error());
                 }
-                let mut opened = 0u8;
+                let mut answer = GATE_SHUT;
                 loop {
-                    match libc::read(gate_fd, (&raw mut opened).cast(), 1) {
-                        1 => return Ok(()),
-                        // The gate closed: the process is in no scope.
-                        0 => return Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
+                    match libc::read(gate_fd, (&raw mut answer).cast(), 1) {
+                        1 if answer == GATE_OPEN => return Ok(()),
+                        // The process is in no scope. The gate closes
+                        // without an answer when this process's parent dies.
+                        0 | 1 => return Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
                         _ => {
                             let error = std::io::Error::last_os_error();
                             if error.raw_os_error() != Some(libc::EINTR) {
@@ -320,8 +343,16 @@ impl Containment for Systemd {
                     // No process was created.
                     return Ok(());
                 }
-                move_into_scope(u32::from_ne_bytes(pid), &slice, &scope)?;
-                gate_writer.write_all(&[1]).map_err(|e| Error::new(e.to_string()))
+                let moved = move_into_scope(u32::from_ne_bytes(pid), &slice, &scope);
+                // The answer is written in both cases. To close the gate is
+                // not enough to turn the process away. The process sees the
+                // closing only once no process that another thread created
+                // meanwhile holds the gate, and such a process can itself
+                // wait for this one to end.
+                let answer = if moved.is_ok() { GATE_OPEN } else { GATE_SHUT };
+                let answered = gate_writer.write_all(&[answer]);
+                moved?;
+                answered.map_err(|e| Error::new(e.to_string()))
             });
             let spawned = command.spawn();
             // Lets the other thread see that no pid will come, when no

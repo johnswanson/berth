@@ -488,3 +488,68 @@ fn under_systemd_a_command_that_cannot_get_its_scope_never_runs() {
     assert_eq!(instance.member_pids(), vec![first]);
     assert!(!instance.path("second-ran").exists());
 }
+
+/// The children of this process that have not yet become another program.
+fn children_before_exec() -> Vec<u32> {
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let mut pids = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let children = read(&task.path().join("children"));
+        for pid in children.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()) {
+            if std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == own) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[test]
+fn under_systemd_starts_on_many_threads_at_once_all_return() {
+    if !systemd_is_usable() {
+        return;
+    }
+    const ROUNDS: usize = 20;
+    let (done, all_done) = std::sync::mpsc::channel();
+    for thread in 0..8 {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let instance = Instance::new(&Systemd);
+            instance.start("web", &sh("exec sleep 30"));
+            for round in 0..ROUNDS {
+                let (component, command) = if thread % 2 == 0 {
+                    // Fails: the scope of `web` is taken.
+                    ("web".to_string(), sh("exec sleep 30"))
+                } else {
+                    (format!("worker{round}"), sh("true"))
+                };
+                let started = Systemd.start(&Start {
+                    identity: &instance.identity,
+                    component: &component,
+                    command: &command,
+                    env: &instance.env,
+                    cwd: instance.dir.path(),
+                    log: &instance.path("round.log"),
+                });
+                assert_eq!(started.is_ok(), thread % 2 == 1, "{started:?}");
+            }
+            drop(instance);
+            done.send(()).unwrap();
+        });
+    }
+    drop(done);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for _ in 0..8 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if all_done.recv_timeout(left).is_err() {
+            // Either a thread panicked, or the starts wait on each other
+            // for ever. The waiting processes would outlive the test.
+            let stuck = children_before_exec();
+            for pid in &stuck {
+                unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+            }
+            panic!("a start failed or did not return; killed the waiting processes {stuck:?}");
+        }
+    }
+}
