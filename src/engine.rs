@@ -150,6 +150,8 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Help => unreachable!("handled above"),
     };
+    // Every error of a command leaves here, so no message holds a secret.
+    let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
     result.and(user.error.map_or(Ok(()), Err))
 }

@@ -384,3 +384,60 @@ fn a_secret_is_in_no_saved_file_but_the_environment_file() {
         json!({ "token": "[secret TOKEN]", "url": "http://localhost/?token=[secret TOKEN]&x=1" })
     );
 }
+
+/// A hook that fails with a message that holds the secret of its context.
+fn fails_with_the_secret(_: &berth::Helpers<'_>, context: &Data) -> Result<Data, Error> {
+    let token = context["settings"]["secret_env"]["TOKEN"].as_str().unwrap();
+    Err(Error::new(format!("cannot log in with the token {token}")))
+}
+
+#[test]
+fn a_secret_is_in_no_error_message() {
+    let after_settings = |name: &str| Description::named(name).set("after", json!(["settings"]));
+    let cases = [
+        (
+            after_settings("reader").hook("configure", |helpers, settings| {
+                fails_with_the_secret(helpers, &json!({ "settings": settings }))
+            }),
+            "cannot log in with the token [secret TOKEN]",
+        ),
+        (
+            after_settings("server").hook("start", fails_with_the_secret),
+            "cannot log in with the token [secret TOKEN]",
+        ),
+        (
+            after_settings("server").hook("start", |_, _| Ok(Data::Null)).hook("status", |_, context| {
+                Ok(json!({ "token": context["settings"]["secret_env"]["TOKEN"] }))
+            }),
+            "component server: the status hook must return a record whose state is \"running\" \
+             or \"stopped\", and it returned {\"token\":\"[secret TOKEN]\"}",
+        ),
+        (
+            after_settings("server").hook("configure", |_, settings| Ok(settings["secret_env"]["TOKEN"].clone())),
+            "component server: the configure hook must return the settings, and it returned \
+             \"[secret TOKEN]\"",
+        ),
+    ];
+    for (component, message) in cases {
+        let fixture = Fixture::new();
+
+        let error = fixture.run(&[settings_with_a_secret(), component], &["up"]).unwrap_err();
+
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn a_secret_is_not_in_the_error_of_a_process_that_does_not_start_or_of_a_lua_hook() {
+    let mut fixture = Fixture::new().lua(
+        "return { name = 'lua', after = { 'settings' },\n\
+           start = function(context) error('no login with ' .. context.settings.secret_env.TOKEN) end }\n",
+    );
+    let error = fixture.run(&[settings_with_a_secret()], &["up"]).unwrap_err();
+    assert_eq!(error.to_string(), "no login with [secret TOKEN]");
+
+    fixture.env.clear();
+    fixture.containment.start_error = Some(format!("cannot start serve with TOKEN={SECRET}"));
+    let error = fixture.run(&[settings_with_a_secret(), server()], &["up"]).unwrap_err();
+    assert_eq!(error.to_string(), "cannot start serve with TOKEN=[secret TOKEN]");
+}
