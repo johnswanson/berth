@@ -321,3 +321,50 @@ fn a_failure_during_planning_changes_nothing() {
         assert_eq!(files.map(|file| fixture.saved(file).unwrap()), before, "{hook}");
     }
 }
+
+/// A configure hook that records `configure NAME`, and adds `name` to the
+/// settings.
+fn configuring(fixture: &Fixture, description: Description, name: &'static str) -> Description {
+    let record = fixture.recorder(format!("configure {name}"), true);
+    description.hook("configure", move |helpers, settings| {
+        record(helpers, settings)?;
+        let mut settings = settings.clone();
+        settings[name] = json!("configured");
+        Ok(settings)
+    })
+}
+
+#[test]
+fn restart_configures_with_the_saved_options_then_stops_and_starts_the_one_component() {
+    let fixture = Fixture::new();
+    let components = [
+        configuring(&fixture, with_option(fixture.service("db"), "mode"), "db"),
+        configuring(&fixture, fixture.service("web"), "web").set("after", json!(["db"])),
+        fixture.service("mail").set("on_by_default", json!(false)),
+    ];
+    fixture.run(&components, &["up", "--mode", "b", "--with", "mail"]).unwrap();
+    let options = json!({ "with": [{ "name": "mail" }], "without": [], "mode": "b" });
+    assert_eq!(fixture.argument("configure db")["options"], options);
+    fixture.arguments.borrow_mut().clear();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["restart", "db"]).unwrap();
+
+    assert_eq!(output, "db: restarted\n");
+    assert_eq!(
+        fixture.calls(),
+        ["configure db", "configure web", "stop db", "kill db", "start db"]
+    );
+    assert_eq!(fixture.argument("configure db")["options"], options);
+    let settings = fixture.argument("start db")["settings"].clone();
+    assert_eq!(settings["options"], options);
+    assert_eq!(settings["web"], "configured");
+    assert_eq!(
+        fixture.argument("stop db"),
+        json!({ "settings": settings, "state": { "start": 1 }, "down": false })
+    );
+
+    fixture.run(&components, &["status"]).unwrap();
+    assert_eq!(fixture.argument("status db")["state"], json!({ "start": 4 }));
+    assert_eq!(fixture.argument("status web")["state"], json!({ "start": 2 }));
+}

@@ -26,9 +26,11 @@ pub const USAGE: &str = "\
 Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
-  up      Start the instance of the worktree in the background
-  status  Show which components are running
-  stop    Stop every process of the instance, and keep its files
+  up            Start the instance of the worktree in the background
+  status        Show which components are running
+  stop          Stop every process of the instance, and keep its files
+  restart NAME  Stop and start the component NAME, with the options that the
+                instance saved, and leave the other components as they are
 
 Options of up, which the instance saves for the next up:
   --with NAME[:VERSION]  Turn on the component NAME
@@ -68,6 +70,7 @@ enum Subcommand {
     Up,
     Status,
     Stop,
+    Restart,
     Help,
 }
 
@@ -122,11 +125,16 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         Subcommand::Up => instance.up(&components, &options, invocation.out),
         Subcommand::Status => instance.status(&components, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
+        Subcommand::Restart => {
+            let name = options.component.as_deref().expect("parse requires the name");
+            instance.restart(&components, name, invocation.out)
+        }
         Subcommand::Help => unreachable!("handled above"),
     }
 }
 
-/// The options of `up`, as the command line gave them.
+/// The options of `up` and the argument of `restart`, as the command line
+/// gave them.
 #[derive(Default)]
 struct Options {
     /// The options that `up` saves. An option for one run is a field beside
@@ -136,6 +144,8 @@ struct Options {
     wait: bool,
     /// The value of `--timeout`, when it was given.
     timeout: Option<Duration>,
+    /// The component that `restart` names.
+    component: Option<String>,
 }
 
 impl Options {
@@ -206,13 +216,20 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                     Some("up") => Subcommand::Up,
                     Some("status") => Subcommand::Status,
                     Some("stop") => Subcommand::Stop,
+                    Some("restart") => Subcommand::Restart,
                     _ => return Err(usage_error(format!("unknown command {word:?}"))),
                 });
+            }
+            Value(name) if subcommand == Some(Subcommand::Restart) && options.component.is_none() => {
+                options.component = Some(name.to_string_lossy().into_owned());
             }
             other => return Err(usage_error(other.unexpected().to_string())),
         }
     }
     let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
+    if subcommand == Subcommand::Restart && options.component.is_none() {
+        return Err(usage_error("restart: name the component to restart".to_string()));
+    }
     Ok((root, subcommand, options))
 }
 
@@ -595,6 +612,36 @@ impl Instance<'_> {
         let returned = self.call(start, &context)?;
         state.started(&component.name, returned, restart_value.clone());
         Ok(())
+    }
+
+    fn restart(&self, components: &[Component], name: &str, out: &mut dyn Write) -> Result<(), Error> {
+        let Some(component) = components.iter().find(|component| component.name == name) else {
+            return Err(Error::new(if components.is_empty() {
+                format!("restart {name}: no component has that name: no components are defined")
+            } else {
+                format!(
+                    "restart {name}: no component has that name (the components are: {})",
+                    names_of(components)
+                )
+            }));
+        };
+        let saved = Layer::load(&self.options_file())?;
+        let specs: Vec<&Spec> =
+            components.iter().flat_map(|component| &component.options).collect();
+        let resolved = declared(&specs).under(&saved);
+        let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
+        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
+        let mut state = State::load(&self.state_file())?;
+        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
+        let restart_value = self.restart_value(component, &settings)?;
+
+        self.save(&saved, &settings)?;
+        let outcome = self
+            .stop_one(component, &prior, &state)
+            .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state));
+        state.save(&self.state_file())?;
+        outcome?;
+        print(out, &format!("{name}: restarted\n"))
     }
 
     /// Waits until each of `components` is ready. A component without a
