@@ -138,10 +138,14 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // that pass are read as one, and so a later layer's value for an option
     // wins.
     let mut default_words: Vec<String> = Vec::new();
+    let mut default_sources: Vec<(String, Layer)> = Vec::new();
     let components_or_none = checked.as_deref().unwrap_or_default();
     for defaults in &config.default_options {
         match parse_defaults(&defaults.words, &specs, components_or_none) {
-            Ok(_) => default_words.extend(defaults.words.iter().cloned()),
+            Ok(layer) => {
+                default_words.extend(defaults.words.iter().cloned());
+                default_sources.push((layers::shown(&defaults.config_file, invocation.env), layer));
+            }
             Err(error) => {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
                 config.error.get_or_insert(in_file(&defaults.config_file, error));
@@ -179,6 +183,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         relative_dir: instance_dir,
         root,
         defaults,
+        default_sources,
         env: invocation.env,
         environment: RefCell::default(),
         containment: invocation.containment,
@@ -445,8 +450,11 @@ struct Instance<'a> {
     dir: PathBuf,
     /// The instance directory, as a path from the root.
     relative_dir: PathBuf,
-    /// The user's default options of `up`.
+    /// The default options of `up` that the layers give, as one.
     defaults: Layer,
+    /// The default options of each config file that gives some, with the
+    /// file as a person reads it, from the least to the most personal layer.
+    default_sources: Vec<(String, Layer)>,
     env: &'a BTreeMap<String, String>,
     /// What the settings of the run say about the environment. Empty until a
     /// configure hook has run.
@@ -835,7 +843,11 @@ impl Instance<'_> {
             saved.values.remove(memory::OPTION);
         }
         for argument in self.defaults.kept_under(&saved).arguments() {
-            print(out, &format!("from the config file: {argument}\n"))?;
+            // The most personal layer that gives the option is the one whose
+            // value holds.
+            let gives = |(_, layer): &&(String, Layer)| layer.arguments().contains(&argument);
+            let file = self.default_sources.iter().rev().find(gives).map(|(file, _)| file.as_str());
+            print(out, &format!("from {}: {argument}\n", file.unwrap_or("the config file")))?;
         }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;

@@ -326,25 +326,31 @@ fn default_options_stack_and_the_users_value_for_an_option_wins() {
          default_options = [\"--edition\", \"ee\", \"--token\", \"pro\", \"--with\", \"extra\"]\n",
     );
     fixture.in_repository("settings.lua", WITH_OPTIONS);
-    fixture.in_user_directory(
+    let user = fixture.in_user_directory(
         "config.toml",
         "default_options = [\"--edition\", \"oss\", \"--without\", \"extra\"]\n",
     );
+    let (user, repository) = (user.display(), fixture.root().join("berth.toml"));
 
     assert_eq!(
         fixture.run(&["up"]).unwrap(),
-        "from the config file: --without extra\n\
-         from the config file: --edition oss\n\
-         from the config file: --token pro\n"
+        format!(
+            "from {user}: --without extra\n\
+             from {user}: --edition oss\n\
+             from {}: --token pro\n",
+            repository.display()
+        )
     );
 
     // What the instance saved wins over the defaults of both layers.
     fixture.run(&["up", "--edition", "next", "--token", "none"]).unwrap();
     assert_eq!(
         fixture.run(&["up"]).unwrap(),
-        "from the config file: --without extra\n\
-         from the last up: --edition next\n\
-         from the last up: --token none\n"
+        format!(
+            "from {user}: --without extra\n\
+             from the last up: --edition next\n\
+             from the last up: --token none\n"
+        )
     );
 }
 

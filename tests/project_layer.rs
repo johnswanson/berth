@@ -472,8 +472,8 @@ fn every_matching_project_applies_in_the_order_of_the_names_and_a_later_one_wins
 
     assert_eq!(
         fixture.run(&["up"]).unwrap(),
-        "from the config file: --edition c-last\n\
-         from the config file: --token c-last\n\
+        "from ~/.config/berth/projects/c-last/config.toml: --edition c-last\n\
+         from ~/.config/berth/projects/c-last/config.toml: --token c-last\n\
          a-team: started\n\
          b-mine: started\n\
          web: started\n\
@@ -550,7 +550,8 @@ fn the_single_values_and_default_options_of_a_project_win_over_the_users_and_the
 
     assert_eq!(
         fixture.run(&["up"]).unwrap(),
-        "from the config file: --edition project\nfrom the config file: --token repository\n"
+        "from ~/.config/berth/projects/app/config.toml: --edition project\n\
+         from ~/work/app/berth.toml: --token repository\n"
     );
 
     assert_eq!(

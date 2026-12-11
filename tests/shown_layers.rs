@@ -257,3 +257,37 @@ fn status_says_that_no_layer_applies_and_does_not_fail() {
     let json: serde_json::Value = serde_json::from_str(&fixture.run(&["status", "--json"]).unwrap()).unwrap();
     assert_eq!(json["layers"], json!([]));
 }
+
+/// Lua source of a component that only adds the options `--edition` and
+/// `--token`.
+const SETTINGS: &str = "return {\n\
+       name = 'settings',\n\
+       options = { { name = 'edition' }, { name = 'token' } },\n\
+     }\n";
+
+#[test]
+fn up_names_the_config_file_that_gives_each_default_option() {
+    let fixture = with_every_kind_of_layer();
+    fixture.in_repository(
+        "berth.toml",
+        "components = [\"api.lua\", \"settings.lua\"]\n\
+         default_options = [\"--edition\", \"ee\", \"--token\", \"pro\", \"--without\", \"tools\"]\n",
+    );
+    fixture.in_repository("settings.lua", SETTINGS);
+    fixture.in_user_directory(
+        "config.toml",
+        "components = [\"tools.lua\"]\ndefault_options = [\"--edition\", \"oss\"]\n",
+    );
+    fixture.project_here("mine", "components = [\"web.lua\"]\ndefault_options = [\"--without\", \"web\"]\n");
+
+    let out = fixture.run(&["up"]).unwrap();
+
+    assert_eq!(
+        out,
+        "from ~/work/app/berth.toml: --without tools\n\
+         from ~/.config/berth/projects/mine/config.toml: --without web\n\
+         from ~/.config/berth/config.toml: --edition oss\n\
+         from ~/work/app/berth.toml: --token pro\n\
+         api: started\n"
+    );
+}

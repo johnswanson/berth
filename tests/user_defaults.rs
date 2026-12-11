@@ -283,21 +283,23 @@ fn up_prints_which_options_came_from_the_config_file() {
     let components =
         [fixture.reader(), opt_in(fixture.fake("postgres")), opt_in(fixture.fake("mail"))];
 
+    let file = fixture.config_file();
+    let file = file.display();
     let first = fixture.run(&components, &["up", "--without", "mail", "--token", "none"]).unwrap();
     assert_eq!(
         first,
-        "from the config file: --with postgres:17\n\
-         from the config file: --edition ee\n\
-         postgres: started\n"
+        format!("from {file}: --with postgres:17\nfrom {file}: --edition ee\npostgres: started\n")
     );
 
     let second = fixture.run(&components, &["up", "--edition", "oss"]).unwrap();
     assert_eq!(
         second,
-        "from the config file: --with postgres:17\n\
-         from the last up: --without mail\n\
-         from the last up: --token none\n\
-         postgres: started\n"
+        format!(
+            "from {file}: --with postgres:17\n\
+             from the last up: --without mail\n\
+             from the last up: --token none\n\
+             postgres: started\n"
+        )
     );
 }
 

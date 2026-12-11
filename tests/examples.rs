@@ -250,7 +250,8 @@ fn up_starts_the_processes_of_the_examples_and_writes_the_environment() {
 
     let out = fixture.run(&["up", "--web-dir", "public"]);
 
-    assert!(out.starts_with("from the config file: --memory-limit 2G\n"), "{out}");
+    let config_file = fixture.user_dir().join("config.toml");
+    assert!(out.starts_with(&format!("from {}: --memory-limit 2G\n", config_file.display())), "{out}");
     assert!(out.ends_with("\nticker: started\nweb: started\n"), "{out}");
     assert_eq!(
         fixture.containment.command_of("ticker"),
