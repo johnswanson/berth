@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
+use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::mapper::UserMapper;
@@ -20,6 +21,7 @@ use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, help, identity_for_root, memory};
 
+mod containers;
 mod down;
 mod logs;
 mod status;
@@ -147,6 +149,19 @@ pub fn run_with_ports(
     clock: &dyn Clock,
     port_is_free: &dyn Fn(u16) -> bool,
 ) -> Result<(), Error> {
+    let containers = container::System { env: invocation.env };
+    run_with_containers(invocation, clock, port_is_free, &containers)
+}
+
+/// Does what [`run_with_ports`] does, and runs each command of the container
+/// program through `containers`. The command names the program: `docker`,
+/// unless the config file's `container_program` names another.
+pub fn run_with_containers(
+    invocation: Invocation,
+    clock: &dyn Clock,
+    port_is_free: &dyn Fn(u16) -> bool,
+    containers: &dyn Runner,
+) -> Result<(), Error> {
     let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
@@ -212,6 +227,8 @@ pub fn run_with_ports(
         port_is_free,
         mapper: mapper.as_ref(),
         ports: RefCell::default(),
+        containers,
+        container_program: user.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -398,6 +415,10 @@ pub struct Helpers<'a> {
     instance: &'a Instance<'a>,
     /// Writes a text to the output of the command, for a logs hook.
     printer: Option<&'a Printer<'a>>,
+    /// Writes a text to the output of the command, for a start hook that a
+    /// helper of berth carries out: a line that says what the start waits
+    /// for.
+    progress: Option<&'a Printer<'a>>,
 }
 
 /// Writes a text to the output of the command.
@@ -572,6 +593,10 @@ struct Instance<'a> {
     mapper: Option<&'a UserMapper>,
     /// What the port lookups of the hooks read.
     ports: RefCell<View>,
+    /// Runs the commands of the container program.
+    containers: &'a dyn Runner,
+    /// The container program, such as `docker`.
+    container_program: String,
 }
 
 impl Instance<'_> {
@@ -662,7 +687,7 @@ impl Instance<'_> {
     }
 
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
-        hook.call(&Helpers { instance: self, printer: None }, argument)
+        hook.call(&Helpers { instance: self, printer: None, progress: None }, argument)
     }
 
     /// Whether `component` is on for a run with `options`.
@@ -990,7 +1015,7 @@ impl Instance<'_> {
                 .filter(|other| component.comes_after(other))
                 .collect();
             self.wait_until_ready(&earlier, timeout, settings, state, since)?;
-            self.start_one(component, settings, restart_value, state)?;
+            self.start_one(component, settings, restart_value, state, out)?;
             since.insert(name, self.clock.now());
             print(out, &format!("{name}: {done}\n"))?;
         }
@@ -1019,10 +1044,18 @@ impl Instance<'_> {
         settings: &Data,
         restart_value: &Data,
         state: &mut State,
+        out: &mut dyn Write,
     ) -> Result<(), Error> {
         let Some(start) = &component.start else { return Ok(()) };
         let context = json!({ "settings": settings, "state": state.of(&component.name) });
-        let returned = self.call(start, &context)?;
+        let out = RefCell::new(out);
+        let progress = |text: &str| {
+            let mut out = out.borrow_mut();
+            print(&mut **out, text)?;
+            out.flush().map_err(|e| Error::new(format!("cannot write output: {e}")))
+        };
+        let helpers = Helpers { instance: self, printer: None, progress: Some(&progress) };
+        let returned = start.call(&helpers, &context)?;
         state.started(&component.name, returned, restart_value.clone());
         Ok(())
     }
@@ -1074,7 +1107,7 @@ impl Instance<'_> {
         self.apply_memory_limit(&settings)?;
         let outcome = self
             .stop_one(component, &prior, &state)
-            .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state));
+            .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state, out));
         self.save(&self.state_file(), &state.to_data())?;
         outcome?;
         print(out, &format!("{name}: restarted\n"))

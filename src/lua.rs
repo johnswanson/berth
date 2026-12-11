@@ -12,6 +12,7 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
 use serde_json::json;
 
 use crate::component::{Data, Description, Hook};
+use crate::container::Definition;
 use crate::engine::Helpers;
 use crate::Error;
 
@@ -29,7 +30,74 @@ const HELPERS: &[(&str, Helper)] = &[
     ("mark_port_unused", mark_port_unused),
     ("has_processes", has_processes),
     ("print", print),
+    ("container_check", container_check),
+    ("container_start", container_start),
+    ("container_stop", container_stop),
+    ("container_status", container_status),
+    ("container_ready", container_ready),
+    ("container_logs", container_logs),
 ];
+
+/// The arguments of a container helper: a container definition and a second
+/// record, which `second` names for the message.
+fn container_arguments<'a>(
+    helper: &str,
+    second: &str,
+    arguments: &'a [Data],
+) -> Result<(&'a Data, &'a Data), Error> {
+    match arguments {
+        [definition @ Data::Object(_), record @ Data::Object(_)] => Ok((definition, record)),
+        _ => Err(Error::new(format!("berth.{helper} takes a container definition and {second}"))),
+    }
+}
+
+/// `berth.container_check(definition, settings)`, for a configure hook:
+/// fails when the component has a container whose image, version, or ports
+/// the run would have to change. Returns nothing.
+fn container_check(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, settings) = container_arguments("container_check", "the settings", arguments)?;
+    helpers.container_check(definition, settings)?;
+    Ok(Data::Null)
+}
+
+/// `berth.container_start(definition, context)`, for a start hook: creates
+/// the container when the component has none, and starts it. Returns the
+/// component's state.
+fn container_start(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, context) = container_arguments("container_start", "the hook's context", arguments)?;
+    helpers.container_start(definition, context)
+}
+
+/// `berth.container_stop(definition, context)`, for a stop hook: stops the
+/// container, and removes it with its data when the context says that
+/// `berth down` is removing the instance. Returns nothing.
+fn container_stop(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, context) = container_arguments("container_stop", "the hook's context", arguments)?;
+    helpers.container_stop(definition, context)?;
+    Ok(Data::Null)
+}
+
+/// `berth.container_status(definition, context)`, for a status hook. Returns
+/// a record whose `state` is `running` or `stopped`.
+fn container_status(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, _) = container_arguments("container_status", "the hook's context", arguments)?;
+    helpers.container_status(definition)
+}
+
+/// `berth.container_ready(definition, context)`, for a ready hook. Returns
+/// true or false.
+fn container_ready(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, _) = container_arguments("container_ready", "the hook's context", arguments)?;
+    Ok(json!(helpers.container_ready(definition)?))
+}
+
+/// `berth.container_logs(definition, context)`, for a logs hook: prints the
+/// container's output. Returns nothing.
+fn container_logs(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let (definition, context) = container_arguments("container_logs", "the hook's context", arguments)?;
+    helpers.container_logs(definition, context)?;
+    Ok(Data::Null)
+}
 
 /// `berth.print(text)`: prints the text, exactly, as output of `berth logs`.
 /// Only for a logs hook. Returns nothing.
@@ -136,6 +204,77 @@ function berth.process_component(name, command)
 end
 "#;
 
+/// Run in each interpreter once the table `berth` exists, with one argument:
+/// a function that fails when its argument is not a container definition.
+/// Defines `berth.container_component(definition)`, which a file calls as it
+/// loads: it returns the description of a component that is one container.
+///
+/// A definition is a table with these fields:
+///
+/// - `name`, text, required: the name of the component.
+/// - `image`, text, required: the image without a version, such as
+///   `postgres`.
+/// - `version`, text, required: the version of the image when the
+///   component's `--with NAME:VERSION` entry gives none.
+/// - `end_of_life`, text: the product whose end-of-life data lists the
+///   supported versions. Nothing reads it yet.
+/// - `ports`, a table from each port label to the number of the port inside
+///   the container. berth publishes each on the loopback address, on the
+///   number that the instance gave the label.
+/// - `env`, a table from the names of variables to texts: the environment of
+///   the container.
+/// - `ready`, a table with `exec`, a command that succeeds when run in the
+///   container once the container is ready, which is a list of the program
+///   and its arguments; or `tcp`, the label of a port that accepts a
+///   connection once the container is ready; or both.
+///
+/// The description is a table with `name`, `on_by_default`, which is false,
+/// `ports`, and the hooks `configure`, `restart_value`, `start`, `stop`,
+/// `status`, `ready`, and `logs`. The file can change the table before it
+/// returns it. Each hook calls the `berth.container_*` function of its name
+/// with the definition, so a file can also write its own hooks around those
+/// functions, with a definition that it computes from the settings.
+const CONTAINER_COMPONENT: &str = r#"
+local check = ...
+function berth.container_component(definition)
+  check(definition)
+  local labels = {}
+  for label in pairs(definition.ports or {}) do
+    labels[#labels + 1] = label
+  end
+  table.sort(labels)
+  return {
+    name = definition.name,
+    on_by_default = false,
+    ports = labels,
+    configure = function(settings)
+      berth.container_check(definition, settings)
+      return settings
+    end,
+    -- Nothing in a container changes after it is created, so no change of
+    -- the settings restarts it.
+    restart_value = function(settings)
+      return { container = definition.name }
+    end,
+    start = function(context)
+      return berth.container_start(definition, context)
+    end,
+    stop = function(context)
+      berth.container_stop(definition, context)
+    end,
+    status = function(context)
+      return berth.container_status(definition, context)
+    end,
+    ready = function(context)
+      return berth.container_ready(definition, context)
+    end,
+    logs = function(context)
+      berth.container_logs(definition, context)
+    end,
+  }
+end
+"#;
+
 /// Run in each interpreter before the file. Makes `error(message)` raise the
 /// message without the position that Lua adds by default, so that the user
 /// sees the message as the author wrote it. `error(message, 1)` still adds
@@ -174,6 +313,12 @@ fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
         }
         lua.globals().set("berth", berth)?;
         lua.load(PROCESS_COMPONENT).set_name("=berth").exec()?;
+        let check = lua.create_function(|lua, definition: Value| {
+            let definition: Data = lua.from_value(definition)?;
+            Definition::check(&definition).map_err(mlua::Error::external)?;
+            Ok(())
+        })?;
+        lua.load(CONTAINER_COMPONENT).set_name("=berth").call::<()>(check)?;
         lua.load(source).set_name(format!("={file}")).eval()
     };
     let value = evaluate().map_err(|e| Error::new(message_of(&e)))?;

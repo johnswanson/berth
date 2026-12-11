@@ -75,7 +75,7 @@ impl Instance<'_> {
             print(&mut **out, text)?;
             out.flush().map_err(|e| Error::new(format!("cannot write output: {e}")))
         };
-        hook.call(&Helpers { instance: self, printer: Some(&printer) }, &context)?;
+        hook.call(&Helpers { instance: self, printer: Some(&printer), progress: None }, &context)?;
         Ok(())
     }
 
