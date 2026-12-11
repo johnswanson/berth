@@ -57,9 +57,13 @@ pub struct Invocation<'a> {
     /// `--root PATH` in `args` takes its place.
     pub root: Option<&'a Path>,
     /// The descriptions of the components of the instance. Each is checked
-    /// before the command does anything.
+    /// before the command does anything. The components of the user
+    /// directory are added to them.
     pub components: &'a [Description],
-    /// The caller's environment, which the instance's processes inherit.
+    /// The caller's environment, which the instance's processes inherit. It
+    /// also says where the user directory is: `berth` under
+    /// `XDG_CONFIG_HOME` when that holds an absolute path, else under
+    /// `.config` in `HOME`. With neither variable there is no user directory.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
@@ -75,6 +79,17 @@ enum Subcommand {
     Help,
 }
 
+impl Subcommand {
+    /// Whether the command acts on the components that loaded when a file of
+    /// the user directory is broken, and reports the failure afterward. Every
+    /// other command fails with the failure before it does anything. A
+    /// command that stops or removes an instance goes on, so that a broken
+    /// file never keeps an instance running.
+    fn goes_on_without_broken_files(self) -> bool {
+        matches!(self, Subcommand::Stop)
+    }
+}
+
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
@@ -84,19 +99,23 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 /// Does what [`run`] does, and measures and spends the time of a readiness
 /// wait on `clock`.
 pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
-    let checked = Component::check_all(invocation.components);
+    let user = crate::userdir::load(invocation.env, invocation.components);
+    let descriptions = [invocation.components, &user.components].concat();
+    let checked = Component::check_all(&descriptions);
     let specs: Vec<&Spec> = match &checked {
         Ok(components) => components.iter().flat_map(|component| &component.options).collect(),
         Err(_) => Vec::new(),
     };
     let (root_option, subcommand, options) = match parse(invocation.args, &specs) {
         Ok(parsed) => parsed,
-        // A description that failed its check may be why an option is unknown.
-        Err(error) => return Err(checked.err().unwrap_or(error)),
+        // A description that failed its check, or a file that did not load,
+        // may be why an option is unknown.
+        Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
     };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
-        return print(invocation.out, &help::of_components(&checked?));
+        print(invocation.out, &help::of_components(&checked?))?;
+        return user.error.map_or(Ok(()), Err);
     }
     let root = match (&root_option, invocation.root) {
         (Some(path), _) => path.as_path(),
@@ -113,6 +132,11 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         .ok()
         .filter(|root| root.is_dir())
         .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
+    if let Some(error) = &user.error
+        && !subcommand.goes_on_without_broken_files()
+    {
+        return Err(error.clone());
+    }
     let components = checked?;
     let instance = Instance {
         identity: identity_for_root(&root),
@@ -122,7 +146,7 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         containment: invocation.containment,
         clock,
     };
-    match subcommand {
+    let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
         Subcommand::Status => instance.status(&components, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
@@ -131,7 +155,9 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
             instance.restart(&components, name, invocation.out)
         }
         Subcommand::Help => unreachable!("handled above"),
-    }
+    };
+    // The command went on without the broken file, and now reports it.
+    result.and(user.error.map_or(Ok(()), Err))
 }
 
 /// The options of `up` and the argument of `restart`, as the command line

@@ -6,10 +6,12 @@ mod engine;
 mod error;
 mod help;
 mod identity;
+mod lua;
 mod options;
 mod order;
 mod ready;
 mod state;
+mod userdir;
 mod worktree;
 
 pub use component::{Data, Description, Field, Hook};

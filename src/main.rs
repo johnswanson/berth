@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     let result = berth::run(berth::Invocation {
         args: &args,
         root: root.as_deref(),
-        // Components come from the user's files, which a later change loads.
+        // Every component comes from the user directory, which `run` loads.
         components: &[],
         env: &env,
         containment: containment.as_ref(),
