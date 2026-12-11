@@ -42,6 +42,12 @@ impl Fixture {
         self.worktree.path().join("mise.local.toml")
     }
 
+    /// The file as berth names it: under the worktree's root with every
+    /// link resolved.
+    fn canonical_file(&self) -> PathBuf {
+        self.worktree.path().canonicalize().unwrap().join("mise.local.toml")
+    }
+
     /// The content of the worktree's local mise file, or `None` when the
     /// file does not exist.
     fn content(&self) -> Option<String> {
@@ -138,4 +144,130 @@ fn a_value_is_written_so_that_toml_reads_it_back() {
     );
     let parsed: toml::Table = toml::from_str(&content).unwrap();
     assert_eq!(parsed["env"]["ODD"].as_str(), Some(value));
+}
+
+/// What the user wrote in the file, in tests that need no `env` table.
+const THEIRS: &str = "# my tools\n[tools]\nnode = \"22\"\n\n[settings]\nexperimental = true\n";
+
+#[test]
+fn the_block_goes_after_what_the_file_holds_and_every_other_byte_stays() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write(THEIRS);
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    assert_eq!(fixture.content().unwrap(), format!("{THEIRS}{BEGIN}[env]\nA = \"1\"\n{END}"));
+}
+
+#[test]
+fn a_file_that_does_not_end_its_last_line_gets_the_block_on_a_line_of_its_own() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write("[tools]\nnode = \"22\"");
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    let content = fixture.content().unwrap();
+    assert!(content.starts_with(&format!("[tools]\nnode = \"22\"\n{BEGIN}[env]\nA = \"1\"\n")), "{content}");
+    let parsed: toml::Table = toml::from_str(&content).unwrap();
+    assert_eq!(parsed["env"]["A"].as_str(), Some("1"));
+    assert_eq!(parsed["tools"]["node"].as_str(), Some("22"));
+}
+
+#[test]
+fn a_file_with_an_env_table_gets_the_block_under_its_header() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write("[env] # mine\nMINE = \"x\"\n\n[tools]\nnode = \"22\"\n");
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    let content = fixture.content().unwrap();
+    assert_eq!(
+        content,
+        format!("[env] # mine\n{BEGIN}A = \"1\"\n{END}MINE = \"x\"\n\n[tools]\nnode = \"22\"\n")
+    );
+    let parsed: toml::Table = toml::from_str(&content).unwrap();
+    assert_eq!(parsed["env"]["A"].as_str(), Some("1"));
+    assert_eq!(parsed["env"]["MINE"].as_str(), Some("x"));
+}
+
+#[test]
+fn a_file_with_a_list_of_env_tables_gets_the_block_as_one_more_table() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    let theirs = "[[env]]\nMINE = \"x\"\n\n[[env]]\nOTHER = \"y\"\n";
+    fixture.write(theirs);
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    let content = fixture.content().unwrap();
+    assert_eq!(content, format!("{theirs}{BEGIN}[[env]]\nA = \"1\"\n{END}"));
+    let parsed: toml::Table = toml::from_str(&content).unwrap();
+    assert_eq!(parsed["env"][2]["A"].as_str(), Some("1"));
+}
+
+#[test]
+fn up_fails_and_leaves_the_file_when_its_env_has_a_form_that_takes_no_block() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    let theirs = "env = { MINE = \"x\" }\n";
+    fixture.write(theirs);
+
+    let error = fixture.run(&["up", "--with", "mise"]).unwrap_err();
+
+    assert_eq!(
+        error,
+        format!(
+            "mise: berth cannot add its block to {}: the file sets \"env\" in a form that berth \
+             cannot add to. Write it as a table under a line [env], or turn the component off \
+             with berth up --without mise",
+            fixture.canonical_file().display()
+        )
+    );
+    assert_eq!(fixture.content().unwrap(), theirs);
+}
+
+#[test]
+fn up_fails_and_leaves_the_file_when_the_file_is_not_toml() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write("[tools\n");
+
+    let error = fixture.run(&["up", "--with", "mise"]).unwrap_err();
+
+    let start = format!(
+        "mise: {} is not valid TOML, so berth does not write to it: ",
+        fixture.canonical_file().display()
+    );
+    assert!(error.starts_with(&start), "{error}");
+    assert_eq!(fixture.content().unwrap(), "[tools\n");
+}
+
+#[test]
+fn up_fails_and_names_the_variable_that_the_file_already_sets() {
+    let fixture = Fixture::new(json!({ "A": "1", "MB_JETTY_PORT": "3010" }), json!({}));
+    let theirs = "[env]\nMB_JETTY_PORT = \"3000\"\nMINE = \"x\"\n";
+    fixture.write(theirs);
+
+    let error = fixture.run(&["up", "--with", "mise"]).unwrap_err();
+
+    assert_eq!(
+        error,
+        format!(
+            "mise: {} already sets MB_JETTY_PORT, which the instance also sets, so berth does \
+             not write its block: remove the variable from the file, or turn the component off \
+             with berth up --without mise",
+            fixture.canonical_file().display()
+        )
+    );
+    assert_eq!(fixture.content().unwrap(), theirs);
+}
+
+#[test]
+fn up_fails_for_a_secret_that_a_list_of_env_tables_already_sets() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({ "TOKEN": SECRET }));
+    let theirs = "[[env]]\nMINE = \"x\"\n[[env]]\nTOKEN = \"mine\"\nA = \"0\"\n";
+    fixture.write(theirs);
+
+    let error = fixture.run(&["up", "--with", "mise"]).unwrap_err();
+
+    assert!(error.contains(" already sets A and TOKEN, which"), "{error}");
+    assert!(error.contains(" remove the variables from the file,"), "{error}");
+    assert_eq!(fixture.content().unwrap(), theirs);
 }
