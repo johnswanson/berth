@@ -789,8 +789,9 @@ fn git_is_run_from_the_path_of_the_invocation_and_only_when_a_project_names_a_re
     fixture.in_user_directory("config.toml", "components = []\n");
     fixture.project_here("by-path", "components = [\"api.lua\"]\n");
     fixture.in_project("by-path", "api.lua", &process("api", ""));
-    // A project whose config file is broken names no remote that berth reads.
-    fixture.in_project("broken", "config.toml", "remotes = [\"https://example.com/team/app\"]\nx = 1\n");
+    // A project whose config file is not TOML names no remote that berth
+    // reads.
+    fixture.in_project("broken", "config.toml", "remotes = [\"https://example.com/team/app\"]\nx\n");
 
     // The broken project fails `up`, and `--help` goes on without it.
     fixture.error(&["up"]);

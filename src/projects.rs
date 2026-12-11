@@ -75,7 +75,10 @@ pub(crate) fn select(
 }
 
 /// Checks the match fields of the record `config` of a project.
-fn check(config: Config) -> Result<Config, Error> {
+fn check(mut config: Config) -> Result<Config, Error> {
+    if let Some(fault) = config.match_fault.take() {
+        return Err(fault);
+    }
     if config.remotes.is_empty() && config.paths.is_empty() {
         return Err(Error::new(
             "a project needs at least one entry in the field \"remotes\" or in the field \"paths\", \

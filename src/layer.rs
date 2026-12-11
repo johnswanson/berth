@@ -58,7 +58,8 @@ pub(crate) struct ConfigLayer {
     /// The container program, when the config file names one.
     pub container_program: Option<String>,
     /// The first failure, when the config file or a listed file is broken.
-    /// Its message names the file.
+    /// Its message names the file. What a config file with a fault gives
+    /// still counts, without the field that has the fault.
     pub error: Option<Error>,
 }
 
@@ -72,8 +73,8 @@ pub(crate) struct File {
 pub(crate) struct Unloaded {
     pub kind: Kind,
     pub config_file: PathBuf,
-    /// The file's record, or the failure to read it. The message of the
-    /// failure does not name the file.
+    /// The file's record, or the failure to read the file at all. The
+    /// message of the failure does not name the file.
     pub config: Result<Config, Error>,
 }
 
@@ -95,6 +96,12 @@ pub(crate) struct Config {
     pub remotes: Vec<String>,
     /// The path patterns of the worktree roots that a project applies to.
     pub paths: Vec<String>,
+    /// The first fault of a field other than `remotes` and `paths`. The
+    /// message does not name the file.
+    pub fault: Option<Error>,
+    /// The first fault of the field `remotes` or `paths`: with it, the
+    /// record does not say which worktrees a project applies to.
+    pub match_fault: Option<Error>,
 }
 
 /// Reads `value` as a list of texts.
@@ -119,7 +126,10 @@ fn path_within(value: &toml::Value) -> Option<PathBuf> {
 }
 
 /// Reads the config file at `path`, which is that of a project when
-/// `project` is true. A file that does not exist is an empty record.
+/// `project` is true. A file that does not exist is an empty record. Fails
+/// when the file cannot be read or is not TOML. A field with a fault is left
+/// out of the record, which then holds the fault, so that the other fields
+/// still count.
 fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -131,22 +141,20 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
     })?;
     let mut config = Config::default();
     for (field, value) in table {
-        match field.as_str() {
-            "components" => {
-                config.components = texts(&value).ok_or_else(|| {
-                    Error::new("the field \"components\" must be a list of file names")
-                })?;
-            }
+        let read = match field.as_str() {
+            "components" => texts(&value).map(|files| config.components = files).ok_or_else(|| {
+                Error::new("the field \"components\" must be a list of file names")
+            }),
             "default_options" => {
-                config.default_options = texts(&value).ok_or_else(|| {
+                texts(&value).map(|words| config.default_options = words).ok_or_else(|| {
                     Error::new(
                         "the field \"default_options\" must be a list of command-line \
                          arguments, one text for each word",
                     )
-                })?;
+                })
             }
             "instance_dir" => {
-                config.instance_dir = Some(path_within(&value).ok_or_else(|| {
+                path_within(&value).map(|dir| config.instance_dir = Some(dir)).ok_or_else(|| {
                     let given = match value.as_str() {
                         Some(text) => format!("{text:?}"),
                         None => "not text".to_string(),
@@ -155,30 +163,37 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
                         "the field \"instance_dir\" must be a path within the worktree, \
                          relative to the worktree's root, and it is {given}"
                     ))
-                })?);
+                })
             }
             "port_mapper" => {
-                config.port_mapper = Some(value.as_str().map(str::to_string).ok_or_else(|| {
+                let file = value.as_str().map(str::to_string);
+                file.map(|file| config.port_mapper = Some(file)).ok_or_else(|| {
                     Error::new("the field \"port_mapper\" must be the name of one file")
-                })?);
+                })
             }
             "container_program" => {
                 let program = value.as_str().filter(|program| !program.is_empty());
-                config.container_program = Some(program.map(str::to_string).ok_or_else(|| {
+                let program = program.map(str::to_string);
+                program.map(|program| config.container_program = Some(program)).ok_or_else(|| {
                     Error::new(
                         "the field \"container_program\" must be the program that runs \
                          containers, such as \"podman\"",
                     )
-                })?);
+                })
             }
-            "remotes" if project => {
-                config.remotes = texts(&value).ok_or_else(|| {
-                    Error::new("the field \"remotes\" must be a list of URLs of git remotes")
-                })?;
-            }
-            "paths" if project => {
-                config.paths = texts(&value)
-                    .ok_or_else(|| Error::new("the field \"paths\" must be a list of path patterns"))?;
+            "remotes" | "paths" if project => {
+                let read = match field.as_str() {
+                    "remotes" => texts(&value).map(|urls| config.remotes = urls).ok_or_else(|| {
+                        Error::new("the field \"remotes\" must be a list of URLs of git remotes")
+                    }),
+                    _ => texts(&value).map(|patterns| config.paths = patterns).ok_or_else(|| {
+                        Error::new("the field \"paths\" must be a list of path patterns")
+                    }),
+                };
+                if let Err(fault) = read {
+                    config.match_fault.get_or_insert(fault);
+                }
+                Ok(())
             }
             _ => {
                 let fields = match project {
@@ -186,8 +201,11 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
                              port_mapper, remotes",
                     false => "components, container_program, default_options, instance_dir, port_mapper",
                 };
-                return Err(Error::new(format!("unknown field \"{field}\" (the fields are: {fields})")));
+                Err(Error::new(format!("unknown field \"{field}\" (the fields are: {fields})")))
             }
+        };
+        if let Err(fault) = read {
+            config.fault.get_or_insert(fault);
         }
     }
     Ok(config)
@@ -211,11 +229,10 @@ impl Unloaded {
     /// a broken file is returned.
     pub(crate) fn load(self) -> ConfigLayer {
         let config_file = self.config_file;
-        let mut error = None;
-        let config = self.config.unwrap_or_else(|failure| {
-            error = Some(in_file(&config_file, failure));
-            Config::default()
+        let mut config = self.config.unwrap_or_else(|failure| {
+            Config { fault: Some(failure), ..Config::default() }
         });
+        let mut error = config.fault.take().map(|fault| in_file(&config_file, fault));
         let dir = config_file.parent().unwrap_or(Path::new(""));
         let mut files: Vec<File> = Vec::new();
         for name in &config.components {

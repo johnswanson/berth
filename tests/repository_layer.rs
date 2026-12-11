@@ -501,8 +501,47 @@ fn a_broken_berth_toml_follows_the_rules_for_a_broken_file() {
         config.display()
     );
 
-    // The user's layer still loads.
-    check_the_rules_for_a_broken_file(&fixture, &error, &["mine"]);
+    // The file's list of components is valid, so its components load too.
+    check_the_rules_for_a_broken_file(&fixture, &error, &["good", "mine"]);
+
+    // `stop` calls the stop hook of the repository's component.
+    fixture.containment.calls.borrow_mut().clear();
+    let _ = fixture.run(&["stop"]);
+    assert_eq!(fixture.calls(), ["kill mine", "kill good", "kill every process"]);
+}
+
+#[test]
+fn a_fault_in_one_field_of_berth_toml_leaves_the_other_fields_to_stop_and_down() {
+    let fixture = Fixture::new();
+    let good = "components = [\"good.lua\"]\ninstance_dir = \"local\"\n";
+    fixture.in_repository("berth.toml", good);
+    fixture.in_repository("good.lua", &process("good", ""));
+    fixture.run(&["up"]).unwrap();
+    assert!(fixture.root().join("local").is_dir());
+
+    for fault in ["container_program = 7\n", "default_options = \"--wait\"\n", "port_mapper = []\n"] {
+        let config = fixture.in_repository("berth.toml", &format!("{fault}{good}"));
+        fixture.containment.calls.borrow_mut().clear();
+
+        let error = fixture.error(&["stop"]);
+
+        assert!(error.starts_with(&format!("{}: the field ", config.display())), "{error}");
+        assert_eq!(fixture.calls(), ["kill good", "kill every process"], "with {fault}");
+    }
+    // `down` deletes the instance directory that the file names.
+    let _ = fixture.run(&["down"]);
+    assert!(!fixture.root().join("local").exists());
+}
+
+#[test]
+fn a_berth_toml_that_is_not_toml_gives_no_component_and_stop_still_kills_every_process() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"good.lua\"\n");
+    fixture.in_repository("good.lua", &process("good", ""));
+
+    assert!(fixture.error(&["stop"]).contains("berth.toml: TOML parse error"));
+
+    assert_eq!(fixture.calls(), ["kill every process"]);
 }
 
 #[test]
