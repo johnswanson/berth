@@ -20,8 +20,9 @@ fn main() -> ExitCode {
     let result = berth::run(berth::Invocation {
         args: &args,
         root: root.as_deref(),
-        // Every component comes from the user directory, which `run` loads.
-        components: &[],
+        // Every other component comes from the user directory, which `run`
+        // loads.
+        components: &[berth::mise::component()],
         env: &env,
         containment: containment.as_ref(),
         out: &mut std::io::stdout().lock(),
