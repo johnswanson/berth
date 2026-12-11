@@ -155,11 +155,7 @@ impl Layer {
 
     /// Reads the saved options in `file`. An absent file holds no options.
     pub fn load(file: &Path) -> Result<Layer, Error> {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Layer::default()),
-            Err(e) => return Err(Error::new(format!("cannot read {}: {e}", file.display()))),
-        };
+        let Some(text) = crate::files::read_if_present(file)? else { return Ok(Layer::default()) };
         serde_json::from_str(&text).ok().as_ref().and_then(Layer::from_data).ok_or_else(|| {
             Error::new(format!(
                 "{} does not hold saved options: correct the file or delete it",

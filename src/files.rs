@@ -1,0 +1,36 @@
+//! Reading and replacing the files that berth keeps.
+
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use crate::Error;
+
+/// Reads the text of `file`, or `None` when there is no such file.
+pub(crate) fn read_if_present(file: &Path) -> Result<Option<String>, Error> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::new(format!("cannot read {}: {e}", file.display()))),
+    }
+}
+
+/// Puts `content` in place of the content of `file` in one step, so that no
+/// reader sees half of a file. The content is first written to `partial`, a
+/// file beside `file`. Only the owner can read `partial`; the file gets the
+/// permissions `mode` before it takes its place.
+pub(crate) fn replace(file: &Path, partial: &Path, content: &str, mode: u32) -> std::io::Result<()> {
+    let write = || {
+        // One that an earlier run left would keep the new one from being
+        // created.
+        let _ = std::fs::remove_file(partial);
+        let mut created = OpenOptions::new().write(true).create_new(true).mode(0o600).open(partial)?;
+        created.write_all(content.as_bytes())?;
+        created.set_permissions(Permissions::from_mode(mode))?;
+        std::fs::rename(partial, file)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(partial);
+    })
+}

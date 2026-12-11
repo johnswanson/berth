@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{COMPONENT_VAR, Containment, IDENTITY_VAR, Kind, Member, MemoryCoverage, Start};
+use super::{Containment, Kind, Member, MemoryCoverage, Start};
 use crate::Error;
 
 /// Containment by the kernel, through the systemd manager of the user's
@@ -308,14 +308,8 @@ fn move_into_scope(pid: u32, slice: &str, identity: &str, component: &str) -> Re
 
 impl Containment for Systemd {
     fn start(&self, start: &Start) -> Result<u32, Error> {
-        let fail = |reason: &dyn std::fmt::Display| {
-            Error::new(format!("cannot start {}: {reason}", start.component))
-        };
-        let (program, args) =
-            start.command.split_first().ok_or_else(|| fail(&"the command is empty"))?;
-        let log = super::open_log(start)
-            .map_err(|e| fail(&format!("cannot write {}: {e}", start.log.display())))?;
-        let errors = log.try_clone().map_err(|e| fail(&e))?;
+        let fail = |reason: &dyn std::fmt::Display| super::cannot_start(start, reason);
+        let mut command = super::command_of(start)?;
         let slice = slice_name(start.identity);
 
         let _one_at_the_gate =
@@ -330,17 +324,6 @@ impl Containment for Systemd {
         let gate_fd = gate_reader.as_raw_fd();
         let gate_writer_fd = gate_writer.as_raw_fd();
 
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_clear()
-            .envs(start.env)
-            .env(IDENTITY_VAR, start.identity)
-            .env(COMPONENT_VAR, start.component)
-            .current_dir(start.cwd)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(errors);
         // SAFETY: the closure calls only async-signal-safe functions, and
         // does not allocate.
         unsafe {
@@ -400,14 +383,8 @@ impl Containment for Systemd {
             (mover.join().expect("the thread does not panic"), spawned)
         });
         moved.map_err(|e| fail(&e))?;
-        let mut child = spawned.map_err(|e| fail(&format!("{program}: {e}")))?;
-        let pid = child.id();
-        // Reap the child if it exits while this process is still alive, so
-        // that it does not remain as a zombie.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(pid)
+        let child = spawned.map_err(|e| super::cannot_spawn(start, &e))?;
+        Ok(super::reaped_in_background(child))
     }
 
     fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {

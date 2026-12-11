@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::component::{Component, names_of};
+use crate::component::{Component, no_such_component};
 use crate::options::{Layer, Spec};
 use crate::{Error, memory};
 
@@ -209,14 +209,8 @@ impl Options {
         let without = self.layer.without.iter().map(|name| ("--without", name));
         for (option, name) in with.chain(without) {
             if !components.iter().any(|component| &component.name == name) {
-                return Err(Error::new(if components.is_empty() {
-                    format!("{option}: no component has the name \"{name}\": no components are defined")
-                } else {
-                    format!(
-                        "{option}: no component has the name \"{name}\" (the components are: {})",
-                        names_of(components)
-                    )
-                }));
+                let said = format!("{option}: no component has the name \"{name}\"");
+                return Err(no_such_component(&said, components));
             }
         }
         Ok(())

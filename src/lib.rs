@@ -7,6 +7,7 @@ pub mod containment;
 mod engine;
 mod environment;
 mod error;
+mod files;
 mod help;
 mod identity;
 mod lua;

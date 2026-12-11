@@ -3,9 +3,6 @@
 //! for removal.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -74,18 +71,8 @@ impl Environment {
         }
         // The new file replaces the old one whole, so a shell never sources
         // half of a file.
-        let partial = file.with_extension("partial");
-        let write = || -> std::io::Result<()> {
-            match std::fs::remove_file(&partial) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-            let mut created =
-                OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)?;
-            created.write_all(text.as_bytes())?;
-            std::fs::rename(&partial, file)
-        };
-        write().map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
+        crate::files::replace(file, &file.with_extension("partial"), &text, 0o600)
+            .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
 
     /// Writes `data` to `file` as a saved file of the instance, with each

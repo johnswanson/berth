@@ -79,11 +79,7 @@ impl State {
 
 /// Reads the JSON value in `file`, or `None` when there is no such file.
 pub(crate) fn load(file: &Path) -> Result<Option<Data>, Error> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::new(format!("cannot read {}: {e}", file.display()))),
-    };
+    let Some(text) = crate::files::read_if_present(file)? else { return Ok(None) };
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|e| {

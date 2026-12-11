@@ -104,11 +104,7 @@ impl Ports {
     /// Reads the ports that the instance saved in `file`. Without the file,
     /// the instance has given out no port.
     pub fn load(file: &Path) -> Result<Ports, Error> {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ports::default()),
-            Err(e) => return Err(Error::new(format!("cannot read {}: {e}", file.display()))),
-        };
+        let Some(text) = crate::files::read_if_present(file)? else { return Ok(Ports::default()) };
         serde_json::from_str(&text).ok().as_ref().and_then(Ports::from_data).ok_or_else(|| {
             Error::new(format!(
                 "{} does not hold saved ports: correct the file or delete it",

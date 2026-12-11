@@ -153,25 +153,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Containment for BestEffort {
     fn start(&self, start: &Start) -> Result<u32, Error> {
-        let fail = |reason: &dyn std::fmt::Display| {
-            Error::new(format!("cannot start {}: {reason}", start.component))
-        };
-        let (program, args) = start.command.split_first().ok_or_else(|| fail(&"the command is empty"))?;
-        let log = open_log(start)
-            .map_err(|e| fail(&format!("cannot write {}: {e}", start.log.display())))?;
-        let errors = log.try_clone().map_err(|e| fail(&e))?;
-
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_clear()
-            .envs(start.env)
-            .env(IDENTITY_VAR, start.identity)
-            .env(COMPONENT_VAR, start.component)
-            .current_dir(start.cwd)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(errors);
+        let mut command = command_of(start)?;
         // SAFETY: setsid is async-signal-safe, and the closure does nothing
         // else between fork and exec.
         unsafe {
@@ -182,14 +164,8 @@ impl Containment for BestEffort {
                 Ok(())
             });
         }
-        let mut child = command.spawn().map_err(|e| fail(&format!("{program}: {e}")))?;
-        let pid = child.id();
-        // Reap the child if it exits while this process is still alive, so
-        // that it does not remain as a zombie.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(pid)
+        let child = command.spawn().map_err(|e| cannot_spawn(start, &e))?;
+        Ok(reaped_in_background(child))
     }
 
     fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
@@ -208,6 +184,51 @@ impl Containment for BestEffort {
     fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
         Ok(MemoryCoverage::NotEnforced)
     }
+}
+
+/// The error of a start of `start` that failed for `reason`.
+fn cannot_start(start: &Start, reason: &dyn std::fmt::Display) -> Error {
+    Error::new(format!("cannot start {}: {reason}", start.component))
+}
+
+/// The error of a start of `start` whose program did not run, because of
+/// `error`.
+fn cannot_spawn(start: &Start, error: &std::io::Error) -> Error {
+    let program = start.command.first().map(String::as_str).unwrap_or_default();
+    cannot_start(start, &format!("{program}: {error}"))
+}
+
+/// The command of `start`, as every implementation starts it: with the
+/// environment of `start` and the two variables of containment, in the
+/// directory, without input, and with its output and errors in the log.
+fn command_of(start: &Start) -> Result<Command, Error> {
+    let (program, args) =
+        start.command.split_first().ok_or_else(|| cannot_start(start, &"the command is empty"))?;
+    let log = open_log(start)
+        .map_err(|e| cannot_start(start, &format!("cannot write {}: {e}", start.log.display())))?;
+    let errors = log.try_clone().map_err(|e| cannot_start(start, &e))?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(start.env)
+        .env(IDENTITY_VAR, start.identity)
+        .env(COMPONENT_VAR, start.component)
+        .current_dir(start.cwd)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(errors);
+    Ok(command)
+}
+
+/// Returns the process id of `child`, and reaps the child if it exits while
+/// this process is still alive, so that it does not remain as a zombie.
+fn reaped_in_background(mut child: std::process::Child) -> u32 {
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    pid
 }
 
 /// Opens the log of `start` for a new process. Every process appends, so

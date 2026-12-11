@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults};
-use crate::component::{Component, Data, Description, Hook, RunState, names_of};
+use crate::component::{Component, Data, Description, Hook, RunState, no_such_component};
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
@@ -211,6 +211,14 @@ fn ready_said_by(name: &str, said: &Data) -> Result<bool, Error> {
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
     out.write_all(text.as_bytes())
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
+}
+
+/// Prints `text` to the output that `out` shares with a hook, so that the
+/// reader sees it while the hook still runs.
+fn print_now(out: &RefCell<&mut dyn Write>, text: &str) -> Result<(), Error> {
+    let mut out = out.borrow_mut();
+    print(&mut **out, text)?;
+    out.flush().map_err(|e| Error::new(format!("cannot write output: {e}")))
 }
 
 /// What a hook can ask of the engine while the hook runs.
@@ -909,11 +917,7 @@ impl Instance<'_> {
         let Some(start) = &component.start else { return Ok(()) };
         let context = state.context(&component.name, settings);
         let out = RefCell::new(out);
-        let progress = |text: &str| {
-            let mut out = out.borrow_mut();
-            print(&mut **out, text)?;
-            out.flush().map_err(|e| Error::new(format!("cannot write output: {e}")))
-        };
+        let progress = |text: &str| print_now(&out, text);
         let helpers = Helpers { instance: self, printer: None, progress: Some(&progress) };
         let returned = start.call(&helpers, &context)?;
         state.started(&component.name, returned, restart_value.clone());
@@ -922,14 +926,8 @@ impl Instance<'_> {
 
     fn restart(&self, components: &[Component], name: &str, out: &mut dyn Write) -> Result<(), Error> {
         let Some(component) = components.iter().find(|component| component.name == name) else {
-            return Err(Error::new(if components.is_empty() {
-                format!("restart {name}: no component has that name: no components are defined")
-            } else {
-                format!(
-                    "restart {name}: no component has that name (the components are: {})",
-                    names_of(components)
-                )
-            }));
+            let said = format!("restart {name}: no component has that name");
+            return Err(no_such_component(&said, components));
         };
         if component.only_configures() {
             return Err(Error::new(format!(

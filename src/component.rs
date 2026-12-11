@@ -486,6 +486,17 @@ impl Component {
     }
 }
 
+/// The error for a name that no component of `components` has. `said` says
+/// what was asked and that no component has the name; the error adds the
+/// names that there are.
+pub(crate) fn no_such_component(said: &str, components: &[Component]) -> Error {
+    Error::new(if components.is_empty() {
+        format!("{said}: no components are defined")
+    } else {
+        format!("{said} (the components are: {})", names_of(components))
+    })
+}
+
 /// The names of `components`, for a message.
 pub(crate) fn names_of(components: &[Component]) -> String {
     let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();

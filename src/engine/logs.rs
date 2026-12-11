@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{Helpers, Instance, print};
+use super::{Helpers, Instance, print_now};
 use crate::Error;
-use crate::component::{Component, names_of};
+use crate::component::{Component, no_such_component};
 use crate::state::State;
 
 /// How many lines `logs` prints unless `--tail` says.
@@ -46,14 +46,8 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         let Some(component) = components.iter().find(|component| component.name == name) else {
-            return Err(Error::new(if components.is_empty() {
-                format!("logs {name}: no component has that name: no components are defined")
-            } else {
-                format!(
-                    "logs {name}: no component has that name (the components are: {})",
-                    names_of(components)
-                )
-            }));
+            let said = format!("logs {name}: no component has that name");
+            return Err(no_such_component(&said, components));
         };
         let Some(hook) = &component.logs else {
             if component.only_configures() {
@@ -67,11 +61,7 @@ impl Instance<'_> {
         let mut context = State::load(&self.state_file())?.context(name, &self.saved_settings()?);
         context["logs"] = json!({ "tail": options.tail, "follow": options.follow });
         let out = RefCell::new(out);
-        let printer = |text: &str| {
-            let mut out = out.borrow_mut();
-            print(&mut **out, text)?;
-            out.flush().map_err(|e| Error::new(format!("cannot write output: {e}")))
-        };
+        let printer = |text: &str| print_now(&out, text);
         hook.call(&Helpers { instance: self, printer: Some(&printer), progress: None }, &context)?;
         Ok(())
     }

@@ -228,25 +228,14 @@ fn read(file: &Path) -> Result<String, Error> {
 /// temporary file beside it. An existing file keeps its permissions, and a
 /// new one is readable only by its owner, because the block holds secrets.
 fn replace(file: &Path, content: &str) -> Result<(), Error> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     // A link stays a link: the file that it names is the one replaced.
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let mode = std::fs::metadata(&target).map_or(0o600, |data| data.permissions().mode());
     let partial = target.with_extension("toml.berth-partial");
-    let write = || {
-        let _ = std::fs::remove_file(&partial);
-        let mut created =
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)?;
-        created.write_all(content.as_bytes())?;
-        created.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        std::fs::rename(&partial, &target)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        Error::new(format!("mise: cannot write {}: {e}", file.display()))
-    })
+    crate::files::replace(&target, &partial, content, mode)
+        .map_err(|e| Error::new(format!("mise: cannot write {}: {e}", file.display())))
 }
 
 /// Writes the block that sets `variables` to `file`, in place of the block
