@@ -9,19 +9,50 @@ use std::time::{Duration, Instant};
 use berth::containment::{BestEffort, Containment, MemoryCoverage, Start};
 use common::{Bystander, alive, pid_from_file, plain_env, sh, wait_for};
 
+/// The implementation that a test runs against.
+type Implementation = &'static dyn Containment;
+
+/// Defines each named test once for every implementation.
+macro_rules! for_each_implementation {
+    ($($test:ident,)*) => {
+        mod best_effort {
+            $(
+                #[test]
+                fn $test() {
+                    super::$test(&berth::containment::BestEffort);
+                }
+            )*
+        }
+    };
+}
+
+for_each_implementation! {
+    a_started_command_leads_its_own_session_and_process_group,
+    a_started_command_gets_the_identity_variable_the_given_environment_and_the_directory,
+    output_and_errors_go_to_the_log_and_the_log_starts_over_on_each_start,
+    a_command_that_cannot_be_started_is_an_error,
+    members_are_the_processes_of_the_identity_each_with_its_component,
+    stop_kills_every_descendant_and_nothing_else,
+    stop_asks_first_so_a_well_behaved_process_shuts_down_cleanly,
+    stop_forces_a_process_that_ignores_the_request_once_the_grace_period_ends,
+    one_component_can_be_stopped_alone,
+    stop_succeeds_when_nothing_is_running,
+}
+
 /// A temporary directory with an identity of its own. Every process of that
 /// identity is stopped when the value is dropped.
 struct Instance {
+    containment: Implementation,
     dir: tempfile::TempDir,
     identity: String,
     env: BTreeMap<String, String>,
 }
 
 impl Instance {
-    fn new() -> Instance {
+    fn new(containment: Implementation) -> Instance {
         let dir = tempfile::tempdir().unwrap();
         let identity = berth::identity_for_root(dir.path());
-        Instance { dir, identity, env: plain_env() }
+        Instance { containment, dir, identity, env: plain_env() }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -29,7 +60,7 @@ impl Instance {
     }
 
     fn start(&self, component: &str, command: &[String]) -> u32 {
-        BestEffort
+        self.containment
             .start(&Start {
                 identity: &self.identity,
                 component,
@@ -42,18 +73,18 @@ impl Instance {
     }
 
     fn member_pids(&self) -> Vec<u32> {
-        let members = BestEffort.members(&self.identity).unwrap();
+        let members = self.containment.members(&self.identity).unwrap();
         members.iter().map(|member| member.pid).collect()
     }
 
     fn stop(&self, grace: Duration) {
-        BestEffort.stop(&self.identity, None, grace).unwrap();
+        self.containment.stop(&self.identity, None, grace).unwrap();
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        let _ = BestEffort.stop(&self.identity, None, Duration::ZERO);
+        let _ = self.containment.stop(&self.identity, None, Duration::ZERO);
     }
 }
 
@@ -63,9 +94,8 @@ fn read(path: &Path) -> String {
 
 const GRACE: Duration = Duration::from_secs(10);
 
-#[test]
-fn a_started_command_leads_its_own_session_and_process_group() {
-    let instance = Instance::new();
+fn a_started_command_leads_its_own_session_and_process_group(containment: Implementation) {
+    let instance = Instance::new(containment);
     let pid = instance.start("web", &sh("exec sleep 30"));
 
     let pid = pid as libc::pid_t;
@@ -74,9 +104,8 @@ fn a_started_command_leads_its_own_session_and_process_group() {
     assert_ne!(unsafe { libc::getsid(0) }, pid);
 }
 
-#[test]
-fn a_started_command_gets_the_identity_variable_the_given_environment_and_the_directory() {
-    let mut instance = Instance::new();
+fn a_started_command_gets_the_identity_variable_the_given_environment_and_the_directory(containment: Implementation) {
+    let mut instance = Instance::new(containment);
     instance.env.insert("GREETING".into(), "hello".into());
     instance.start(
         "web",
@@ -92,9 +121,8 @@ fn a_started_command_gets_the_identity_variable_the_given_environment_and_the_di
     );
 }
 
-#[test]
-fn output_and_errors_go_to_the_log_and_the_log_starts_over_on_each_start() {
-    let instance = Instance::new();
+fn output_and_errors_go_to_the_log_and_the_log_starts_over_on_each_start(containment: Implementation) {
+    let instance = Instance::new(containment);
     let log = instance.path("web.log");
 
     instance.start("web", &sh("echo first; echo oops >&2; echo done"));
@@ -107,10 +135,9 @@ fn output_and_errors_go_to_the_log_and_the_log_starts_over_on_each_start() {
     assert_eq!(read(&log), "second\ndone\n");
 }
 
-#[test]
-fn a_command_that_cannot_be_started_is_an_error() {
-    let instance = Instance::new();
-    let error = BestEffort
+fn a_command_that_cannot_be_started_is_an_error(containment: Implementation) {
+    let instance = Instance::new(containment);
+    let error = containment
         .start(&Start {
             identity: &instance.identity,
             component: "web",
@@ -123,10 +150,9 @@ fn a_command_that_cannot_be_started_is_an_error() {
     assert!(error.to_string().contains("/no/such/program"), "{error}");
 }
 
-#[test]
-fn members_are_the_processes_of_the_identity_each_with_its_component() {
-    let instance = Instance::new();
-    let other = Instance::new();
+fn members_are_the_processes_of_the_identity_each_with_its_component(containment: Implementation) {
+    let instance = Instance::new(containment);
+    let other = Instance::new(containment);
     let bystander = Bystander::in_dir(instance.dir.path());
 
     let web = instance.start("web", &sh("sleep 30 & echo $! > child.pid; wait"));
@@ -134,7 +160,7 @@ fn members_are_the_processes_of_the_identity_each_with_its_component() {
     let worker = instance.start("worker", &sh("exec sleep 30"));
     let foreign = other.start("web", &sh("exec sleep 30"));
 
-    let mut members: Vec<(u32, Option<String>)> = BestEffort
+    let mut members: Vec<(u32, Option<String>)> = containment
         .members(&instance.identity)
         .unwrap()
         .into_iter()
@@ -152,10 +178,9 @@ fn members_are_the_processes_of_the_identity_each_with_its_component() {
     assert!(!instance.member_pids().contains(&foreign));
 }
 
-#[test]
-fn stop_kills_every_descendant_and_nothing_else() {
-    let instance = Instance::new();
-    let other = Instance::new();
+fn stop_kills_every_descendant_and_nothing_else(containment: Implementation) {
+    let instance = Instance::new(containment);
+    let other = Instance::new(containment);
     // Runs in the instance's directory, with a command line like a member's.
     let bystander = Bystander::in_dir(instance.dir.path());
     let foreign = other.start("web", &sh("exec sleep 30"));
@@ -185,9 +210,8 @@ fn stop_kills_every_descendant_and_nothing_else() {
     assert!(alive(foreign), "stop killed a process of another instance");
 }
 
-#[test]
-fn stop_asks_first_so_a_well_behaved_process_shuts_down_cleanly() {
-    let instance = Instance::new();
+fn stop_asks_first_so_a_well_behaved_process_shuts_down_cleanly(containment: Implementation) {
+    let instance = Instance::new(containment);
     instance.start(
         "web",
         &sh("trap 'echo clean > farewell; exit 0' TERM; echo ready > ready; sleep 30 & wait"),
@@ -201,9 +225,8 @@ fn stop_asks_first_so_a_well_behaved_process_shuts_down_cleanly() {
     assert!(started.elapsed() < Duration::from_secs(5), "stop waited out the grace period");
 }
 
-#[test]
-fn stop_forces_a_process_that_ignores_the_request_once_the_grace_period_ends() {
-    let instance = Instance::new();
+fn stop_forces_a_process_that_ignores_the_request_once_the_grace_period_ends(containment: Implementation) {
+    let instance = Instance::new(containment);
     let pid = instance.start("web", &sh("trap '' TERM; echo ready > ready; sleep 30 & wait"));
     wait_for("the trap to be set", || instance.path("ready").exists());
 
@@ -216,27 +239,25 @@ fn stop_forces_a_process_that_ignores_the_request_once_the_grace_period_ends() {
     assert_eq!(instance.member_pids(), Vec::<u32>::new());
 }
 
-#[test]
-fn one_component_can_be_stopped_alone() {
-    let instance = Instance::new();
+fn one_component_can_be_stopped_alone(containment: Implementation) {
+    let instance = Instance::new(containment);
     let web = instance.start("web", &sh("exec sleep 30"));
     let worker = instance.start("worker", &sh("exec sleep 30"));
 
-    BestEffort.stop(&instance.identity, Some("web"), GRACE).unwrap();
+    containment.stop(&instance.identity, Some("web"), GRACE).unwrap();
 
     wait_for("web to die", || !alive(web));
     assert_eq!(instance.member_pids(), vec![worker]);
 }
 
-#[test]
-fn stop_succeeds_when_nothing_is_running() {
-    let instance = Instance::new();
+fn stop_succeeds_when_nothing_is_running(containment: Implementation) {
+    let instance = Instance::new(containment);
     instance.stop(GRACE);
 }
 
 #[test]
 fn best_effort_containment_does_not_enforce_a_memory_limit() {
-    let instance = Instance::new();
+    let instance = Instance::new(&BestEffort);
     let coverage = BestEffort.limit_memory(&instance.identity, Some(1 << 30)).unwrap();
     assert_eq!(coverage, MemoryCoverage::NotEnforced);
 }
