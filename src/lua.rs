@@ -24,6 +24,7 @@ type Helper = fn(&Helpers<'_>, &[Data]) -> Result<Data, Error>;
 const HELPERS: &[(&str, Helper)] = &[
     ("start_process", start_process),
     ("stop_processes", stop_processes),
+    ("has_processes", has_processes),
 ];
 
 /// `berth.start_process(component, command)`: `command` is a list of the
@@ -49,6 +50,47 @@ fn stop_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Err
     helpers.stop_processes(component)?;
     Ok(Data::Null)
 }
+
+/// `berth.has_processes(component)`. Returns true or false.
+fn has_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(component)] = arguments else {
+        return Err(Error::new("berth.has_processes takes a component's name"));
+    };
+    Ok(json!(helpers.has_processes(component)?))
+}
+
+/// Run in each interpreter once the table `berth` exists. Defines
+/// `berth.process_component(name, command)`, which a file calls as it loads:
+/// it returns the description of a component that is the one process
+/// `command`, a list of the program and its arguments. The description is a
+/// table with `name`, `start`, `stop`, and `status`, which the file can
+/// change before it returns the table.
+const PROCESS_COMPONENT: &str = r#"
+function berth.process_component(name, command)
+  local usage = "berth.process_component takes a component's name and a command, which is a "
+    .. "list of the program and its arguments"
+  if type(name) ~= "string" or type(command) ~= "table" or #command == 0 then
+    error(usage)
+  end
+  for _, word in ipairs(command) do
+    if type(word) ~= "string" then
+      error(usage)
+    end
+  end
+  return {
+    name = name,
+    start = function(context)
+      return { pid = berth.start_process(name, command) }
+    end,
+    stop = function(context)
+      berth.stop_processes(name)
+    end,
+    status = function(context)
+      return { state = berth.has_processes(name) and "running" or "stopped" }
+    end,
+  }
+end
+"#;
 
 /// Run in each interpreter before the file. Makes `error(message)` raise the
 /// message without the position that Lua adds by default, so that the user
@@ -86,6 +128,7 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
             )?;
         }
         lua.globals().set("berth", berth)?;
+        lua.load(PROCESS_COMPONENT).set_name("=berth").exec()?;
         lua.load(source).set_name(format!("={file}")).eval()
     };
     let value = evaluate().map_err(|e| Error::new(message_of(&e)))?;

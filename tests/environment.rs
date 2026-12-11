@@ -34,6 +34,8 @@ struct Started {
 struct Recording {
     started: Rc<RefCell<Vec<Started>>>,
     members: Rc<RefCell<Vec<Member>>>,
+    /// What each stop was of: a component's name, or `every process`.
+    stopped: Rc<RefCell<Vec<String>>>,
     /// The error that `start` fails with, when there is one.
     start_error: Option<String>,
 }
@@ -55,7 +57,8 @@ impl Containment for Recording {
     fn members(&self, _identity: &str) -> Result<Vec<Member>, Error> {
         Ok(self.members.borrow().clone())
     }
-    fn stop(&self, _identity: &str, _component: Option<&str>, _grace: Duration) -> Result<(), Error> {
+    fn stop(&self, _identity: &str, component: Option<&str>, _grace: Duration) -> Result<(), Error> {
+        self.stopped.borrow_mut().push(component.unwrap_or("every process").to_string());
         Ok(())
     }
     fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
@@ -236,7 +239,8 @@ fn a_lua_configure_hook_reads_and_sets_both_environments_and_the_removals() {
 
 #[test]
 fn a_configure_hook_that_leaves_a_wrong_environment_is_an_error_that_names_the_component_and_starts_nothing() {
-    let cases: [(fn(&mut Data), &str); 7] = [
+    type Change = fn(&mut Data);
+    let cases: [(Change, &str); 7] = [
         (
             |settings| settings["env"] = json!(["PORT=3000"]),
             "component settings: the setting \"env\" must be a record of variable names to values",
@@ -440,4 +444,143 @@ fn a_secret_is_not_in_the_error_of_a_process_that_does_not_start_or_of_a_lua_hoo
     fixture.containment.start_error = Some(format!("cannot start serve with TOKEN={SECRET}"));
     let error = fixture.run(&[settings_with_a_secret(), server()], &["up"]).unwrap_err();
     assert_eq!(error.to_string(), "cannot start serve with TOKEN=[secret TOKEN]");
+}
+
+#[test]
+fn a_component_built_from_a_command_line_has_start_stop_and_status_hooks() {
+    let fixture = Fixture::new().inherit("PATH", "/bin");
+    let components = [Description::process("server", common::argv(&["serve", "--port", "3000"]))];
+
+    assert_eq!(fixture.run(&components, &["status"]).unwrap().lines().last(), Some("server: stopped"));
+    fixture.run(&components, &["up"]).unwrap();
+
+    let started = fixture.started();
+    assert_eq!(started.component, "server");
+    assert_eq!(started.command, ["serve", "--port", "3000"]);
+
+    let member = Member { pid: 4242, component: Some("server".to_string()) };
+    fixture.containment.members.borrow_mut().push(member);
+    assert_eq!(fixture.run(&components, &["status"]).unwrap().lines().last(), Some("server: running"));
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "server: already running\n");
+    fixture.run(&components, &["stop"]).unwrap();
+    assert_eq!(*fixture.containment.stopped.borrow(), ["server", "every process"]);
+}
+
+#[test]
+fn lua_builds_a_component_from_a_command_line_and_can_change_it() {
+    let fixture = Fixture::new().inherit("PATH", "/bin");
+    let trace = fixture.root().join("trace");
+    let fixture = fixture.lua(&format!(
+        "local server = berth.process_component('server', {{ 'serve', '--port', '3000' }})\n\
+         local status = server.status\n\
+         server.status = function(context)\n\
+           local record = status(context)\n\
+           local file = assert(io.open({trace:?}, 'a'))\n\
+           file:write(record.state, '\\n')\n\
+           file:close()\n\
+           return record\n\
+         end\n\
+         server.on_by_default = true\n\
+         return server\n",
+    ));
+
+    assert_eq!(fixture.run(&[], &["up"]).unwrap(), "server: started\n");
+
+    let started = fixture.started();
+    assert_eq!(started.component, "server");
+    assert_eq!(started.command, ["serve", "--port", "3000"]);
+    let state = std::fs::read_to_string(fixture.instance_dir().join("state.json")).unwrap();
+    let state: Data = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["components"]["server"], json!({ "pid": 4242 }));
+
+    let member = Member { pid: 4242, component: Some("server".to_string()) };
+    fixture.containment.members.borrow_mut().push(member);
+    assert_eq!(fixture.run(&[], &["status"]).unwrap().lines().last(), Some("server: running"));
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "stopped\nrunning\n");
+    fixture.run(&[], &["stop"]).unwrap();
+    assert_eq!(*fixture.containment.stopped.borrow(), ["server", "every process"]);
+}
+
+#[test]
+fn a_helper_that_lua_calls_wrongly_is_an_error_that_says_how_to_call_it() {
+    let fixture = Fixture::new().lua("return berth.process_component('server', 'serve --port 3000')\n");
+    let file = fixture.config_home.path().join("berth/components.lua");
+    assert_eq!(
+        fixture.run(&[], &["up"]).unwrap_err().to_string(),
+        format!(
+            "{}: berth.process_component takes a component's name and a command, which is a \
+             list of the program and its arguments",
+            file.display()
+        )
+    );
+
+    let fixture = Fixture::new()
+        .lua("return { name = 'server', status = function() return berth.has_processes() end }\n");
+    assert_eq!(
+        fixture.run(&[], &["status"]).unwrap_err().to_string(),
+        "berth.has_processes takes a component's name"
+    );
+}
+
+/// Stops every process of an instance when the value is dropped.
+struct StopOnDrop(String);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = BestEffort.stop(&self.0, None, Duration::ZERO);
+    }
+}
+
+#[test]
+fn a_real_process_of_a_lua_component_has_the_instances_environment_directory_log_and_group() {
+    let mut fixture = Fixture::new()
+        .inherit("PATH", &std::env::var("PATH").unwrap())
+        .inherit("MB_DB_HOST", "elsewhere")
+        .lua(
+            "local web = berth.process_component('web', { 'sh', '-c',\n\
+               'echo \"$PORT $TOKEN ${MB_DB_HOST-removed} $PWD\"; echo $$ > pid; exec sleep 30' })\n\
+             web.after = { 'settings' }\n\
+             return {\n\
+               web,\n\
+               { name = 'settings',\n\
+                 configure = function(settings)\n\
+                   settings.env.PORT = '3000'\n\
+                   settings.secret_env.TOKEN = 's3cr3t-9f1c7e-token'\n\
+                   table.insert(settings.env_remove.prefixes, 'MB_')\n\
+                   return settings\n\
+                 end },\n\
+             }\n",
+        );
+    let identity = berth::identity_for_root(&fixture.root());
+    let _stop = StopOnDrop(identity.clone());
+    let run = |fixture: &Fixture, args: &[&str]| {
+        let mut out = Vec::new();
+        berth::run(Invocation {
+            args: &common::argv(args),
+            root: Some(fixture.worktree.path()),
+            components: &[],
+            env: &fixture.env,
+            containment: &BestEffort,
+            out: &mut out,
+        })
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+
+    assert_eq!(run(&fixture, &["up"]), "web: started\n");
+
+    let pid = common::pid_from_file(&fixture.root().join("pid"));
+    let members = BestEffort.members(&identity).unwrap();
+    assert!(members.iter().any(|member| member.pid == pid && member.component.as_deref() == Some("web")));
+    assert_eq!(
+        std::fs::read_to_string(fixture.instance_dir().join("logs/web.log")).unwrap(),
+        format!("3000 {SECRET} removed {}\n", fixture.root().display())
+    );
+    assert_eq!(run(&fixture, &["status"]).lines().last(), Some("web: running"));
+
+    // A later caller has another environment, and stop still finds the process.
+    fixture.env.remove("MB_DB_HOST");
+    run(&fixture, &["stop"]);
+    common::wait_for("the process to exit", || !common::alive(pid));
+    assert_eq!(run(&fixture, &["status"]).lines().last(), Some("web: stopped"));
 }

@@ -77,7 +77,21 @@ impl From<Hook> for Field {
 /// - `stop`, a hook from a context. Its result is ignored.
 ///
 /// The settings are a record with `root`, `instance_dir`, `identity`,
-/// `options`, and whatever configure hooks added. The options of `up` are a
+/// `options`, and whatever configure hooks added. For `up`, the settings
+/// also hold three fields that configure hooks read and change:
+///
+/// - `env`, a record of variable names to texts: the environment of the
+///   instance, which every process of the instance gets.
+/// - `secret_env`, the same for secrets. Every process gets these too, over
+///   `env`. berth writes the value of a secret only to the environment file
+///   of the instance directory: in each saved file and each error message,
+///   `[secret NAME]` stands in its place.
+/// - `env_remove`, a record with `names` and `prefixes`, two lists of texts:
+///   the variables of the caller's environment that no process of the
+///   instance gets, by exact name and by the start of the name. Every other
+///   variable of the caller passes.
+///
+/// The options of `up` are a
 /// record with `with`, a list of records with a `name` and, when one was
 /// given, a `version`; `without`, a list of names; and one text for each
 /// option that a component adds, under the option's name, when the option
@@ -119,9 +133,11 @@ impl Description {
     }
 
     /// A component that is one process: `command` is the program and its
-    /// arguments, run in the worktree's root.
+    /// arguments, started as [`Helpers::start_process`] starts a command.
+    /// The description has `name`, a `start` hook whose state is a record
+    /// with the process id as `pid`, a `stop` hook, and a `status` hook.
     pub fn process(name: &str, command: Vec<String>) -> Description {
-        let (start_name, stop_name) = (name.to_string(), name.to_string());
+        let (start_name, stop_name, status_name) = (name.to_string(), name.to_string(), name.to_string());
         Description::named(name)
             .hook("start", move |helpers, _| {
                 let pid = helpers.start_process(&start_name, &command)?;
@@ -130,6 +146,10 @@ impl Description {
             .hook("stop", move |helpers, _| {
                 helpers.stop_processes(&stop_name)?;
                 Ok(Data::Null)
+            })
+            .hook("status", move |helpers, _| {
+                let running = helpers.has_processes(&status_name)?;
+                Ok(json!({ "state": if running { "running" } else { "stopped" } }))
             })
     }
 

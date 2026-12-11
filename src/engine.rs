@@ -279,6 +279,12 @@ impl Helpers<'_> {
         })
     }
 
+    /// Whether the instance has a process in the group of the component
+    /// `component`.
+    pub fn has_processes(&self, component: &str) -> Result<bool, Error> {
+        Ok(self.instance.with_processes()?.iter().any(|name| name == component))
+    }
+
     /// Stops the processes of the instance that are in the group of the
     /// component `component`. Succeeds when there are none.
     pub fn stop_processes(&self, component: &str) -> Result<(), Error> {
