@@ -418,3 +418,12 @@ fn restart_without_a_name_is_a_usage_error() {
     assert_eq!(error, "restart: name the component to restart (see berth --help)");
     assert_eq!(fixture.calls(), Vec::<String>::new());
 }
+
+#[test]
+fn help_lists_restart() {
+    let fixture = Fixture::new();
+
+    let help = fixture.run(&[], &["--help"]).unwrap();
+
+    assert!(help.contains("  restart NAME\n"), "{help}");
+}

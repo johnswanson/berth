@@ -61,17 +61,23 @@ impl From<Hook> for Field {
 ///   component off unless `--with` names it.
 /// - `on`, a hook from the options to true or false: decides whether the
 ///   component is on, in place of `on_by_default` and `--with`.
+/// - `off_message`, text: the error of `restart NAME` when the `on` hook
+///   turned the component off.
 /// - `options`, a list of option specifications: each adds an option
 ///   `--NAME VALUE` to `up`, which the instance saves. A specification is a
 ///   record with `name`, text, required, and three optional texts: `value`,
 ///   what `--help` calls the value; `default`, the value when the option was
 ///   never given; and `help`, one line for `--help`.
 /// - `configure`, a hook from the settings to the settings, changed.
-/// - `start`, a hook from a context to the component's state.
+/// - `restart_value`, a hook from the settings to any data. A rerun of `up`
+///   leaves the component alone when it is running and the value equals the
+///   value at the component's last start, and otherwise stops and starts
+///   it. Without the hook, the value is the settings.
+/// - `start`, a hook from a context to the component's state, which the
+///   instance saves.
 /// - `ready`, a hook from a context to true or false: false means not yet,
 ///   and an error means that the component can no longer become ready. A
-///   component without the hook is ready once it is started. Its context
-///   holds the state that `start` returned in this run, when `start` ran.
+///   component without the hook is ready once it is started.
 /// - `status`, a hook from a context to a record whose `state` is `running`
 ///   or `stopped`.
 /// - `stop`, a hook from a context. Its result is ignored.
@@ -82,10 +88,11 @@ impl From<Hook> for Field {
 /// given, a `version`; `without`, a list of names; and one text for each
 /// option that a component adds, under the option's name, when the option
 /// was given or has a default. A context is a record
-/// with `settings`, `state`, and, for `stop`, `down`.
+/// with `settings`; `state`, what the component's start hook last returned,
+/// or null; and, for `stop`, `down`.
 ///
-/// The fields `off_message`, `ports`, `restart_value`, and `logs`
-/// are checked, and the engine does not act on them yet.
+/// The fields `ports` and `logs` are checked, and the engine does not act on
+/// them yet.
 #[derive(Clone, Default)]
 pub struct Description {
     fields: Vec<(String, Field)>,
