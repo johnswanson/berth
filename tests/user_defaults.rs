@@ -259,3 +259,82 @@ fn up_prints_which_options_came_from_the_config_file() {
          postgres: started\n"
     );
 }
+
+/// The error of `up` with the config file `config`, without the name of the
+/// config file and of the field that it starts with. Checks that nothing
+/// started.
+fn default_options_error(config: &str) -> String {
+    let fixture = Fixture::with_config(config);
+    let components = [fixture.reader(), fixture.fake("web"), opt_in(fixture.fake("mail"))];
+    let error = fixture.error(&components, &["up"]);
+    assert_eq!(fixture.calls(), [] as [&str; 0], "up started a component");
+    let prefix = format!("{}: the field \"default_options\": ", fixture.config_file().display());
+    error.strip_prefix(&prefix).unwrap_or_else(|| panic!("{error}")).to_string()
+}
+
+#[test]
+fn a_one_run_option_is_rejected_in_the_default_options() {
+    assert_eq!(
+        default_options_error("default_options = [\"--with\", \"mail\", \"--wait\"]\n"),
+        "--wait is an option for one run, and cannot be a default"
+    );
+    assert_eq!(
+        default_options_error("default_options = [\"--timeout\", \"5\"]\n"),
+        "--timeout is an option for one run, and cannot be a default"
+    );
+    assert_eq!(
+        default_options_error("default_options = [\"--help\"]\n"),
+        "--help is an option for one run, and cannot be a default"
+    );
+}
+
+#[test]
+fn the_default_options_are_parsed_as_the_command_line_of_up_is() {
+    let fixture = Fixture::new();
+    let components = [fixture.reader(), fixture.fake("web"), opt_in(fixture.fake("mail"))];
+    for (words, toml) in [
+        (vec!["--with", "mail:"], "[\"--with\", \"mail:\"]"),
+        (vec!["--edition"], "[\"--edition\"]"),
+        (vec!["--bogus", "1"], "[\"--bogus\", \"1\"]"),
+        (vec!["--root", "/tmp"], "[\"--root\", \"/tmp\"]"),
+        (vec!["status"], "[\"status\"]"),
+        (vec!["--with", "nothing"], "[\"--with\", \"nothing\"]"),
+        (vec!["--without", "nothing"], "[\"--without\", \"nothing\"]"),
+    ] {
+        let on_the_command_line = fixture.error(&components, &[vec!["up"], words].concat());
+        assert_eq!(
+            default_options_error(&format!("default_options = {toml}\n")),
+            on_the_command_line
+        );
+    }
+}
+
+#[test]
+fn default_options_that_are_not_a_list_of_words_are_an_error() {
+    for config in ["default_options = \"--with mail\"\n", "default_options = [\"--timeout\", 5]\n"] {
+        let fixture = Fixture::with_config(config);
+        assert_eq!(
+            fixture.error(&[fixture.fake("web")], &["up"]),
+            format!(
+                "{}: the field \"default_options\" must be a list of command-line arguments, one \
+                 text for each word",
+                fixture.config_file().display()
+            )
+        );
+    }
+}
+
+#[test]
+fn stop_goes_on_when_the_default_options_are_rejected_and_then_reports_them() {
+    let fixture = Fixture::with_config("default_options = [\"--wait\"]\n");
+    let (calls, web) = (fixture.calls.clone(), fixture.fake("web"));
+    let web = web.hook("stop", move |_, _| {
+        calls.borrow_mut().push("stop web".to_string());
+        Ok(Data::Null)
+    });
+
+    let error = fixture.error(&[web], &["stop"]);
+
+    assert_eq!(fixture.calls(), ["stop web"]);
+    assert!(error.ends_with("--wait is an option for one run, and cannot be a default"), "{error}");
+}

@@ -108,8 +108,8 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
     };
     let defaults = match (&checked, &user.config_file) {
-        (Ok(_), Some(config_file)) => {
-            parse_defaults(&user.default_options, &specs).unwrap_or_else(|error| {
+        (Ok(components), Some(config_file)) => {
+            parse_defaults(&user.default_options, &specs, components).unwrap_or_else(|error| {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
                 user.error.get_or_insert(crate::userdir::in_file(config_file, error));
                 Layer::default()
@@ -253,10 +253,26 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
 }
 
 /// Reads the user's default options of `up` from `words`, the command-line
-/// words that the config file lists.
-fn parse_defaults(words: &[String], specs: &[&Spec]) -> Result<Layer, Error> {
+/// words that the config file lists, with the parser of the command line.
+/// Fails for an option that is not a saved option of `up`.
+fn parse_defaults(
+    words: &[String],
+    specs: &[&Spec],
+    components: &[Component],
+) -> Result<Layer, Error> {
     let args = [&["up".to_string()], words].concat();
-    let (_, _, options) = parse(&args, specs)?;
+    let (_, subcommand, options) = parse(&args, specs)?;
+    let one_run = [
+        ("--help", subcommand == Subcommand::Help),
+        ("--wait", options.wait),
+        ("--timeout", options.timeout.is_some()),
+    ];
+    if let Some((option, _)) = one_run.iter().find(|(_, given)| *given) {
+        return Err(Error::new(format!(
+            "{option} is an option for one run, and cannot be a default"
+        )));
+    }
+    options.check_names(components)?;
     Ok(options.layer)
 }
 
