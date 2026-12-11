@@ -238,8 +238,8 @@ fn a_path_pattern_can_start_with_the_home_and_hold_a_wildcard_within_one_segment
 fn a_project_with_neither_remotes_nor_paths_is_an_error_that_names_its_config_file() {
     for fields in ["", "remotes = []\npaths = []\n"] {
         let fixture = Fixture::new();
-        let config =
-            fixture.in_project("app", "config.toml", &format!("{fields}components = [\"web.lua\"]\n"));
+        let text = format!("{fields}components = [\"web.lua\"]\n");
+        let config = fixture.in_project("app", "config.toml", &text);
         fixture.in_project("app", "web.lua", &process("web", ""));
 
         assert_eq!(
@@ -252,7 +252,8 @@ fn a_project_with_neither_remotes_nor_paths_is_an_error_that_names_its_config_fi
             "with the fields {fields:?}"
         );
         // The project applies to no worktree, so none of its files load.
-        assert!(fixture.run_in(&fixture.root(), &["--help"]).0.ends_with("\nComponents:\n  none are loaded\n"));
+        let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
+        assert!(help.ends_with("\nComponents:\n  none are loaded\n"), "{help}");
     }
 }
 
@@ -327,4 +328,225 @@ fn a_path_pattern_that_is_neither_absolute_nor_starts_with_the_home_is_an_error(
             )
         );
     }
+}
+
+/// Lua source of the component `settings`, which adds the options
+/// `--edition` and `--token`.
+const SETTINGS: &str =
+    "return { name = 'settings', options = { { name = 'edition' }, { name = 'token' } } }\n";
+
+/// Lua source of the component `probe`, which has one port, and whose status
+/// hook asks the container program.
+const PROBE: &str = "return {\n\
+       name = 'probe',\n\
+       ports = { 'http' },\n\
+       status = function(context) return berth.container_status({ name = 'probe' }, context) end,\n\
+     }\n";
+
+/// Lua source of a port mapper that gives `port` to every port.
+fn mapper(port: u16) -> String {
+    format!("return {{ port = function() return {port} end }}\n")
+}
+
+/// Config fields that set the instance directory to `local/NAME`, the port
+/// mapper to the file `ports.lua`, and the container program to `program`.
+fn single_values(name: &str, program: &str) -> String {
+    format!(
+        "instance_dir = \"local/{name}\"\nport_mapper = \"ports.lua\"\ncontainer_program = \"{program}\"\n"
+    )
+}
+
+/// Runs `status`, and returns what the instance uses: the instance directory
+/// as a path from the root, the number of the probe's port, and the container
+/// program.
+fn used(fixture: &Fixture) -> (String, u64, String) {
+    let status = fixture.run(&["status", "--json"]).unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let instance_dir = Path::new(status["instance_dir"].as_str().unwrap());
+    let mut programs = fixture.containers.programs.borrow().clone();
+    programs.dedup();
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    (
+        instance_dir.strip_prefix(fixture.root()).unwrap().to_str().unwrap().to_string(),
+        status["ports"]["probe"]["http"]["port"].as_u64().unwrap(),
+        programs.remove(0),
+    )
+}
+
+/// Lua source of the component `name`, which starts the process `command`.
+fn started(name: &str, command: &str) -> String {
+    format!(
+        "return {{\n\
+           name = '{name}',\n\
+           start = function() berth.start_process('{name}', {{ '{command}' }}) end,\n\
+         }}\n"
+    )
+}
+
+/// Lua source of the component `web`, which starts the process `command`.
+fn web(command: &str) -> String {
+    started("web", command)
+}
+
+#[test]
+fn every_matching_project_applies_in_the_order_of_the_names_and_a_later_one_wins() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.home().join("work/other");
+    // The projects are written out of the order of their names. The last
+    // name is that of a project for another worktree.
+    for (number, name, root) in [
+        (2, "b-mine", fixture.root()),
+        (4, "d-other", elsewhere),
+        (1, "a-team", fixture.root()),
+        (3, "c-last", fixture.root()),
+    ] {
+        let more = if number == 1 { ", \"settings.lua\", \"probe.lua\"" } else { "" };
+        fixture.in_project(
+            name,
+            "config.toml",
+            &format!(
+                "paths = [{:?}]\n\
+                 components = [\"web.lua\", \"own.lua\"{more}]\n\
+                 default_options = [\"--edition\", \"{name}\", \"--token\", \"{name}\"]\n{}",
+                root.to_str().unwrap(),
+                single_values(name, name),
+            ),
+        );
+        fixture.in_project(name, "web.lua", &web(&format!("web-of-{name}")));
+        fixture.in_project(name, "own.lua", &process(name, ""));
+        fixture.in_project(name, "ports.lua", &mapper(4100 + number));
+    }
+    fixture.in_project("a-team", "settings.lua", SETTINGS);
+    fixture.in_project("a-team", "probe.lua", PROBE);
+
+    assert_eq!(
+        fixture.run(&["up"]).unwrap(),
+        "from the config file: --edition c-last\n\
+         from the config file: --token c-last\n\
+         a-team: started\n\
+         b-mine: started\n\
+         web: started\n\
+         c-last: started\n"
+    );
+
+    assert_eq!(
+        fixture.calls(),
+        [
+            "start a-team: a-team",
+            "start b-mine: b-mine",
+            "start web: web-of-c-last",
+            "start c-last: c-last"
+        ]
+    );
+    assert_eq!(used(&fixture), ("local/c-last".to_string(), 4103, "c-last".to_string()));
+}
+
+#[test]
+fn a_project_component_replaces_a_component_of_the_user_and_of_the_repository() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"web.lua\", \"api.lua\"]\n");
+    fixture.in_repository("web.lua", &web("web-of-the-repository"));
+    fixture.in_repository("api.lua", &process("api", ""));
+    fixture.in_user_directory("config.toml", "components = [\"web.lua\", \"proxy.lua\"]\n");
+    fixture.in_user_directory("web.lua", &web("web-of-the-user"));
+    fixture.in_user_directory("proxy.lua", &started("proxy", "proxy-of-the-user"));
+    fixture.project_here("app", "components = [\"mine.lua\"]\n");
+    fixture.in_project(
+        "app",
+        "mine.lua",
+        &format!(
+            "return {{ {}, {} }}\n",
+            started("proxy", "proxy-of-the-project").trim_start_matches("return").trim_end(),
+            web("web-of-the-project").trim_start_matches("return").trim_end(),
+        ),
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(
+        fixture.calls(),
+        ["start api: api", "start proxy: proxy-of-the-project", "start web: web-of-the-project"]
+    );
+}
+
+#[test]
+fn the_single_values_and_default_options_of_a_project_win_over_the_users_and_the_repositorys() {
+    let fixture = Fixture::new();
+    fixture.in_repository(
+        "berth.toml",
+        &format!(
+            "components = [\"settings.lua\", \"probe.lua\"]\n\
+             default_options = [\"--edition\", \"repository\", \"--token\", \"repository\"]\n{}",
+            single_values("repository", "podman")
+        ),
+    );
+    fixture.in_repository("settings.lua", SETTINGS);
+    fixture.in_repository("probe.lua", PROBE);
+    fixture.in_repository("ports.lua", &mapper(4100));
+    fixture.in_user_directory(
+        "config.toml",
+        &format!("default_options = [\"--edition\", \"user\"]\n{}", single_values("user", "nerdctl")),
+    );
+    fixture.in_user_directory("ports.lua", &mapper(4200));
+    fixture.project_here(
+        "app",
+        &format!(
+            "default_options = [\"--edition\", \"project\"]\n{}",
+            single_values("project", "docker-of-the-project")
+        ),
+    );
+    fixture.in_project("app", "ports.lua", &mapper(4300));
+
+    assert_eq!(
+        fixture.run(&["up"]).unwrap(),
+        "from the config file: --edition project\nfrom the config file: --token repository\n"
+    );
+
+    assert_eq!(
+        used(&fixture),
+        ("local/project".to_string(), 4300, "docker-of-the-project".to_string())
+    );
+}
+
+#[test]
+fn the_component_files_of_a_project_that_does_not_match_are_never_loaded() {
+    let fixture = Fixture::new();
+    fixture.project_here("app", "components = [\"web.lua\"]\n");
+    fixture.in_project("app", "web.lua", &process("web", ""));
+    let marker = fixture.home().join("loaded");
+    let touch = format!("io.open({:?}, 'w'):close()\n", marker.to_str().unwrap());
+    fixture.in_project(
+        "other",
+        "config.toml",
+        "paths = [\"~/work/other\"]\ncomponents = [\"broken.lua\"]\nport_mapper = \"ports.lua\"\n",
+    );
+    let broken = format!("{touch}error('a file of another project ran')\n");
+    fixture.in_project("other", "broken.lua", &broken);
+    fixture.in_project("other", "ports.lua", &broken);
+
+    for args in [&["up"][..], &["status"], &["--help"], &["stop"], &["down"]] {
+        fixture.run(args).unwrap_or_else(|error| panic!("berth {args:?}: {error}"));
+    }
+
+    assert_eq!(fixture.calls()[0], "start web: web");
+    assert!(!marker.exists());
+
+    // The same files do run in the worktree that the project names.
+    let other = fixture.home().join("work/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (_, result) = fixture.run_in(&other, &["up"]);
+    assert!(result.unwrap_err().to_string().ends_with("a file of another project ran"));
+    assert!(marker.exists());
+}
+
+#[test]
+fn an_entry_of_projects_without_a_config_file_is_not_a_project() {
+    let fixture = Fixture::new();
+    fixture.project_here("app", "components = [\"web.lua\"]\n");
+    fixture.in_project("app", "web.lua", &process("web", ""));
+    fixture.in_user_directory("projects/notes.txt", "not a project\n");
+    fixture.in_user_directory("projects/config.toml", "not = \"a project\"\n");
+    fixture.in_project("drafts", "web.lua", &process("web", ""));
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "web: started\n");
 }

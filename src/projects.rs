@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::layer::{self, Config, Unloaded};
@@ -13,26 +13,39 @@ const PROJECT_FILE: &str = "config.toml";
 
 /// The config files of the projects of the user directory `user_dir` that
 /// apply to the worktree at `root`, which is canonical, for the environment
-/// `env`.
+/// `env`, in the order of the projects' names. An entry of `projects` that
+/// is not a directory with a config file is not a project.
+///
+/// A project applies when one of its path patterns matches `root`. A project
+/// whose config file is broken applies to every worktree.
 pub(crate) fn select(
     user_dir: &Path,
     root: Option<&Path>,
     env: &BTreeMap<String, String>,
 ) -> Vec<Unloaded> {
-    let home = env.get("HOME").map(Path::new).filter(|home| home.is_absolute());
+    // The root is canonical, so the home must be too.
+    let home = env.get("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+    let home = home.map(|home| home.canonicalize().unwrap_or(home));
     let Ok(entries) = std::fs::read_dir(user_dir.join("projects")) else {
         return Vec::new();
     };
+    let mut config_files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path().join(PROJECT_FILE))
+        .filter(|file| !matches!(file.try_exists(), Ok(false)))
+        .collect();
+    config_files.sort();
     let mut selected = Vec::new();
-    for entry in entries.flatten() {
-        let mut unloaded = layer::read(&entry.path().join(PROJECT_FILE), true);
+    for config_file in config_files {
+        let mut unloaded = layer::read(&config_file, true);
         unloaded.config = unloaded.config.and_then(check);
         let applies = match &unloaded.config {
             Ok(config) => root.is_some_and(|root| {
-                config.paths.iter().any(|pattern| pattern_matches(pattern, home, root))
+                config.paths.iter().any(|pattern| pattern_matches(pattern, home.as_deref(), root))
             }),
-            // A project whose config file is broken is a layer in every
-            // worktree, so that the error is seen. It names no file.
+            // The error of a broken config file must be seen, and berth
+            // cannot tell which worktrees the project is for.
             Err(_) => true,
         };
         if applies {
@@ -51,8 +64,7 @@ fn check(config: Config) -> Result<Config, Error> {
         ));
     }
     for pattern in &config.paths {
-        let from_home = pattern.strip_prefix('~').is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        if !from_home && !pattern.starts_with('/') {
+        if from_home(pattern).is_none() && !pattern.starts_with('/') {
             return Err(Error::new(format!(
                 "the field \"paths\": the pattern \"{pattern}\" must be an absolute path, or a path \
                  from the home directory that starts with \"~/\""
@@ -62,18 +74,25 @@ fn check(config: Config) -> Result<Config, Error> {
     Ok(config)
 }
 
+/// The rest of the path pattern `pattern` after its leading `~`, when it has
+/// one that stands for the home directory.
+fn from_home(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether the path pattern `pattern` matches the path `root`, which is
 /// absolute. A leading `~` in the pattern stands for `home`, and a pattern
 /// with one never matches without a home. A `*` matches any run of
 /// characters within one segment of the path.
 fn pattern_matches(pattern: &str, home: Option<&Path>, root: &Path) -> bool {
-    let (home, rest) = match pattern.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => (home, rest),
-        Some(_) => return false,
+    let (start, rest) = match from_home(pattern) {
+        Some(rest) => (home, rest),
         None => (Some(Path::new("/")), pattern),
     };
-    let Some(home) = home else { return false };
-    let mut segments = segments_of(home).into_iter().map(|segment| (segment, false)).collect::<Vec<_>>();
+    let Some(start) = start else { return false };
+    // Each segment, with whether a `*` in it is a wildcard.
+    let mut segments: Vec<(&[u8], bool)> =
+        segments_of(start).into_iter().map(|segment| (segment, false)).collect();
     let wild = rest.split('/').filter(|segment| !segment.is_empty());
     segments.extend(wild.map(|segment| (segment.as_bytes(), true)));
     let names = segments_of(root);
