@@ -351,3 +351,136 @@ fn a_component_that_is_off_by_default_is_turned_on_with_the_with_option() {
     fixture.run(&components, &["up"]).unwrap();
     assert_eq!(fixture.calls(), ["start web"]);
 }
+
+/// An `on` predicate that is true when `--with NAME` is among the options.
+fn on_with(name: &'static str) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static {
+    move |_, options| {
+        let with = options["with"].as_array().unwrap();
+        Ok(json!(with.iter().any(|entry| entry["name"] == name)))
+    }
+}
+
+#[test]
+fn an_on_predicate_decides_from_the_options_in_place_of_the_default_and_the_with_option() {
+    let fixture = Fixture::new();
+    let components = [
+        // On by default, and its predicate says off.
+        fixture.fake("db").hook("on", on_with("postgres")),
+        // Off by default, and its predicate says on.
+        fixture.fake("cache").set("on_by_default", json!(false)).hook("on", |_, _| Ok(json!(true))),
+        // Named by --with, and its predicate says off.
+        fixture.fake("mail").hook("on", |_, _| Ok(json!(false))),
+        Description::named("postgres").set("on_by_default", json!(false)),
+    ];
+
+    fixture.run(&components, &["up", "--with", "mail"]).unwrap();
+    assert_eq!(fixture.calls(), ["start cache"]);
+
+    fixture.run(&components, &["up", "--with", "postgres:17"]).unwrap();
+    assert_eq!(fixture.calls(), ["start db", "start cache"]);
+}
+
+#[test]
+fn an_on_predicate_that_does_not_return_true_or_false_is_an_error() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("db").hook("on", |_, _| Ok(json!("yes")))];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+    assert!(error.contains("component db") && error.contains("\"on\""), "{error}");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn the_without_option_turns_any_component_off() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web").hook("configure", fixture.configure("web")),
+        fixture.fake("db").hook("on", |_, _| Ok(json!(true))),
+        fixture.fake("mail").set("on_by_default", json!(false)),
+    ];
+
+    let output = fixture.run(&components, &["up", "--without", "db", "--without=web"]).unwrap();
+    assert_eq!(output, "");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+
+    fixture.run(&components, &["up", "--without", "db"]).unwrap();
+    assert_eq!(fixture.calls(), ["configure web", "start web"]);
+    assert_eq!(fixture.argument("configure web")["options"], json!({"with": [], "without": ["db"]}));
+
+    // Of two options that name one component, the later one holds.
+    fixture.run(&components, &["up", "--with", "mail", "--without", "mail", "--without", "web", "--with", "web"]).unwrap();
+    assert_eq!(fixture.calls(), ["configure web", "start web", "start db"]);
+    assert_eq!(
+        fixture.argument("configure web")["options"],
+        json!({"with": [{"name": "web"}], "without": ["mail"]})
+    );
+
+    // The option acts on its own run only.
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["configure web", "start web", "start db"]);
+}
+
+#[test]
+fn a_with_or_without_name_that_matches_no_component_is_an_error_that_lists_the_valid_names() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web"), fixture.fake("mail").set("on_by_default", json!(false))];
+
+    for args in [["up", "--with", "male"], ["up", "--with", "male:3"], ["up", "--without", "male"]] {
+        let error = fixture.run(&components, &args).unwrap_err().to_string();
+        assert!(error.contains(args[1]) && error.contains("\"male\""), "{error}");
+        assert!(error.contains("web, mail"), "the valid names are missing: {error}");
+        assert!(!error.contains('\n'), "{error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
+}
+
+#[test]
+fn with_and_without_are_options_of_up_only() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web")];
+    for args in [["stop", "--without", "web"], ["status", "--with", "web"], ["--with", "web", "up"]] {
+        let error = fixture.run(&components, &args).unwrap_err().to_string();
+        assert!(error.contains("--with"), "{error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn a_name_in_after_or_before_whose_component_is_off_for_the_run_is_ignored() {
+    let fixture = Fixture::new();
+    // With all three on, the fields form a cycle.
+    let components = [
+        fixture.fake("web").set("after", json!(["db"])),
+        fixture.fake("db").set("after", json!(["proxy"])),
+        fixture.fake("proxy").set("after", json!(["web"])).set("on_by_default", json!(false)),
+    ];
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start db", "start web"]);
+
+    let error = fixture.run(&components, &["up", "--with", "proxy"]).unwrap_err().to_string();
+    assert!(error.contains("cycle"), "{error}");
+}
+
+#[test]
+fn stop_calls_the_stop_hook_of_every_component_then_kills_every_remaining_process() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web"),
+        // Off, and so never started.
+        fixture.fake("mail").set("on_by_default", json!(false)),
+        fixture.fake("db").hook("on", |_, _| Ok(json!(false))),
+        Description::named("tweak"),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web"]);
+
+    fixture.run(&components, &["stop"]).unwrap();
+    assert_eq!(fixture.calls(), ["stop db", "stop mail", "stop web", "kill every process"]);
+
+    // Already stopped.
+    fixture.run(&components, &["stop"]).unwrap();
+    assert_eq!(fixture.calls(), ["stop db", "stop mail", "stop web", "kill every process"]);
+}

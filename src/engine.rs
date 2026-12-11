@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::component::{Component, Data, Description, Hook};
+use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
 use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
@@ -99,6 +99,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 struct Options {
     /// Each name with its version, when the option gave one.
     with: Vec<(String, Option<String>)>,
+    without: Vec<String>,
 }
 
 impl Options {
@@ -114,7 +115,34 @@ impl Options {
             )));
         }
         self.with.retain(|(earlier, _)| earlier != name);
+        self.without.retain(|earlier| earlier != name);
         self.with.push((name.to_string(), version.map(str::to_string)));
+        Ok(())
+    }
+
+    /// Takes one value of `--without`: a name.
+    fn add_without(&mut self, name: &str) {
+        self.with.retain(|(earlier, _)| earlier != name);
+        self.without.retain(|earlier| earlier != name);
+        self.without.push(name.to_string());
+    }
+
+    /// Fails when an option names a component that is not in `components`.
+    fn check_names(&self, components: &[Component]) -> Result<(), Error> {
+        let with = self.with.iter().map(|(name, _)| ("--with", name));
+        let without = self.without.iter().map(|name| ("--without", name));
+        for (option, name) in with.chain(without) {
+            if !components.iter().any(|component| &component.name == name) {
+                return Err(Error::new(if components.is_empty() {
+                    format!("{option}: no component has the name \"{name}\": no components are defined")
+                } else {
+                    format!(
+                        "{option}: no component has the name \"{name}\" (the components are: {})",
+                        names_of(components)
+                    )
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -127,7 +155,7 @@ impl Options {
                 None => json!({ "name": name }),
             })
             .collect();
-        json!({ "with": with, "without": [] })
+        json!({ "with": with, "without": self.without })
     }
 }
 
@@ -149,6 +177,10 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
             Long("with") if subcommand == Some(Subcommand::Up) => {
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 options.add_with(&value.to_string_lossy())?;
+            }
+            Long("without") if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.add_without(&value.to_string_lossy());
             }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
@@ -229,8 +261,20 @@ impl Instance<'_> {
 
     /// Whether `component` is on for a run with `options`.
     fn is_on(&self, component: &Component, options: &Options) -> Result<bool, Error> {
-        let with = options.with.iter().any(|(name, _)| name == &component.name);
-        Ok(with || component.on_by_default)
+        if options.without.contains(&component.name) {
+            return Ok(false);
+        }
+        let Some(predicate) = &component.on else {
+            let with = options.with.iter().any(|(name, _)| name == &component.name);
+            return Ok(with || component.on_by_default);
+        };
+        match self.call(predicate, &options.to_data())? {
+            Data::Bool(on) => Ok(on),
+            other => Err(Error::new(format!(
+                "component {}: the \"on\" hook must return true or false, and it returned {other}",
+                component.name
+            ))),
+        }
     }
 
     /// The settings as they are before the first configure hook.
@@ -294,6 +338,7 @@ impl Instance<'_> {
         options: &Options,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
+        options.check_names(components)?;
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, options)? {
