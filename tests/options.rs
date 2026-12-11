@@ -344,9 +344,27 @@ fn an_option_for_one_run_is_not_saved() {
     assert_eq!(other.saved(), json!({"with": [], "without": [], "edition": "ee"}));
 
     // The next run is in the worktree it is given, with no options.
-    let output = fixture.run(&components, &["up"]).unwrap();
+    let output = fixture.run(&components, &["up", "--wait", "--timeout", "7"]).unwrap();
     assert_eq!(output, "");
     assert_eq!(fixture.saved(), json!({"with": [], "without": []}));
+}
+
+#[test]
+fn wait_and_timeout_act_on_their_own_run_only() {
+    let fixture = Fixture::new();
+    let ready = fixture.calls.clone();
+    let components = [fixture.fake("web").hook("ready", move |_, _| {
+        ready.borrow_mut().push("ready web".to_string());
+        Ok(json!(true))
+    })];
+
+    fixture.run(&components, &["up", "--wait", "--timeout", "7"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web", "ready web"]);
+
+    // A plain up does not wait, and reports no option from the last run.
+    let output = fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.calls(), ["start web"]);
+    assert_eq!(output, "web: started\n");
 }
 
 #[test]
@@ -478,6 +496,8 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
             "  stop    Stop every process of the instance, and keep its files",
             "  --with NAME[:VERSION]  Turn on the component NAME",
             "  --without NAME         Turn off the component NAME",
+            "  --wait                 Return only when every component is ready",
+            "  --timeout SECONDS      Fail when a component is not ready SECONDS after it",
             "  --root PATH  Act on the worktree at PATH, not the one that contains the",
             "  -h, --help   Print this help",
             "  --edition KIND             The edition to run (default: oss) [backend]",
@@ -494,13 +514,16 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
 }
 
 #[test]
-fn help_says_that_up_saves_its_options() {
+fn help_says_which_options_up_saves_and_which_components_are_loaded() {
     let fixture = Fixture::new();
 
     let help = fixture.run(&[], &["--help"]).unwrap();
 
-    assert!(help.contains("Options of up, which the instance saves for the next up:\n  --with"), "{help}");
-    assert!(!help.contains("for one run"), "{help}");
+    let saved = "Options of up, which the instance saves for the next up:\n  \
+                 --with NAME[:VERSION]  Turn on the component NAME\n  \
+                 --without NAME         Turn off the component NAME\n\n\
+                 Options of up, for one run:\n  --wait ";
+    assert!(help.contains(saved), "{help}");
     assert!(help.contains("Components:\n  none are loaded\n"), "{help}");
     assert!(!help.contains("Options that components add"), "{help}");
 }

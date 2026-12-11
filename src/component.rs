@@ -68,6 +68,10 @@ impl From<Hook> for Field {
 ///   never given; and `help`, one line for `--help`.
 /// - `configure`, a hook from the settings to the settings, changed.
 /// - `start`, a hook from a context to the component's state.
+/// - `ready`, a hook from a context to true or false: false means not yet,
+///   and an error means that the component can no longer become ready. A
+///   component without the hook is ready once it is started. Its context
+///   holds the state that `start` returned in this run, when `start` ran.
 /// - `status`, a hook from a context to a record whose `state` is `running`
 ///   or `stopped`.
 /// - `stop`, a hook from a context. Its result is ignored.
@@ -80,7 +84,7 @@ impl From<Hook> for Field {
 /// was given or has a default. A context is a record
 /// with `settings`, `state`, and, for `stop`, `down`.
 ///
-/// The fields `off_message`, `ports`, `restart_value`, `ready`, and `logs`
+/// The fields `off_message`, `ports`, `restart_value`, and `logs`
 /// are checked, and the engine does not act on them yet.
 #[derive(Clone, Default)]
 pub struct Description {
@@ -234,6 +238,7 @@ pub(crate) struct Component {
     pub options: Vec<Spec>,
     pub configure: Option<Hook>,
     pub start: Option<Hook>,
+    pub ready: Option<Hook>,
     pub status: Option<Hook>,
     pub stop: Option<Hook>,
 }
@@ -242,6 +247,12 @@ impl Component {
     /// True for a component with none of the start, stop, and status hooks.
     pub(crate) fn only_configures(&self) -> bool {
         self.start.is_none() && self.stop.is_none() && self.status.is_none()
+    }
+
+    /// True when this component's `after` field names `other`, or `other`'s
+    /// `before` field names this component.
+    pub(crate) fn comes_after(&self, other: &Component) -> bool {
+        self.after.contains(&other.name) || other.before.contains(&self.name)
     }
 
     pub(crate) fn check(description: &Description) -> Result<Component, Error> {
@@ -290,6 +301,7 @@ impl Component {
             on: description.hook_field("on"),
             configure: description.hook_field("configure"),
             start: description.hook_field("start"),
+            ready: description.hook_field("ready"),
             status: description.hook_field("status"),
             stop: description.hook_field("stop"),
         })
