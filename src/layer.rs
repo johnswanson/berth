@@ -40,10 +40,16 @@ impl Kind {
     }
 }
 
-/// What one layer gave.
-pub(crate) struct ConfigLayer {
+/// Which layer a layer is: its kind, and its config file.
+#[derive(Clone)]
+pub(crate) struct LayerId {
     pub kind: Kind,
     pub config_file: PathBuf,
+}
+
+/// What one layer gave.
+pub(crate) struct ConfigLayer {
+    pub id: LayerId,
     /// The listed component files that loaded, in the order of the list.
     pub files: Vec<File>,
     /// The default options of `up`, as the command-line words that the
@@ -71,8 +77,7 @@ pub(crate) struct File {
 
 /// A config file that was read, before the files that it names are loaded.
 pub(crate) struct Unloaded {
-    pub kind: Kind,
-    pub config_file: PathBuf,
+    pub id: LayerId,
     /// The file's record, or the failure to read the file at all. The
     /// message of the failure does not name the file.
     pub config: Result<Config, Error>,
@@ -215,7 +220,7 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
 /// that does not exist gives an empty record.
 pub(crate) fn read(config_file: &Path, kind: Kind) -> Unloaded {
     let config = read_config(config_file, matches!(kind, Kind::Project(_)));
-    Unloaded { kind, config_file: config_file.to_path_buf(), config }
+    Unloaded { id: LayerId { kind, config_file: config_file.to_path_buf() }, config }
 }
 
 impl Unloaded {
@@ -228,11 +233,11 @@ impl Unloaded {
     /// an option that an earlier component of the layer adds. No component of
     /// a broken file is returned.
     pub(crate) fn load(self) -> ConfigLayer {
-        let config_file = self.config_file;
+        let config_file = &self.id.config_file;
         let mut config = self.config.unwrap_or_else(|failure| {
             Config { fault: Some(failure), ..Config::default() }
         });
-        let mut error = config.fault.take().map(|fault| in_file(&config_file, fault));
+        let mut error = config.fault.take().map(|fault| in_file(config_file, fault));
         let dir = config_file.parent().unwrap_or(Path::new(""));
         let mut files: Vec<File> = Vec::new();
         for name in &config.components {
@@ -245,9 +250,8 @@ impl Unloaded {
             }
         }
         ConfigLayer {
-            kind: self.kind,
             port_mapper: config.port_mapper.map(|name| dir.join(name)),
-            config_file,
+            id: self.id,
             files,
             default_options: config.default_options,
             instance_dir: config.instance_dir,

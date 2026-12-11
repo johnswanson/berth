@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::component::Component;
-use crate::layer::{self, ConfigLayer, Kind, Unloaded, in_file};
+use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, in_file};
 use crate::mapper::UserMapper;
 use crate::options::Spec;
 use crate::projects::{self, Applies, Project};
@@ -28,7 +28,7 @@ pub(crate) struct Configuration {
     /// component when `error` is set.
     pub components: Vec<Component>,
     /// The layers that apply, from the least to the most personal.
-    pub layers: Vec<Applied>,
+    pub layers: Vec<LayerId>,
     /// Every project of the user directory, in the order of the names.
     pub projects: Vec<Project>,
     /// The default options of `up` of each layer that gives some, the least
@@ -48,12 +48,6 @@ pub(crate) struct Configuration {
     /// The first failure, when a file of a layer is broken. Its message
     /// names the file.
     pub error: Option<Error>,
-}
-
-/// A layer that applies to the worktree.
-pub(crate) struct Applied {
-    pub kind: Kind,
-    pub config_file: PathBuf,
 }
 
 /// Where a component comes from.
@@ -287,7 +281,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
     let replaced = |name: &str, below: Option<usize>| {
         defined.iter().any(|(other, index)| other == name && *index > below)
     };
-    let kinds: Vec<Kind> = layers.iter().map(|layer| layer.kind.clone()).collect();
+    let kinds: Vec<Kind> = layers.iter().map(|layer| layer.id.kind.clone()).collect();
     // What the component `name` of the layer `index` replaces.
     let replaces = |name: &str, index: usize| -> Vec<Replaced> {
         let below = defined.iter().filter(|(other, at)| other == name && *at < Some(index));
@@ -302,9 +296,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
         built_in.into_iter().partition(|component| !replaced(&component.name, None));
     let mut mapper_file = None;
     for (index, layer) in layers.into_iter().enumerate() {
-        configuration
-            .layers
-            .push(Applied { kind: layer.kind.clone(), config_file: layer.config_file.clone() });
+        configuration.layers.push(layer.id.clone());
         if let Some(failure) = layer.error {
             error.get_or_insert(failure);
         }
@@ -319,7 +311,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
                 .partition(|component| !replaced(&component.name, Some(index)));
             dropped.extend(replaced_here);
             placed.extend(components.into_iter().map(|component| {
-                let (kind, path) = (layer.kind.clone(), file.path.clone());
+                let (kind, path) = (layer.id.kind.clone(), file.path.clone());
                 let origin = Origin::File { kind, path, replaces: replaces(&component.name, index) };
                 Component { origin, ..component }
             }));
@@ -327,7 +319,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
         if !layer.default_options.is_empty() {
             configuration
                 .default_options
-                .push(Defaults { config_file: layer.config_file, words: layer.default_options });
+                .push(Defaults { config_file: layer.id.config_file, words: layer.default_options });
         }
         configuration.instance_dir = layer.instance_dir.or(configuration.instance_dir);
         configuration.container_program = layer.container_program.or(configuration.container_program);

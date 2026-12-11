@@ -13,8 +13,8 @@ use crate::component::{Component, Data, Description, Hook, RunState, no_such_com
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
-use crate::layer::in_file;
-use crate::layers::{self, Applied, Configuration};
+use crate::layer::{LayerId, in_file};
+use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
 use crate::options::{Layer, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
@@ -513,7 +513,7 @@ struct Instance<'a> {
     container_program: String,
     /// The configuration layers that apply, from the least to the most
     /// personal.
-    layers: &'a [Applied],
+    layers: &'a [LayerId],
 }
 
 impl Instance<'_> {
