@@ -338,3 +338,49 @@ fn up_writes_a_file_that_a_shell_sources_to_get_both_environments_and_only_the_o
     assert_eq!(sourced(&file), map(&[("PORT", "3001")]));
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+/// Every file under `dir`, with its content.
+fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            let content = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            files.push((path, content));
+        }
+    }
+    files
+}
+
+#[test]
+fn a_secret_is_in_no_saved_file_but_the_environment_file() {
+    let fixture = Fixture::new();
+    let components = [
+        settings_with_a_secret().set("options", json!([{ "name": "label" }])),
+        // Its state holds the secret, alone and inside a longer text.
+        Description::named("leaky").set("after", json!(["settings"])).hook("start", |_, context| {
+            let token = context["settings"]["secret_env"]["TOKEN"].as_str().unwrap();
+            Ok(json!({ "token": token, "url": format!("http://localhost/?token={token}&x=1") }))
+        }),
+    ];
+
+    fixture.run(&components, &["up", "--label", &format!("label-{SECRET}")]).unwrap();
+
+    let files = files_under(&fixture.instance_dir());
+    let names: Vec<&str> =
+        files.iter().map(|(path, _)| path.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(names.len(), 3, "the saved files are {names:?}");
+    for (path, content) in &files {
+        let is_environment_file = path == &fixture.instance_dir().join("env");
+        assert_eq!(content.contains(SECRET), is_environment_file, "{}", path.display());
+    }
+    let state: Data =
+        serde_json::from_str(&std::fs::read_to_string(fixture.instance_dir().join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["components"]["leaky"],
+        json!({ "token": "[secret TOKEN]", "url": "http://localhost/?token=[secret TOKEN]&x=1" })
+    );
+}

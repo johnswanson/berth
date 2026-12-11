@@ -85,6 +85,53 @@ impl Environment {
         };
         write().map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
+
+    /// Writes `data` to `file` as a saved file of the instance, with each
+    /// secret redacted. Every file that berth saves is written here, apart
+    /// from the environment file.
+    pub(crate) fn save(&self, file: &Path, data: &Data) -> Result<(), Error> {
+        std::fs::write(file, format!("{:#}\n", self.redact_data(data)))
+            .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
+    }
+
+    /// `text` with each occurrence of the value of a secret replaced by
+    /// `[secret NAME]`, where `NAME` is the secret's variable. A secret whose
+    /// value is empty is not replaced.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        // The longest value first, so that a secret that holds another is
+        // replaced whole.
+        let mut secrets: Vec<(&String, &String)> =
+            self.secret_env.iter().filter(|(_, value)| !value.is_empty()).collect();
+        secrets.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        let mut redacted = String::new();
+        let mut rest = text;
+        while let Some(character) = rest.chars().next() {
+            match secrets.iter().find(|(_, value)| rest.starts_with(value.as_str())) {
+                Some((name, value)) => {
+                    redacted.push_str(&format!("[secret {name}]"));
+                    rest = &rest[value.len()..];
+                }
+                None => {
+                    redacted.push(character);
+                    rest = &rest[character.len_utf8()..];
+                }
+            }
+        }
+        redacted
+    }
+
+    /// `data` with every text in it, the names of fields included, redacted
+    /// as [`Environment::redact`] does.
+    pub(crate) fn redact_data(&self, data: &Data) -> Data {
+        match data {
+            Data::String(text) => Data::String(self.redact(text)),
+            Data::Array(items) => items.iter().map(|item| self.redact_data(item)).collect(),
+            Data::Object(record) => Data::Object(
+                record.iter().map(|(name, value)| (self.redact(name), self.redact_data(value))).collect(),
+            ),
+            other => other.clone(),
+        }
+    }
 }
 
 /// The variables in the field `field` of `settings`.

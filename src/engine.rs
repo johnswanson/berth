@@ -319,6 +319,12 @@ impl Instance<'_> {
         self.environment.borrow().write_file(&self.dir.join("env"))
     }
 
+    /// Writes `data` to `file`, a saved file of the instance, with the
+    /// secrets of the run redacted. Every saved file is written here.
+    fn save(&self, file: &Path, data: &Data) -> Result<(), Error> {
+        self.environment.borrow().save(file, data)
+    }
+
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
         hook.call(&Helpers { instance: self }, argument)
     }
@@ -433,7 +439,7 @@ impl Instance<'_> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
-        saved.save(&options_file)?;
+        self.save(&options_file, &saved.to_data())?;
         self.write_environment_file()?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
@@ -460,9 +466,7 @@ impl Instance<'_> {
         );
 
         let state = json!({ "components": started });
-        let state_file = self.state_file();
-        std::fs::write(&state_file, format!("{state:#}\n"))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
+        self.save(&self.state_file(), &state)?;
         outcome?;
 
         if options.wait {
