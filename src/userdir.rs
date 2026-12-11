@@ -1,11 +1,13 @@
 //! The user directory: `berth` under the user's configuration home. Its
 //! config file lists the component files to load and the default options of
-//! `up`, and says where in a worktree the instance directory is.
+//! `up`, says where in a worktree the instance directory is, and names the
+//! port mapper file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::component::{Component, Description};
+use crate::mapper::UserMapper;
 use crate::{Error, lua};
 
 /// The name of the config file within the user directory.
@@ -21,6 +23,9 @@ pub(crate) struct UserDirectory {
     /// The instance directory, as a path from the root of the worktree, when
     /// the config file gives one.
     pub instance_dir: Option<PathBuf>,
+    /// The port mapper of the file that the config file names, when that
+    /// file loaded and passed its check.
+    pub mapper: Option<UserMapper>,
     /// The config file, when there is a user directory.
     pub config_file: Option<PathBuf>,
     /// The first failure, when the config file or a listed file is broken.
@@ -48,6 +53,8 @@ struct Config {
     default_options: Vec<String>,
     /// The instance directory, as a path from the root of the worktree.
     instance_dir: Option<PathBuf>,
+    /// The port mapper file, as a path from the user directory.
+    port_mapper: Option<String>,
 }
 
 /// Reads `value` as a list of texts.
@@ -110,9 +117,15 @@ fn read_config(path: &Path) -> Result<Config, Error> {
                     ))
                 })?);
             }
+            "port_mapper" => {
+                config.port_mapper = Some(value.as_str().map(str::to_string).ok_or_else(|| {
+                    Error::new("the field \"port_mapper\" must be the name of one file")
+                })?);
+            }
             _ => {
                 return Err(Error::new(format!(
-                    "unknown field \"{field}\" (the fields are: components, default_options, instance_dir)"
+                    "unknown field \"{field}\" (the fields are: components, default_options, \
+                     instance_dir, port_mapper)"
                 )));
             }
         }
@@ -139,6 +152,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
         components: Vec::new(),
         default_options: Vec::new(),
         instance_dir: None,
+        mapper: None,
         config_file: None,
         error: None,
     };
@@ -174,6 +188,15 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     while let Some((index, error)) = unknown_name(&existing, &loaded) {
         let file = loaded.remove(index).file;
         directory.error.get_or_insert(in_file(&file, error));
+    }
+    if let Some(name) = &config.port_mapper {
+        let file = dir.join(name);
+        match UserMapper::load(&file) {
+            Ok(mapper) => directory.mapper = Some(mapper),
+            Err(error) => {
+                directory.error.get_or_insert(in_file(&file, error));
+            }
+        }
     }
     directory.components = loaded.into_iter().flat_map(|file| file.descriptions).collect();
     directory

@@ -11,9 +11,10 @@ use serde_json::json;
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
+use crate::mapper::UserMapper;
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
-use crate::ports::{self, Declared, DefaultMapper, Ports, View};
+use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
 use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
@@ -117,8 +118,9 @@ pub fn run_with_ports(
     let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
+    let mapper = user.mapper.take();
     let specs: Vec<&Spec> = match &checked {
-        Ok(components) => components.iter().flat_map(|component| &component.options).collect(),
+        Ok(components) => specs_of(components, mapper.as_ref()),
         Err(_) => Vec::new(),
     };
     let (root_option, subcommand, options) = match parse(invocation.args, &specs) {
@@ -175,6 +177,7 @@ pub fn run_with_ports(
         containment: invocation.containment,
         clock,
         port_is_free,
+        mapper: mapper.as_ref(),
         ports: RefCell::default(),
     };
     let result = match subcommand {
@@ -395,6 +398,35 @@ impl Helpers<'_> {
     }
 }
 
+/// The option specifications of `components`, and then those of `mapper`.
+fn specs_of<'a>(components: &'a [Component], mapper: Option<&'a UserMapper>) -> Vec<&'a Spec> {
+    let of_components = components.iter().flat_map(|component| &component.options);
+    of_components.chain(mapper.into_iter().flat_map(|mapper| &mapper.options)).collect()
+}
+
+/// The user's port mapper, as the assignment of ports asks it.
+struct AsMapper<'a> {
+    instance: &'a Instance<'a>,
+    mapper: &'a UserMapper,
+}
+
+impl Mapper for AsMapper<'_> {
+    fn source(&self) -> String {
+        self.mapper.source()
+    }
+
+    fn name(&self) -> String {
+        self.mapper.name()
+    }
+
+    fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
+        let Question { settings, component, label, .. } = question;
+        let asked = json!({ "settings": settings, "component": component, "label": label });
+        let answer = self.instance.call(&self.mapper.port, &asked)?;
+        self.mapper.answer(&answer, component, label)
+    }
+}
+
 /// Every component, in order. Never fails for a cycle, so that `stop` and
 /// `status` work on components that `up` refuses.
 fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
@@ -452,6 +484,8 @@ struct Instance<'a> {
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
     port_is_free: &'a dyn Fn(u16) -> bool,
+    /// The user's port mapper, when the config file names one.
+    mapper: Option<&'a UserMapper>,
     /// What the port lookups of the hooks read.
     ports: RefCell<View>,
 }
@@ -484,7 +518,9 @@ impl Instance<'_> {
             .map(|component| Declared { component: &component.name, labels: &component.ports })
             .collect();
         let default = DefaultMapper { is_free: self.port_is_free };
-        let ports = ports::assign(&declared, &saved, None, &default, settings)?;
+        let user = self.mapper.map(|mapper| AsMapper { instance: self, mapper });
+        let user = user.as_ref().map(|user| user as &dyn Mapper);
+        let ports = ports::assign(&declared, &saved, user, &default, settings)?;
         let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
         *self.ports.borrow_mut() = View::of_run(ports, &names, &declared);
         Ok(())
@@ -737,8 +773,7 @@ impl Instance<'_> {
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let specs: Vec<&Spec> =
-            components.iter().flat_map(|component| &component.options).collect();
+        let specs = specs_of(components, self.mapper);
         let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
         let settings = self.settings_of_run(resolved.to_data());
@@ -866,8 +901,7 @@ impl Instance<'_> {
         }
         self.read_saved_ports();
         let saved = Layer::load(&self.options_file())?;
-        let specs: Vec<&Spec> =
-            components.iter().flat_map(|component| &component.options).collect();
+        let specs = specs_of(components, self.mapper);
         let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let on = self.on(components, &resolved)?;
         if !on.iter().any(|on| on.name == name) {

@@ -135,6 +135,9 @@ pub(crate) trait Mapper {
     /// chose.
     fn source(&self) -> String;
 
+    /// What an error message calls this mapper.
+    fn name(&self) -> String;
+
     /// The number for the port, or `None` for "no opinion".
     fn port(&self, question: &Question) -> Result<Option<u16>, Error>;
 }
@@ -151,6 +154,10 @@ pub(crate) struct DefaultMapper<'a> {
 impl Mapper for DefaultMapper<'_> {
     fn source(&self) -> String {
         ASSIGNED.to_string()
+    }
+
+    fn name(&self) -> String {
+        "the default port mapper".to_string()
     }
 
     fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
@@ -467,6 +474,9 @@ mod tests {
     impl Mapper for Fixed {
         fn source(&self) -> String {
             "mapper".to_string()
+        }
+        fn name(&self) -> String {
+            "the port mapper".to_string()
         }
         fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
             let found = self.0.iter().find(|(component, label, _)| {

@@ -174,11 +174,34 @@ impl Description {
         Component::check(self).map(|_| ())
     }
 
-    fn get(&self, field: &str) -> Option<&Field> {
+    /// Checks the name and the kind of every field against `table`, which
+    /// holds every field that the description may have. `owner` says whose
+    /// description this is, for the message.
+    pub(crate) fn check_fields(&self, owner: &str, table: &[(&str, Kind)]) -> Result<(), Error> {
+        for (field, value) in &self.fields {
+            let Some((_, kind)) = table.iter().find(|(known, _)| known == field) else {
+                let known: Vec<&str> = table.iter().map(|(known, _)| *known).collect();
+                return Err(Error::new(format!(
+                    "{owner}: unknown field \"{field}\" (the fields are: {})",
+                    known.join(", ")
+                )));
+            };
+            if !kind.admits(value) {
+                return Err(Error::new(format!(
+                    "{owner}: the field \"{field}\" must be {}, and it is {}",
+                    kind.noun(),
+                    noun(value)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, field: &str) -> Option<&Field> {
         self.fields.iter().find(|(name, _)| name == field).map(|(_, value)| value)
     }
 
-    fn hook_field(&self, field: &str) -> Option<Hook> {
+    pub(crate) fn hook_field(&self, field: &str) -> Option<Hook> {
         match self.get(field) {
             Some(Field::Hook(hook)) => Some(hook.clone()),
             _ => None,
@@ -197,7 +220,7 @@ impl Description {
 
 /// What the value of a field must be.
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     /// A list of texts. `of` says what the texts are, in the plural.
     List { of: &'static str },
@@ -307,24 +330,9 @@ impl Component {
             }
             None => return Err(Error::new("a component has no \"name\" field")),
         };
-        for (field, value) in &description.fields {
-            let Some((_, kind)) = FIELDS.iter().find(|(known, _)| known == field) else {
-                let known: Vec<&str> = FIELDS.iter().map(|(known, _)| *known).collect();
-                return Err(Error::new(format!(
-                    "component {name}: unknown field \"{field}\" (the fields are: {})",
-                    known.join(", ")
-                )));
-            };
-            if !kind.admits(value) {
-                return Err(Error::new(format!(
-                    "component {name}: the field \"{field}\" must be {}, and it is {}",
-                    kind.noun(),
-                    noun(value)
-                )));
-            }
-        }
+        description.check_fields(&format!("component {name}"), FIELDS)?;
         let options = match description.get("options") {
-            Some(Field::Data(field)) => Spec::list(&name, field)?,
+            Some(Field::Data(field)) => Spec::list(&format!("component {name}"), field)?,
             _ => Vec::new(),
         };
         let ports = description.names_field("ports");
