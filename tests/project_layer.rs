@@ -612,3 +612,73 @@ fn a_project_whose_remotes_entry_names_a_remote_of_the_repository_applies() {
 
     assert_eq!(fixture.calls(), ["start web: web"]);
 }
+
+#[test]
+fn a_project_whose_remotes_entry_names_no_remote_of_the_repository_does_not_apply() {
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    fixture.project_of_remote("other", "https://example.com/team/other");
+    fixture.project_of_remote("longer", "https://example.com/team/app/sub");
+    fixture.project_of_remote("shorter", "https://example.com/team");
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), [] as [&str; 0]);
+}
+
+#[test]
+fn a_remote_project_applies_in_a_linked_worktree_of_the_repository() {
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    git(&fixture.root(), &["commit", "--quiet", "--allow-empty", "--message", "first"]);
+    let linked = fixture.home().join("work/linked");
+    git(&fixture.root(), &["worktree", "add", "--quiet", linked.to_str().unwrap()]);
+    assert!(linked.join(".git").is_file(), "the worktree is not a linked one");
+    fixture.project_of_remote("app", "https://example.com/team/app");
+
+    let (out, result) = fixture.run_in(&linked, &["up"]);
+
+    result.unwrap();
+    assert_eq!(out, "web: started\n");
+    assert_eq!(fixture.calls(), ["start web: web"]);
+}
+
+#[test]
+fn any_remote_of_the_repository_counts_and_not_only_origin() {
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/ada/app"]);
+    git(&fixture.root(), &["remote", "add", "upstream", "https://example.com/team/app"]);
+    git(&fixture.root(), &["remote", "add", "mirror.of.team", "https://mirror.example.com/app"]);
+
+    for url in ["https://example.com/team/app", "https://mirror.example.com/app"] {
+        fixture.project_of_remote("app", url);
+        fixture.run(&["up"]).unwrap();
+        assert_eq!(fixture.calls(), ["start web: web"], "the remote {url}");
+        fixture.run(&["down"]).unwrap();
+        fixture.containment.calls.borrow_mut().clear();
+    }
+}
+
+#[test]
+fn a_remote_matches_however_its_url_is_written() {
+    for (remote, entry) in [
+        ("git@github.com:example/app.git", "https://github.com/example/app"),
+        ("https://github.com/example/app", "git@github.com:example/app.git"),
+        ("ssh://git@GitHub.com:22/example/app.git/", "https://github.com/example/app"),
+        ("https://github.com/example/app", "  ssh://ada@GITHUB.COM:2222/example/app/ "),
+    ] {
+        let fixture = Fixture::in_git_repository();
+        git(&fixture.root(), &["remote", "add", "origin", remote]);
+        fixture.project_of_remote("app", entry);
+
+        fixture.run(&["up"]).unwrap();
+
+        assert_eq!(fixture.calls(), ["start web: web"], "the remote {remote}, the entry {entry}");
+    }
+    // The case of the path matters.
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://github.com/example/app"]);
+    fixture.project_of_remote("app", "https://github.com/Example/app");
+    fixture.run(&["up"]).unwrap();
+    assert_eq!(fixture.calls(), [] as [&str; 0]);
+}

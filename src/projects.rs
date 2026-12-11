@@ -18,7 +18,8 @@ const PROJECT_FILE: &str = "config.toml";
 /// is not a directory with a config file is not a project.
 ///
 /// A project applies when one of its path patterns matches `root`, or when
-/// one of its remotes is a remote of the git repository that holds `root`. A
+/// one of its remotes is a remote of the git repository that holds `root`,
+/// by the normal forms of the two URLs. A
 /// project whose config file is broken applies to every worktree.
 ///
 /// git is run, with `env`, only when a project names a remote.
@@ -40,7 +41,8 @@ pub(crate) fn select(
         .filter(|file| !matches!(file.try_exists(), Ok(false)))
         .collect();
     config_files.sort();
-    // The remotes of the repository, once a project has asked for them.
+    // The normal forms of the URLs of the repository's remotes, once a
+    // project has asked for them.
     let mut remotes: Option<Vec<String>> = None;
     let mut selected = Vec::new();
     for config_file in config_files {
@@ -50,8 +52,12 @@ pub(crate) fn select(
             Ok(config) => root.is_some_and(|root| {
                 config.paths.iter().any(|pattern| pattern_matches(pattern, home.as_deref(), root))
                     || (!config.remotes.is_empty() && {
-                        let remotes = remotes.get_or_insert_with(|| remotes::urls(root, env));
-                        config.remotes.iter().any(|url| remotes.contains(url))
+                        let remotes = remotes.get_or_insert_with(|| {
+                            let urls = remotes::urls(root, env);
+                            urls.iter().filter_map(|url| remotes::normalize(url)).collect()
+                        });
+                        let mut named = config.remotes.iter().filter_map(|url| remotes::normalize(url));
+                        named.any(|url| remotes.contains(&url))
                     })
             }),
             // The error of a broken config file must be seen, and berth
