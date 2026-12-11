@@ -195,3 +195,317 @@ fn up_starts_the_component_of_a_repository_that_has_only_a_berth_toml_and_a_comp
 
     assert_eq!(fixture.calls(), ["start web: web"]);
 }
+
+#[test]
+fn a_file_that_berth_toml_names_is_relative_to_berth_toml() {
+    let fixture = Fixture::new();
+    fixture.in_repository(
+        "berth.toml",
+        "components = [\"dev/web.lua\"]\nport_mapper = \"dev/ports.lua\"\n",
+    );
+    fixture.in_repository("dev/web.lua", &process("web", "ports = { 'http' },"));
+    fixture.in_repository("dev/ports.lua", "return { port = function() return 4100 end }\n");
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start web: web"]);
+    assert_eq!(fixture.saved("ports.json")["web"]["http"]["port"], 4100);
+}
+
+#[test]
+fn an_unknown_field_of_berth_toml_is_an_error_that_names_the_file_and_the_field() {
+    let fixture = Fixture::new();
+    let config = fixture.in_repository("berth.toml", "componets = [\"web.lua\"]\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: unknown field \"componets\" (the fields are: components, container_program, \
+             default_options, instance_dir, port_mapper)",
+            config.display()
+        )
+    );
+}
+
+#[test]
+fn berth_reads_the_berth_toml_of_the_root_that_the_command_line_names() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"here.lua\"]\n");
+    fixture.in_repository("here.lua", &process("here", ""));
+    let other = tempfile::tempdir().unwrap();
+    write(&other.path().join("berth.toml"), "components = [\"there.lua\"]\n");
+    write(&other.path().join("there.lua"), &process("there", ""));
+    let other_root = other.path().to_str().unwrap();
+
+    let (out, result) = fixture.run_in(Some(fixture.root()), &["--root", other_root, "up"]);
+    assert_eq!((out.as_str(), result.map_err(|e| e.to_string())), ("there: started\n", Ok(())));
+    assert_eq!(fixture.calls(), ["start there: there"]);
+
+    let (out, result) = fixture.run_in(None, &["--root", other_root, "--help"]);
+    assert!(out.ends_with("\nComponents:\n  there\n"), "{out}");
+    result.unwrap();
+}
+
+#[test]
+fn the_components_of_the_repository_and_of_the_user_load_together_and_order_among_each_other() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"proxy.lua\", \"backend.lua\"]\n");
+    fixture.in_repository("proxy.lua", &process("proxy", "after = { 'traefik' },"));
+    fixture.in_repository("backend.lua", &process("backend", ""));
+    fixture.in_user_directory("config.toml", "components = [\"edition.lua\", \"traefik.lua\"]\n");
+    fixture.in_user_directory("edition.lua", &process("edition", "before = { 'backend' },"));
+    fixture.in_user_directory("traefik.lua", &process("traefik", "after = { 'backend' },"));
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(
+        fixture.calls(),
+        [
+            "start edition: edition",
+            "start backend: backend",
+            "start traefik: traefik",
+            "start proxy: proxy"
+        ]
+    );
+}
+
+#[test]
+fn a_component_of_the_user_replaces_the_component_of_the_repository_that_has_its_name() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"web.lua\", \"api.lua\"]\n");
+    fixture.in_repository("web.lua", &process("web", "options = { { name = 'mode' } },"));
+    fixture.in_repository("api.lua", &process("api", ""));
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    // The user's file can add the option of the component that it replaces.
+    fixture.in_user_directory(
+        "mine.lua",
+        "return {\n\
+           { name = 'web', start = function() berth.start_process('web', { 'my-web' }) end },\n\
+           { name = 'tools', options = { { name = 'mode' } } },\n\
+         }\n",
+    );
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\nweb: started\n");
+
+    assert_eq!(fixture.calls(), ["start api: api", "start web: my-web"]);
+    let help = fixture.run(&["--help"]).unwrap();
+    assert!(help.ends_with("\nComponents:\n  api\n  web\n  tools\n"), "{help}");
+}
+
+#[test]
+fn two_components_of_one_name_in_the_repository_are_an_error_that_names_the_second_file() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"one.lua\", \"two.lua\"]\n");
+    let one = fixture.in_repository("one.lua", "return { name = 'web' }\n");
+    let two = fixture.in_repository("two.lua", "return { name = 'web' }\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: the component \"web\" has the same name as a component of {}",
+            two.display(),
+            one.display()
+        )
+    );
+}
+
+/// Lua source of the component `settings`, which adds the options
+/// `--edition` and `--token`, and of the component `extra`, which is off by
+/// default.
+const WITH_OPTIONS: &str = "return {\n\
+       { name = 'settings', options = { { name = 'edition' }, { name = 'token' } } },\n\
+       { name = 'extra', on_by_default = false },\n\
+     }\n";
+
+#[test]
+fn default_options_stack_and_the_users_value_for_an_option_wins() {
+    let fixture = Fixture::new();
+    fixture.in_repository(
+        "berth.toml",
+        "components = [\"settings.lua\"]\n\
+         default_options = [\"--edition\", \"ee\", \"--token\", \"pro\", \"--with\", \"extra\"]\n",
+    );
+    fixture.in_repository("settings.lua", WITH_OPTIONS);
+    fixture.in_user_directory(
+        "config.toml",
+        "default_options = [\"--edition\", \"oss\", \"--without\", \"extra\"]\n",
+    );
+
+    assert_eq!(
+        fixture.run(&["up"]).unwrap(),
+        "from the config file: --without extra\n\
+         from the config file: --edition oss\n\
+         from the config file: --token pro\n"
+    );
+
+    // What the instance saved wins over the defaults of both layers.
+    fixture.run(&["up", "--edition", "next", "--token", "none"]).unwrap();
+    assert_eq!(
+        fixture.run(&["up"]).unwrap(),
+        "from the config file: --without extra\n\
+         from the last up: --edition next\n\
+         from the last up: --token none\n"
+    );
+}
+
+#[test]
+fn a_default_option_that_no_component_in_effect_declares_is_an_error_that_names_its_file() {
+    let fixture = Fixture::new();
+    let config = fixture.in_repository(
+        "berth.toml",
+        "components = [\"settings.lua\"]\ndefault_options = [\"--edition\", \"ee\"]\n",
+    );
+    fixture.in_repository("settings.lua", WITH_OPTIONS);
+    fixture.run(&["up"]).unwrap();
+
+    // The user's component replaces the one that declares the option.
+    fixture.in_user_directory("config.toml", "components = [\"settings.lua\"]\n");
+    fixture.in_user_directory("settings.lua", "return { name = 'settings' }\n");
+
+    let error = fixture.error(&["up"]);
+    let start = format!("{}: the field \"default_options\": ", config.display());
+    assert!(error.starts_with(&start) && error.contains("--edition"), "{error}");
+}
+
+/// Lua source of the component `probe`, which has one port, and whose status
+/// hook asks the container program.
+const PROBE: &str = "return {\n\
+       name = 'probe',\n\
+       ports = { 'http' },\n\
+       status = function(context) return berth.container_status({ name = 'probe' }, context) end,\n\
+     }\n";
+
+/// Lua source of a port mapper that gives `port` to every port.
+fn mapper(port: u16) -> String {
+    format!("return {{ port = function() return {port} end }}\n")
+}
+
+/// Runs `up` and `status`, and returns what the run used: the instance
+/// directory as a path from the root, the number of the probe's port, and
+/// the container program.
+fn used(fixture: &Fixture) -> (String, u64, String) {
+    fixture.run(&["up"]).unwrap();
+    let status = fixture.run(&["status", "--json"]).unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let root = fixture.root().canonicalize().unwrap();
+    let instance_dir = Path::new(status["instance_dir"].as_str().unwrap());
+    let mut programs = fixture.containers.programs.borrow().clone();
+    programs.dedup();
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    (
+        instance_dir.strip_prefix(&root).unwrap().to_str().unwrap().to_string(),
+        status["ports"]["probe"]["http"]["port"].as_u64().unwrap(),
+        programs.remove(0),
+    )
+}
+
+/// A fixture whose repository sets the instance directory, the port mapper,
+/// and the container program.
+fn with_single_values_in_the_repository() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.in_repository(
+        "berth.toml",
+        "components = [\"probe.lua\"]\n\
+         instance_dir = \"local/repository\"\n\
+         port_mapper = \"ports.lua\"\n\
+         container_program = \"podman\"\n",
+    );
+    fixture.in_repository("probe.lua", PROBE);
+    fixture.in_repository("ports.lua", &mapper(4100));
+    fixture
+}
+
+#[test]
+fn the_instance_directory_the_mapper_and_the_container_program_come_from_the_repository() {
+    let fixture = with_single_values_in_the_repository();
+    // A user directory that sets none of the three.
+    fixture.in_user_directory("config.toml", "components = []\n");
+
+    assert_eq!(used(&fixture), ("local/repository".to_string(), 4100, "podman".to_string()));
+}
+
+#[test]
+fn the_users_instance_directory_mapper_and_container_program_win_over_the_repositorys() {
+    let fixture = with_single_values_in_the_repository();
+    fixture.in_user_directory(
+        "config.toml",
+        "instance_dir = \"local/mine\"\nport_mapper = \"ports.lua\"\ncontainer_program = \"nerdctl\"\n",
+    );
+    fixture.in_user_directory("ports.lua", &mapper(4200));
+
+    assert_eq!(used(&fixture), ("local/mine".to_string(), 4200, "nerdctl".to_string()));
+    assert!(!fixture.root().join("local/repository").exists());
+}
+
+/// What each command does in `fixture`, whose repository has a broken file:
+/// `error` is the error that names the file, and `components` is what
+/// `--help` lists.
+fn check_the_rules_for_a_broken_file(fixture: &Fixture, error: &str, components: &str) {
+    for args in [&["up"][..], &["status"], &["logs", "good"], &["restart", "good"]] {
+        let (out, result) = fixture.run_in(Some(fixture.root()), args);
+
+        assert_eq!(result.unwrap_err().to_string(), error, "berth {args:?}");
+        assert_eq!(out, "", "berth {args:?}");
+    }
+    assert_eq!(fixture.calls(), [] as [&str; 0]);
+    assert!(!fixture.root().join(".berth").exists());
+
+    let identity = berth::identity_for_root(&fixture.root().canonicalize().unwrap());
+    for (command, said) in [("stop", "stopped"), ("down", "removed")] {
+        fixture.containment.calls.borrow_mut().clear();
+        let (out, result) = fixture.run_in(Some(fixture.root()), &[command]);
+
+        assert_eq!(result.unwrap_err().to_string(), error, "berth {command}");
+        assert!(out.starts_with(&format!("{said} {identity}")), "berth {command}: {out}");
+        assert_eq!(fixture.calls().last().unwrap(), "kill every process", "berth {command}");
+    }
+
+    let (out, result) = fixture.run_in(Some(fixture.root()), &["--help"]);
+    assert!(out.starts_with(berth::USAGE), "{out}");
+    assert!(out.ends_with(&format!("\nComponents:\n{components}")), "{out}");
+    assert_eq!(result.unwrap_err().to_string(), error);
+}
+
+#[test]
+fn a_broken_component_file_of_the_repository_follows_the_rules_for_a_broken_file() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"broken.lua\", \"good.lua\"]\n");
+    let broken = fixture.in_repository("broken.lua", "error('the proxy is not installed')\n");
+    fixture.in_repository("good.lua", &process("good", ""));
+    let error = format!("{}: the proxy is not installed", broken.display());
+
+    check_the_rules_for_a_broken_file(&fixture, &error, "  good\n");
+
+    // `stop` went on with the component that loaded.
+    fixture.containment.calls.borrow_mut().clear();
+    let _ = fixture.run(&["stop"]);
+    assert_eq!(fixture.calls(), ["kill good", "kill every process"]);
+}
+
+#[test]
+fn a_broken_berth_toml_follows_the_rules_for_a_broken_file() {
+    let fixture = Fixture::new();
+    let config = fixture.in_repository("berth.toml", "components = [\"good.lua\"]\nfiles = 1\n");
+    fixture.in_repository("good.lua", &process("good", ""));
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    fixture.in_user_directory("mine.lua", &process("mine", ""));
+    let error = format!(
+        "{}: unknown field \"files\" (the fields are: components, container_program, \
+         default_options, instance_dir, port_mapper)",
+        config.display()
+    );
+
+    // The user's layer still loads.
+    check_the_rules_for_a_broken_file(&fixture, &error, "  mine\n");
+}
+
+#[test]
+fn without_a_berth_toml_the_user_directory_alone_configures_the_worktree() {
+    let fixture = Fixture::new();
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    fixture.in_user_directory("mine.lua", &process("mine", ""));
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "mine: started\n");
+
+    assert_eq!(fixture.calls(), ["start mine: mine"]);
+}

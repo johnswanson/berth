@@ -161,7 +161,13 @@ A name that no component has is an error that lists the components.
 
 The user directory is `berth` under `XDG_CONFIG_HOME` when that variable holds an absolute path, and otherwise
 `~/.config/berth`. It holds the config file, `config.toml`, and the Lua files that the config file names. Without a
-config file, berth has only the `mise` component.
+config file, the user directory adds nothing.
+
+A file `berth.toml` at the root of the worktree has the same fields, and the files that it names are paths from the
+worktree's root. berth reads both files. Their components load together, and a component of the user directory
+replaces a component of `berth.toml`, or of berth itself, that has the same name. The default options of `berth.toml`
+come first, so the user directory's value for an option wins. For `instance_dir`, `port_mapper`, and
+`container_program`, the user directory's value wins when it gives one.
 
 Every field of the config file is optional. An unknown field is an error.
 

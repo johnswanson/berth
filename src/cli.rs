@@ -21,7 +21,7 @@ pub(crate) enum Subcommand {
 
 impl Subcommand {
     /// Whether the command acts on the components that loaded when a file of
-    /// the user directory is broken, and reports the failure afterward. Every
+    /// a configuration layer is broken, and reports the failure afterward. Every
     /// other command fails with the failure before it does anything. A
     /// command that stops or removes an instance goes on, so that a broken
     /// file never keeps an instance running.

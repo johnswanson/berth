@@ -46,8 +46,9 @@ pub struct Invocation<'a> {
     /// `--root PATH` in `args` takes its place.
     pub root: Option<&'a Path>,
     /// The descriptions of the components of the instance. Each is checked
-    /// before the command does anything. The components of the user
-    /// directory are added to them.
+    /// before the command does anything. The components of the
+    /// repository's `berth.toml` and of the user directory are added to
+    /// them, and replace those of them that have the same name.
     pub components: &'a [Description],
     /// The caller's environment, which the instance's processes inherit. It
     /// also says where the user directory is: `berth` under
