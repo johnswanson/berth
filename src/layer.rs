@@ -29,6 +29,15 @@ impl Kind {
             Kind::Project(_) => "project",
         }
     }
+
+    /// The layer as a person reads it: the word for the kind, and then the
+    /// name of a project.
+    pub fn label(&self) -> String {
+        match self {
+            Kind::Project(name) => format!("project {name}"),
+            kind => kind.name().to_string(),
+        }
+    }
 }
 
 /// What one layer gave.

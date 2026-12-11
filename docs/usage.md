@@ -25,7 +25,7 @@ so it never prompts.
 
 ```console
 $ berth up --web-dir public --wait
-from the config file: --memory-limit 2G
+from ~/.config/berth/config.toml: --memory-limit 2G
 ticker: started
 web: started
 ```
@@ -43,7 +43,7 @@ passes, `up` fails and leaves the component running.
 
 ```console
 $ berth up
-from the config file: --memory-limit 2G
+from ~/.config/berth/config.toml: --memory-limit 2G
 from the last up: --web-dir public
 ticker: unchanged
 web: unchanged
@@ -58,6 +58,7 @@ start. When something does, `up` fails and names each such port.
 $ berth status
 instance app-2284d540
 directory /home/you/app/.berth
+layer user: ~/.config/berth/config.toml
 ticker: running, ready
   log: /home/you/app/.berth/logs/ticker.log
 web: running, ready
@@ -71,7 +72,7 @@ processes:
 ```
 
 The first line is the instance's identity: the name of the worktree's directory and eight hex digits from a hash of
-its path. Each component is `running` (then `ready` or `not ready`) or `stopped`. A component that is off is listed
+its path. Each `layer` line is a config file that applies to the worktree. Each component is `running` (then `ready` or `not ready`) or `stopped`. A component that is off is listed
 only while it still runs, marked `(off: the next up stops it)`. A component that only configures is never listed. The lines under a component are its
 ports, its log, and whatever else the component reports, such as a URL. `processes` lists what `stop` would kill.
 
@@ -118,7 +119,7 @@ uses the saved value, and prints it:
 
 ```console
 $ berth up --slot 3 --wait
-from the config file: --memory-limit 2G
+from ~/.config/berth/config.toml: --memory-limit 2G
 from the last up: --web-dir public
 ticker: restarted
 web: restarted
@@ -148,7 +149,7 @@ A component is on or off for a run. `--help` lists each component and says which
 
 ```console
 $ berth up --without ticker
-from the config file: --memory-limit 2G
+from ~/.config/berth/config.toml: --memory-limit 2G
 from the last up: --slot 3
 from the last up: --web-dir public
 ticker: stopped

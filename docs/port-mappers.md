@@ -39,6 +39,7 @@ number after the mapper is removed.
 $ berth status
 instance app-2284d540
 directory /home/you/app/.berth
+layer user: ~/.config/berth/config.toml
 ticker: running, ready
   log: /home/you/app/.berth/logs/ticker.log
 web: running, ready
@@ -65,7 +66,7 @@ fails and names the port:
 
 ```console
 $ berth up
-from the config file: --memory-limit 2G
+from ~/.config/berth/config.toml: --memory-limit 2G
 berth: cannot start: something already listens on a port that the instance needs:
   port 8080 (web http)
 The instance keeps its port numbers: stop what listens there, then run up again
@@ -135,7 +136,7 @@ How it behaves:
 
   ```console
   $ berth up --slot x
-  from the config file: --memory-limit 2G
+  from ~/.config/berth/config.toml: --memory-limit 2G
   berth: --slot x: the slot must be a whole number from 0 to 49
   ```
 

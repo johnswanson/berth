@@ -28,11 +28,7 @@ impl Instance<'_> {
             let ordered: Vec<&str> =
                 all_in_order(components)?.iter().map(|component| component.name.as_str()).collect();
             let layer_lines = self.layers.iter().map(|layer| {
-                let file = layers::shown(&layer.config_file, self.env);
-                match &layer.kind {
-                    Kind::Project(name) => format!("layer project {name}: {file}\n"),
-                    kind => format!("layer {}: {file}\n", kind.name()),
-                }
+                format!("layer {}: {}\n", layer.kind.label(), layers::shown(&layer.config_file, self.env))
             });
             let layer_lines = match self.layers {
                 [] => "layers: none\n".to_string(),

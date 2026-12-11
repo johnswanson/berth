@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use crate::component::Component;
-use crate::layer::Kind;
 use crate::layers::{self, Applies, Configuration};
 use crate::options::Spec;
 
@@ -21,14 +20,6 @@ fn table_of_width(indent: &str, width: usize, rows: &[(String, String)]) -> Stri
         format!("{indent}{term:width$}  {said}").trim_end().to_string() + "\n"
     };
     rows.iter().map(line).collect()
-}
-
-/// The layer `kind` as a person reads it.
-fn layer_name(kind: &Kind) -> String {
-    match kind {
-        Kind::Project(name) => format!("project {name}"),
-        kind => kind.name().to_string(),
-    }
 }
 
 /// The options that `components` and the user's port mapper add, then the
@@ -71,7 +62,7 @@ pub(crate) fn of_setup(
     let mut files: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (component, origin) in components.iter().zip(&configuration.origins) {
         let file = match &origin.file {
-            Some((kind, file)) => format!("{}, {}:", layer_name(kind), layers::shown(file, env)),
+            Some((kind, file)) => format!("{}, {}:", kind.label(), layers::shown(file, env)),
             None => "built into berth:".to_string(),
         };
         let name = &component.name;
@@ -85,8 +76,7 @@ pub(crate) fn of_setup(
             .replaces
             .iter()
             .map(|kind| match kind {
-                Some(Kind::Project(project)) => format!("that of the project {project}"),
-                Some(kind) => format!("that of the {}", kind.name()),
+                Some(kind) => format!("that of the {}", kind.label()),
                 None => "the one built into berth".to_string(),
             })
             .collect();

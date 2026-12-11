@@ -75,8 +75,8 @@ pub(crate) struct Origin {
     /// The layer of the component, and the file that defines it. `None` for
     /// a component of berth itself.
     pub file: Option<(Kind, PathBuf)>,
-    /// What had each component that this one replaces, from the least
-    /// personal: a layer, or berth itself as `None`.
+    /// The layer of each component that this one replaces, from the least
+    /// personal. `None` stands for berth itself.
     pub replaces: Vec<Option<Kind>>,
 }
 
@@ -107,7 +107,8 @@ pub(crate) fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 /// `path` as a person reads it: with `~` in place of the home directory of
 /// the environment `env`, when `path` is in that directory.
 pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
-    let home = env.get("HOME").map(Path::new).filter(|home| home.is_absolute());
+    // Every absolute path is in a home that is the root directory.
+    let home = env.get("HOME").map(Path::new).filter(|home| home.is_absolute() && home.parent().is_some());
     // A path that berth made canonical is in the canonical home.
     let homes = home.into_iter().flat_map(|home| [home.canonicalize().ok(), Some(home.to_path_buf())]);
     let mut within = homes.flatten().filter_map(|home| path.strip_prefix(home).ok().map(Path::to_path_buf));
