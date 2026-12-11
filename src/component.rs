@@ -68,7 +68,12 @@ impl From<Hook> for Field {
 ///   record with `name`, text, required, and three optional texts: `value`,
 ///   what `--help` calls the value; `default`, the value when the option was
 ///   never given; and `help`, one line for `--help`.
-/// - `configure`, a hook from the settings to the settings, changed.
+/// - `ports`, a list of labels: the ports that the component has. The engine
+///   gives each a number before the configure hooks, and a hook reads the
+///   number with [`Helpers::port`]. No component chooses a number.
+/// - `configure`, a hook from the settings to the settings, changed. It can
+///   mark a port of its own component unused for the run with
+///   [`Helpers::mark_port_unused`].
 /// - `restart_value`, a hook from the settings to any data. A rerun of `up`
 ///   leaves the component alone when it is running and the value equals the
 ///   value at the component's last start, and otherwise stops and starts
@@ -84,7 +89,9 @@ impl From<Hook> for Field {
 /// - `stop`, a hook from a context. Its result is ignored.
 ///
 /// The settings are a record with `root`, `instance_dir`, `identity`,
-/// `options`, and whatever configure hooks added. For `up`, the settings
+/// `options`, and whatever configure hooks added; `unused_ports` holds the
+/// marks of [`Helpers::mark_port_unused`], and never a port's number. For
+/// `up`, the settings
 /// also hold three fields that configure hooks read and change:
 ///
 /// - `env`, a record of variable names to texts: the environment of the
@@ -106,8 +113,7 @@ impl From<Hook> for Field {
 /// with `settings`; `state`, what the component's start hook last returned,
 /// or null; and, for `stop`, `down`.
 ///
-/// The fields `ports` and `logs` are checked, and the engine does not act on
-/// them yet.
+/// The field `logs` is checked, and the engine does not act on it yet.
 #[derive(Clone, Default)]
 pub struct Description {
     fields: Vec<(String, Field)>,
@@ -168,11 +174,34 @@ impl Description {
         Component::check(self).map(|_| ())
     }
 
-    fn get(&self, field: &str) -> Option<&Field> {
+    /// Checks the name and the kind of every field against `table`, which
+    /// holds every field that the description may have. `owner` says whose
+    /// description this is, for the message.
+    pub(crate) fn check_fields(&self, owner: &str, table: &[(&str, Kind)]) -> Result<(), Error> {
+        for (field, value) in &self.fields {
+            let Some((_, kind)) = table.iter().find(|(known, _)| known == field) else {
+                let known: Vec<&str> = table.iter().map(|(known, _)| *known).collect();
+                return Err(Error::new(format!(
+                    "{owner}: unknown field \"{field}\" (the fields are: {})",
+                    known.join(", ")
+                )));
+            };
+            if !kind.admits(value) {
+                return Err(Error::new(format!(
+                    "{owner}: the field \"{field}\" must be {}, and it is {}",
+                    kind.noun(),
+                    noun(value)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, field: &str) -> Option<&Field> {
         self.fields.iter().find(|(name, _)| name == field).map(|(_, value)| value)
     }
 
-    fn hook_field(&self, field: &str) -> Option<Hook> {
+    pub(crate) fn hook_field(&self, field: &str) -> Option<Hook> {
         match self.get(field) {
             Some(Field::Hook(hook)) => Some(hook.clone()),
             _ => None,
@@ -191,7 +220,7 @@ impl Description {
 
 /// What the value of a field must be.
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     /// A list of texts. `of` says what the texts are, in the plural.
     List { of: &'static str },
@@ -265,6 +294,8 @@ pub(crate) struct Component {
     pub on: Option<Hook>,
     pub off_message: Option<String>,
     pub options: Vec<Spec>,
+    /// The labels of the ports that the component declares.
+    pub ports: Vec<String>,
     pub configure: Option<Hook>,
     pub restart_value: Option<Hook>,
     pub start: Option<Hook>,
@@ -299,29 +330,23 @@ impl Component {
             }
             None => return Err(Error::new("a component has no \"name\" field")),
         };
-        for (field, value) in &description.fields {
-            let Some((_, kind)) = FIELDS.iter().find(|(known, _)| known == field) else {
-                let known: Vec<&str> = FIELDS.iter().map(|(known, _)| *known).collect();
+        description.check_fields(&format!("component {name}"), FIELDS)?;
+        let options = match description.get("options") {
+            Some(Field::Data(field)) => Spec::list(&format!("component {name}"), field)?,
+            _ => Vec::new(),
+        };
+        let ports = description.names_field("ports");
+        for (index, label) in ports.iter().enumerate() {
+            if ports[..index].contains(label) {
                 return Err(Error::new(format!(
-                    "component {name}: unknown field \"{field}\" (the fields are: {})",
-                    known.join(", ")
-                )));
-            };
-            if !kind.admits(value) {
-                return Err(Error::new(format!(
-                    "component {name}: the field \"{field}\" must be {}, and it is {}",
-                    kind.noun(),
-                    noun(value)
+                    "component {name}: the field \"ports\" has the label \"{label}\" twice"
                 )));
             }
         }
-        let options = match description.get("options") {
-            Some(Field::Data(field)) => Spec::list(&name, field)?,
-            _ => Vec::new(),
-        };
         Ok(Component {
             name,
             options,
+            ports,
             after: description.names_field("after"),
             before: description.names_field("before"),
             on_by_default: !matches!(

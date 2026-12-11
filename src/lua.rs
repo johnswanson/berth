@@ -24,6 +24,9 @@ type Helper = fn(&Helpers<'_>, &[Data]) -> Result<Data, Error>;
 const HELPERS: &[(&str, Helper)] = &[
     ("start_process", start_process),
     ("stop_processes", stop_processes),
+    ("port", port),
+    ("ports_in_use", ports_in_use),
+    ("mark_port_unused", mark_port_unused),
     ("has_processes", has_processes),
 ];
 
@@ -49,6 +52,36 @@ fn stop_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Err
     };
     helpers.stop_processes(component)?;
     Ok(Data::Null)
+}
+
+/// `berth.port(component, label)`. Returns the number of the port, or nothing
+/// when the instance has given that port no number.
+fn port(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(component), Data::String(label)] = arguments else {
+        return Err(Error::new("berth.port takes a component's name and a port's label"));
+    };
+    Ok(json!(helpers.port(component, label)?))
+}
+
+/// `berth.ports_in_use(component)`. Returns a table from each label of a
+/// port that the component uses in this run to the port's number.
+fn ports_in_use(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(component)] = arguments else {
+        return Err(Error::new("berth.ports_in_use takes a component's name"));
+    };
+    Ok(json!(helpers.ports_in_use(component)?))
+}
+
+/// `berth.mark_port_unused(settings, component, label)`. Returns the
+/// settings with the port marked unused for the run.
+fn mark_port_unused(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [settings @ Data::Object(_), Data::String(component), Data::String(label)] = arguments
+    else {
+        return Err(Error::new(
+            "berth.mark_port_unused takes the settings, a component's name, and a port's label",
+        ));
+    };
+    Ok(helpers.mark_port_unused(settings, component, label))
 }
 
 /// `berth.has_processes(component)`. Returns true or false.
@@ -108,9 +141,10 @@ function error(message, level)
 end
 "#;
 
-/// Loads the Lua file at `path`, and returns the descriptions that it defines,
-/// unchecked. An error does not name the file: the caller adds the name.
-pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
+/// Evaluates the Lua file at `path` in an interpreter of its own. Returns
+/// the interpreter, the last part of the file's name, and the value that the
+/// file returned. An error does not name the file: the caller adds the name.
+fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
     let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
     let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
@@ -132,6 +166,13 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
         lua.load(source).set_name(format!("={file}")).eval()
     };
     let value = evaluate().map_err(|e| Error::new(message_of(&e)))?;
+    Ok((lua, file, value))
+}
+
+/// Loads the Lua file at `path`, and returns the descriptions that it defines,
+/// unchecked. An error does not name the file: the caller adds the name.
+pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
+    let (lua, file, value) = evaluate(path)?;
 
     let Value::Table(table) = value else {
         return Err(Error::new(format!(
@@ -141,12 +182,12 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
     };
     // A list has the keys 1, 2, and so on, and a description has names.
     if table.raw_len() == 0 {
-        return Ok(vec![description(&lua, &file, &table)?]);
+        return Ok(vec![description(&lua, &file, &table, "component", hook)?]);
     }
     let mut descriptions = Vec::new();
     for item in table.sequence_values::<Value>() {
         match item.map_err(|e| Error::new(message_of(&e)))? {
-            Value::Table(item) => descriptions.push(description(&lua, &file, &item)?),
+            Value::Table(item) => descriptions.push(description(&lua, &file, &item, "component", hook)?),
             other => {
                 return Err(Error::new(format!(
                     "each item of the list that the file returns must be a component, and one \
@@ -159,22 +200,50 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
     Ok(descriptions)
 }
 
-/// Makes a description from a Lua table: a function becomes a hook, and
-/// every other value becomes plain data.
-fn description(lua: &Lua, file: &str, table: &Table) -> Result<Description, Error> {
+/// Loads the Lua file at `path`, which defines a port mapper, and returns the
+/// mapper's description, unchecked. A function of the description becomes a
+/// hook that takes a record with `settings`, `component`, and `label`, and
+/// calls the function with those three values. The functions of the table
+/// `berth` cannot be called from it. An error does not name the file: the
+/// caller adds the name.
+pub(crate) fn load_mapper(path: &Path) -> Result<Description, Error> {
+    let (lua, file, value) = evaluate(path)?;
+    match value {
+        Value::Table(table) => description(&lua, &file, &table, "port mapper", mapper_function),
+        other => Err(Error::new(format!(
+            "the file must return a port mapper, and it returned {}",
+            noun(&other)
+        ))),
+    }
+}
+
+/// Makes a hook from the function `function`, the field `field` of a
+/// description in the file `file`.
+type MakeHook = fn(Lua, &str, &str, Function) -> Hook;
+
+/// Makes a description from a Lua table: a function becomes a hook, which
+/// `make_hook` makes, and every other value becomes plain data. `what` says
+/// what the table describes, for a message.
+fn description(
+    lua: &Lua,
+    file: &str,
+    table: &Table,
+    what: &str,
+    make_hook: MakeHook,
+) -> Result<Description, Error> {
     let mut description = Description::new();
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| Error::new(message_of(&e)))?;
         let Value::String(key) = key else {
             return Err(Error::new(format!(
-                "a component's fields have names, and one has the key {}",
+                "a {what}'s fields have names, and one has the key {}",
                 noun(&key)
             )));
         };
         let field = key.to_string_lossy();
         description = match value {
             Value::Function(function) => {
-                description.set(&field, hook(lua.clone(), file, &field, function))
+                description.set(&field, make_hook(lua.clone(), file, &field, function))
             }
             // Every field that holds a table holds a list, so an empty table
             // is an empty list.
@@ -213,6 +282,29 @@ fn hook(lua: Lua, file: &str, field: &str, function: Function) -> Hook {
                 }
                 function.call(argument)
             })
+        };
+        let result = call().map_err(|e| Error::new(message_of(&e)))?;
+        lua.from_value(result).map_err(|e| {
+            Error::new(format!(
+                "{file}: the function \"{field}\" returned a value that is not plain data: {}",
+                message_of(&e)
+            ))
+        })
+    })
+}
+
+/// A hook that takes a record with `settings`, `component`, and `label`,
+/// calls `function` with those three values, and returns what `function`
+/// returns.
+fn mapper_function(lua: Lua, file: &str, field: &str, function: Function) -> Hook {
+    let (file, field) = (file.to_string(), field.to_string());
+    Hook::new(move |_, question| {
+        let call = || -> mlua::Result<Value> {
+            let arguments = ["settings", "component", "label"]
+                .iter()
+                .map(|key| to_lua(&lua, &question[*key]))
+                .collect::<mlua::Result<MultiValue>>()?;
+            function.call(arguments)
         };
         let result = call().map_err(|e| Error::new(message_of(&e)))?;
         lua.from_value(result).map_err(|e| {

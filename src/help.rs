@@ -1,6 +1,7 @@
 //! The part of `--help` that describes the setup as loaded.
 
 use crate::component::Component;
+use crate::options::Spec;
 
 /// The lines `rows`, each a term and what is said of it, with what is said
 /// in one column.
@@ -12,19 +13,22 @@ fn table(rows: &[(String, String)]) -> String {
     rows.iter().map(line).collect()
 }
 
-/// The options that `components` add, and then the components, as the
-/// sections of `--help` that follow the usage.
-pub(crate) fn of_components(components: &[Component]) -> String {
+/// The options that `components` and the user's port mapper add, and then
+/// the components, as the sections of `--help` that follow the usage.
+/// `mapper` holds the option specifications of the port mapper.
+pub(crate) fn of_components(components: &[Component], mapper: &[Spec]) -> String {
+    let of_components = components
+        .iter()
+        .flat_map(|component| component.options.iter().map(|spec| (spec, component.name.as_str())));
+    let of_mapper = mapper.iter().map(|spec| (spec, "port mapper"));
     let mut options = Vec::new();
-    for component in components {
-        for spec in &component.options {
-            let mut said = spec.help.clone().unwrap_or_default();
-            if let Some(default) = &spec.default {
-                said += &format!(" (default: {default})");
-            }
-            said += &format!(" [{}]", component.name);
-            options.push((format!("--{} {}", spec.name, spec.value), said.trim_start().to_string()));
+    for (spec, owner) in of_components.chain(of_mapper) {
+        let mut said = spec.help.clone().unwrap_or_default();
+        if let Some(default) = &spec.default {
+            said += &format!(" (default: {default})");
         }
+        said += &format!(" [{owner}]");
+        options.push((format!("--{} {}", spec.name, spec.value), said.trim_start().to_string()));
     }
     let mut help = String::new();
     if !options.is_empty() {
