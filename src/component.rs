@@ -105,7 +105,10 @@ impl From<Hook> for Field {
 /// - `secret_env`, the same for secrets. Every process gets these too, over
 ///   `env`. berth writes the value of a secret only to the environment file
 ///   of the instance directory: in each saved file and each error message,
-///   `[secret NAME]` stands in its place.
+///   `[secret NAME]` stands in its place. berth learns a secret when the
+///   configure hook that set it returns. So an error that this same hook
+///   raises is shown as it is: the hook must not put the secret in the
+///   message of its own error.
 /// - `env_remove`, a record with `names` and `prefixes`, two lists of texts:
 ///   the variables of the caller's environment that no process of the
 ///   instance gets, by exact name and by the start of the name. Every other
