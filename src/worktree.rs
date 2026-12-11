@@ -1,10 +1,13 @@
 //! Worktrees: where one is, and its version-control ignore list.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::Error;
 
-/// The name of the instance directory within a worktree.
+/// The instance directory within a worktree, unless the user's config file
+/// names another.
 pub(crate) const INSTANCE_DIR: &str = ".berth";
 
 /// Returns the root of the git worktree that contains `dir`: the nearest of
@@ -16,16 +19,27 @@ pub fn find_worktree_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Adds the instance directory to the local exclude file of the git worktree
-/// at `root`, unless the file already lists it. Does nothing when `root` is
-/// not the root of a git worktree.
-pub(crate) fn ignore_instance_dir(root: &Path) -> Result<(), Error> {
+/// Adds the instance directory `instance_dir`, a path from `root`, to the
+/// local exclude file of the git worktree at `root`, unless the repository
+/// already ignores the directory. Does nothing when `root` is not the root of
+/// a git worktree.
+///
+/// The repository already ignores the directory when the exclude file lists
+/// it, or when git, run with the environment `env`, says so. When git cannot
+/// be run, the directory is added.
+pub(crate) fn ignore_instance_dir(
+    root: &Path,
+    instance_dir: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), Error> {
     let Some(exclude) = exclude_file(root) else {
         return Ok(());
     };
-    let pattern = format!("/{INSTANCE_DIR}/");
+    let names: Vec<_> = instance_dir.iter().map(|name| name.to_string_lossy()).collect();
+    let pattern = format!("/{}/", names.join("/"));
     let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if content.lines().any(|line| line.trim_end() == pattern) {
+    if content.lines().any(|line| line.trim_end() == pattern) || git_ignores(root, instance_dir, env)
+    {
         return Ok(());
     }
     if !content.is_empty() && !content.ends_with('\n') {
@@ -45,6 +59,25 @@ pub(crate) fn ignore_instance_dir(root: &Path) -> Result<(), Error> {
             exclude.display()
         ))
     })
+}
+
+/// Whether git says that the worktree at `root` ignores `path`, a path from
+/// `root`. False when git cannot be run with the environment `env`.
+fn git_ignores(root: &Path, path: &Path, env: &BTreeMap<String, String>) -> bool {
+    // A variable that points git at a repository would make it answer for
+    // another one than the worktree's.
+    let env = env.iter().filter(|(name, _)| !["GIT_DIR", "GIT_WORK_TREE"].contains(&name.as_str()));
+    Command::new("git")
+        .args(["check-ignore", "--quiet", "--"])
+        .arg(path)
+        .current_dir(root)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Returns the path of the exclude file that git reads for the worktree at

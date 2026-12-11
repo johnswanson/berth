@@ -62,6 +62,8 @@ pub struct Invocation<'a> {
     /// also says where the user directory is: `berth` under
     /// `XDG_CONFIG_HOME` when that holds an absolute path, else under
     /// `.config` in `HOME`. With neither variable there is no user directory.
+    /// `up` runs git with this environment, to ask whether the repository
+    /// ignores the instance directory.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
@@ -96,7 +98,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 /// Does what [`run`] does, and measures and spends the time of a readiness
 /// wait on `clock`.
 pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
-    let user = crate::userdir::load(invocation.env, invocation.components);
+    let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
     let specs: Vec<&Spec> = match &checked {
@@ -108,6 +110,16 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
         Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
+    };
+    let defaults = match (&checked, &user.config_file) {
+        (Ok(components), Some(config_file)) => {
+            parse_defaults(&user.default_options, &specs, components).unwrap_or_else(|error| {
+                let error = Error::new(format!("the field \"default_options\": {error}"));
+                user.error.get_or_insert(crate::userdir::in_file(config_file, error));
+                Layer::default()
+            })
+        }
+        _ => Layer::default(),
     };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
@@ -135,10 +147,13 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         return Err(error.clone());
     }
     let components = checked?;
+    let instance_dir = user.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
     let instance = Instance {
         identity: identity_for_root(&root),
-        dir: root.join(INSTANCE_DIR),
+        dir: root.join(&instance_dir),
+        relative_dir: instance_dir,
         root,
+        defaults,
         env: invocation.env,
         environment: RefCell::default(),
         containment: invocation.containment,
@@ -246,6 +261,30 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
     Ok((root, subcommand, options))
 }
 
+/// Reads the user's default options of `up` from `words`, the command-line
+/// words that the config file lists, with the parser of the command line.
+/// Fails for an option that is not a saved option of `up`.
+fn parse_defaults(
+    words: &[String],
+    specs: &[&Spec],
+    components: &[Component],
+) -> Result<Layer, Error> {
+    let args = [&["up".to_string()], words].concat();
+    let (_, subcommand, options) = parse(&args, specs)?;
+    let one_run = [
+        ("--help", subcommand == Subcommand::Help),
+        ("--wait", options.wait),
+        ("--timeout", options.timeout.is_some()),
+    ];
+    if let Some((option, _)) = one_run.iter().find(|(_, given)| *given) {
+        return Err(Error::new(format!(
+            "{option} is an option for one run, and cannot be a default"
+        )));
+    }
+    options.check_names(components)?;
+    Ok(options.layer)
+}
+
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
     out.write_all(text.as_bytes())
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
@@ -303,6 +342,10 @@ struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
+    /// The instance directory, as a path from the root.
+    relative_dir: PathBuf,
+    /// The user's default options of `up`.
+    defaults: Layer,
     env: &'a BTreeMap<String, String>,
     /// What the settings of the run say about the environment. Empty until a
     /// configure hook has run.
@@ -429,13 +472,16 @@ impl Instance<'_> {
         options.check_names(components)?;
         let options_file = self.options_file();
         let last = Layer::load(&options_file)?;
+        let saved = last.under(&options.layer);
+        for argument in self.defaults.kept_under(&saved).arguments() {
+            print(out, &format!("from the config file: {argument}\n"))?;
+        }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let saved = last.under(&options.layer);
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
-        let resolved = declared(&specs).under(&saved);
+        let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, &resolved)? {
@@ -453,7 +499,7 @@ impl Instance<'_> {
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root)?;
+        ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
         self.save(&options_file, &saved.to_data())?;
         self.write_environment_file()?;
         if components.is_empty() {
