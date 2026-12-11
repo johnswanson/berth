@@ -17,12 +17,16 @@ use crate::{Error, identity_for_root};
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 pub const USAGE: &str = "\
-Usage: berth [--root PATH] COMMAND
+Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
   status  Show which components are running
   stop    Stop every process of the instance, and keep its files
+
+Options of up, for one run:
+  --with NAME[:VERSION]  Turn on the component NAME, which is off by default
+  --without NAME         Turn off the component NAME
 
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the
@@ -380,6 +384,9 @@ impl Instance<'_> {
         let context = json!({ "settings": self.settings(json!({})), "state": null });
         print(out, &format!("instance {}\n", self.identity))?;
         for component in every(components)? {
+            if component.only_configures() {
+                continue;
+            }
             let running = self.is_running(component, &context, &with_processes)?;
             let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
@@ -390,12 +397,19 @@ impl Instance<'_> {
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         let context =
             json!({ "settings": self.settings(json!({})), "state": null, "down": false });
+        // A stop hook that fails does not keep the rest from stopping.
+        let mut failure = None;
         for component in every(components)?.into_iter().rev() {
-            if let Some(stop) = &component.stop {
-                self.call(stop, &context)?;
+            if let Some(stop) = &component.stop
+                && let Err(error) = self.call(stop, &context)
+            {
+                failure.get_or_insert(error);
             }
         }
         self.containment.stop(&self.identity, None, STOP_GRACE)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let state_file = self.state_file();
         match std::fs::remove_file(&state_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

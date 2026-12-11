@@ -201,6 +201,11 @@ pub(crate) struct Component {
 }
 
 impl Component {
+    /// True for a component with none of the start, stop, and status hooks.
+    pub(crate) fn only_configures(&self) -> bool {
+        self.start.is_none() && self.stop.is_none() && self.status.is_none()
+    }
+
     pub(crate) fn check(description: &Description) -> Result<Component, Error> {
         let name = match description.get("name") {
             Some(Field::Data(Data::String(name))) if !name.is_empty() => name.clone(),

@@ -484,3 +484,89 @@ fn stop_calls_the_stop_hook_of_every_component_then_kills_every_remaining_proces
     fixture.run(&components, &["stop"]).unwrap();
     assert_eq!(fixture.calls(), ["stop db", "stop mail", "stop web", "kill every process"]);
 }
+
+#[test]
+fn status_lists_the_components_that_do_more_than_configure_with_what_their_status_hooks_say() {
+    let fixture = Fixture::new();
+    let components = [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        Description::named("bare"),
+        Description::named("route").hook("status", |_, _| Ok(json!({"state": "running", "url": "x"}))),
+        Description::named("file").hook("stop", fixture.recorder("stop file".to_string())),
+        fixture.fake("web").hook("status", |_, _| Ok(json!({"state": "stopped"}))),
+        fixture.fake("mail").set("on_by_default", json!(false)),
+    ];
+
+    let output = fixture.run(&components, &["status"]).unwrap();
+
+    let identity = berth::identity_for_root(&fixture.root());
+    assert_eq!(
+        output,
+        format!("instance {identity}\nroute: running\nfile: stopped\nweb: stopped\nmail: stopped\n")
+    );
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn a_status_hook_that_returns_no_state_is_an_error_that_names_the_component() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web").hook("status", |_, _| Ok(json!({"state": "up"})))];
+
+    let error = fixture.run(&components, &["status"]).unwrap_err().to_string();
+
+    assert!(error.contains("component web") && error.contains("status"), "{error}");
+}
+
+#[test]
+fn up_does_not_start_a_component_whose_status_hook_says_running() {
+    let fixture = Fixture::new();
+    let status = fixture.recorder("status web".to_string());
+    let components = [
+        fixture.fake("web").hook("configure", fixture.configure("web")).hook("status", move |helpers, context| {
+            status(helpers, context)?;
+            Ok(json!({"state": "running"}))
+        }),
+        fixture.fake("db"),
+    ];
+
+    let output = fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(output, "web: already running\ndb: started\n");
+    assert_eq!(fixture.calls(), ["configure web", "status web", "start db"]);
+    let mut settings = fixture.settings(json!({"with": [], "without": []}));
+    settings["trail"] = json!(["web"]);
+    assert_eq!(fixture.argument("status web"), json!({"settings": settings, "state": null}));
+}
+
+#[test]
+fn an_error_that_a_hook_raises_is_shown_as_its_message() {
+    let fixture = Fixture::new();
+    for hook in ["on", "configure", "start", "status"] {
+        let message = format!("the {hook} hook of web says no");
+        let raised = message.clone();
+        let components = [
+            fixture.fake("web").hook(hook, move |_, _| Err(Error::new(raised.clone()))),
+            fixture.fake("db").set("after", json!(["web"])),
+        ];
+
+        let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+        assert_eq!(error, message);
+        assert_eq!(fixture.calls(), Vec::<String>::new(), "{hook}");
+    }
+}
+
+#[test]
+fn stop_goes_on_after_a_stop_hook_fails_and_then_reports_the_failure() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web"),
+        fixture.fake("db").hook("stop", |_, _| Err(Error::new("the container runtime is not running"))),
+        fixture.fake("mail"),
+    ];
+
+    let error = fixture.run(&components, &["stop"]).unwrap_err().to_string();
+
+    assert_eq!(error, "the container runtime is not running");
+    assert_eq!(fixture.calls(), ["stop mail", "stop web", "kill every process"]);
+}
