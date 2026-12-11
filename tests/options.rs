@@ -521,7 +521,10 @@ fn help_says_which_options_up_saves_and_which_components_are_loaded() {
 
     let saved = "Options of up, which the instance saves for the next up:\n  \
                  --with NAME[:VERSION]  Turn on the component NAME\n  \
-                 --without NAME         Turn off the component NAME\n\n\
+                 --without NAME         Turn off the component NAME\n  \
+                 --memory-limit SIZE    Limit the memory of the whole instance to SIZE: a\n";
+    assert!(help.contains(saved), "{help}");
+    let saved = "up says so. none removes the limit\n\n\
                  Options of up, for one run:\n  --wait ";
     assert!(help.contains(saved), "{help}");
     assert!(help.contains("Components:\n  none are loaded\n"), "{help}");

@@ -195,11 +195,11 @@ pub(crate) struct Spec {
 }
 
 impl Spec {
-    /// Reads the `options` field of the component `component`. An error
-    /// names the component and the field.
-    pub fn list(component: &str, field: &Data) -> Result<Vec<Spec>, Error> {
+    /// Reads the `options` field of a description. `owner` says whose
+    /// description it is: an error names the owner and the field.
+    pub fn list(owner: &str, field: &Data) -> Result<Vec<Spec>, Error> {
         let fail = |problem: String| {
-            Err(Error::new(format!("component {component}: the field \"options\": {problem}")))
+            Err(Error::new(format!("{owner}: the field \"options\": {problem}")))
         };
         let mut specs: Vec<Spec> = Vec::new();
         for record in field.as_array().into_iter().flatten() {

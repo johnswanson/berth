@@ -135,6 +135,9 @@ pub(crate) trait Mapper {
     /// chose.
     fn source(&self) -> String;
 
+    /// What an error message calls this mapper.
+    fn name(&self) -> String;
+
     /// The number for the port, or `None` for "no opinion".
     fn port(&self, question: &Question) -> Result<Option<u16>, Error>;
 }
@@ -151,6 +154,10 @@ pub(crate) struct DefaultMapper<'a> {
 impl Mapper for DefaultMapper<'_> {
     fn source(&self) -> String {
         ASSIGNED.to_string()
+    }
+
+    fn name(&self) -> String {
+        "the default port mapper".to_string()
     }
 
     fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
@@ -187,6 +194,9 @@ pub(crate) struct Declared<'a> {
 /// is such a mapper and it has an opinion; the port in `saved`; the answer of
 /// `default`. Returns `saved` with those ports added, and with exactly the
 /// ports in `declared` in use.
+///
+/// Fails when `user` gives one number to two ports, and when `user` gives a
+/// port a number that another port keeps from `saved`.
 pub(crate) fn assign(
     declared: &[Declared],
     saved: &Ports,
@@ -198,34 +208,82 @@ pub(crate) fn assign(
     for given in ports.by_component.values_mut().flat_map(BTreeMap::values_mut) {
         given.in_use = false;
     }
-    for Declared { component, labels } in declared {
-        for label in *labels {
-            let mut given = ports.numbers();
-            if let Some(own) = ports.get(component, label) {
+    let every = || {
+        declared.iter().flat_map(|declared| {
+            declared.labels.iter().map(|label| (declared.component, label.as_str()))
+        })
+    };
+
+    // Every answer of the user's mapper comes first, so that a port that
+    // gets a new number does not hold its old number against another port.
+    let mut answers: BTreeMap<(&str, &str), u16> = BTreeMap::new();
+    if let Some(user) = user {
+        for (component, label) in every() {
+            let mut given = saved.numbers();
+            if let Some(own) = saved.get(component, label) {
                 given.remove(&own.port);
             }
             let question = Question { settings, component, label, given: &given };
-            let from_user = match user {
-                Some(user) => user.port(&question)?.map(|port| (port, user.source())),
-                None => None,
-            };
-            let from_saved =
-                || saved.get(component, label).map(|saved| (saved.port, saved.source.clone()));
-            let (port, source) = match from_user.or_else(from_saved) {
-                Some(chosen) => chosen,
-                None => match default.port(&question)? {
+            let Some(port) = user.port(&question)? else { continue };
+            if let Some(((earlier, first), _)) = answers.iter().find(|(_, other)| **other == port) {
+                return Err(Error::new(format!(
+                    "{} gave the port {port} to two ports: {} and {}",
+                    user.name(),
+                    titled(earlier, first),
+                    titled(component, label)
+                )));
+            }
+            answers.insert((component, label), port);
+        }
+        for ((component, label), port) in &answers {
+            let kept = saved.by_component.iter().flat_map(|(other, labels)| {
+                labels.iter().map(move |(label, given)| (other.as_str(), label.as_str(), given.port))
+            });
+            let holder = kept
+                .filter(|(other, its, _)| !answers.contains_key(&(*other, *its)))
+                .find(|(_, _, number)| number == port);
+            if let Some((other, its, _)) = holder {
+                return Err(Error::new(format!(
+                    "{} gave the port {port} to the {}, and the instance already gave that port \
+                     to the {}: change the mapper, or run berth down to give up the instance's \
+                     ports",
+                    user.name(),
+                    titled(component, label),
+                    titled(other, its)
+                )));
+            }
+        }
+        for ((component, label), port) in &answers {
+            ports.put(component, label, Given { port: *port, source: user.source(), in_use: true });
+        }
+    }
+
+    for (component, label) in every() {
+        if answers.contains_key(&(component, label)) {
+            continue;
+        }
+        let (port, source) = match saved.get(component, label) {
+            Some(saved) => (saved.port, saved.source.clone()),
+            None => {
+                let question = Question { settings, component, label, given: &ports.numbers() };
+                match default.port(&question)? {
                     Some(port) => (port, default.source()),
                     None => {
                         return Err(Error::new(format!(
                             "component {component}: no port mapper chose a number for the port \"{label}\""
                         )));
                     }
-                },
-            };
-            ports.put(component, label, Given { port, source, in_use: true });
-        }
+                }
+            }
+        };
+        ports.put(component, label, Given { port, source, in_use: true });
     }
     Ok(ports)
+}
+
+/// Names the port `label` of the component `component`, for a message.
+fn titled(component: &str, label: &str) -> String {
+    format!("port \"{label}\" of the component {component}")
 }
 
 /// What a port lookup reads: the instance's ports, and, during a command that
@@ -468,6 +526,9 @@ mod tests {
         fn source(&self) -> String {
             "mapper".to_string()
         }
+        fn name(&self) -> String {
+            "the port mapper".to_string()
+        }
         fn port(&self, question: &Question) -> Result<Option<u16>, Error> {
             let found = self.0.iter().find(|(component, label, _)| {
                 *component == question.component && *label == question.label
@@ -555,6 +616,66 @@ mod tests {
         assert_eq!(number(&second, "backend", "web"), 3000);
         assert_eq!(second.get("backend", "web").unwrap().source, "mapper");
         assert_eq!(second.get("backend", "repl"), first.get("backend", "repl"));
+    }
+
+    #[test]
+    fn a_mapper_that_gives_one_number_to_two_ports_is_an_error() {
+        let components: &[(&str, &[&str])] = &[("backend", WEB), ("frontend", &["dev"])];
+        let fixed = Fixed(&[("backend", "web", 3000), ("frontend", "dev", 3000)]);
+
+        let error = assigned_with(components, &Ports::default(), Some(&fixed), &|_| true).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the port mapper gave the port 3000 to two ports: port \"web\" of the component \
+             backend and port \"dev\" of the component frontend"
+        );
+    }
+
+    #[test]
+    fn a_mapper_that_gives_a_number_that_another_port_keeps_is_an_error() {
+        let components: &[(&str, &[&str])] = &[("backend", WEB), ("db", &["sql"])];
+        let first = assigned(components, &Ports::default(), &|_| true).unwrap();
+        let sql = number(&first, "db", "sql");
+        let fixed = [("backend", "web", sql)];
+        let fixed = Fixed(Box::leak(Box::new(fixed)));
+        let message = format!(
+            "the port mapper gave the port {sql} to the port \"web\" of the component backend, and \
+             the instance already gave that port to the port \"sql\" of the component db: change \
+             the mapper, or run berth down to give up the instance's ports"
+        );
+
+        // The other port keeps its number while its component is on, and
+        // while it is off.
+        for on in [components, &components[..1]] {
+            let error = assigned_with(on, &first, Some(&fixed), &|_| true).unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn a_mapper_can_give_a_port_the_number_that_another_port_gives_up() {
+        let components: &[(&str, &[&str])] = &[("backend", &["web", "repl"])];
+        let before = Fixed(&[("backend", "web", 3000), ("backend", "repl", 3001)]);
+        let first = assigned_with(components, &Ports::default(), Some(&before), &|_| true).unwrap();
+        let after = Fixed(&[("backend", "web", 3001), ("backend", "repl", 3000)]);
+
+        let second = assigned_with(components, &first, Some(&after), &|_| true).unwrap();
+
+        assert_eq!(number(&second, "backend", "web"), 3001);
+        assert_eq!(number(&second, "backend", "repl"), 3000);
+    }
+
+    #[test]
+    fn the_default_mapper_avoids_a_number_that_the_other_mapper_gives_to_a_later_port() {
+        let components: &[(&str, &[&str])] = &[("backend", &["web", "repl"])];
+        let fixed = Fixed(&[("backend", "repl", 20000)]);
+        let two = |port: u16| port == 20000 || port == 20001;
+
+        let ports = assigned_with(components, &Ports::default(), Some(&fixed), &two).unwrap();
+
+        assert_eq!(number(&ports, "backend", "repl"), 20000);
+        assert_eq!(number(&ports, "backend", "web"), 20001);
     }
 
     #[test]
