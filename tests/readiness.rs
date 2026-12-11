@@ -189,3 +189,171 @@ fn a_component_starts_only_once_each_component_it_comes_after_is_ready() {
     assert!(!calls.contains(&"ready mail".to_string()), "{calls:?}");
     assert!((4.0..5.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
 }
+
+#[test]
+fn an_error_from_a_ready_hook_fails_the_wait_with_that_error() {
+    let fixture = Fixture::new();
+    let clock = fixture.clock.clone();
+    let components = [fixture.fake("db").hook("ready", move |_, _| {
+        if clock.now() < Duration::from_secs(1) {
+            return Ok(json!(false));
+        }
+        Err(Error::new("the database process exited"))
+    })];
+
+    let error = fixture.run(&components, &["up", "--wait"]).unwrap_err();
+
+    assert_eq!(error.to_string(), "the database process exited");
+    assert!((1.0..2.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn a_ready_hook_that_does_not_return_true_or_false_is_an_error_that_names_the_component() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("db").hook("ready", |_, _| Ok(json!("soon")))];
+
+    let error = fixture.run(&components, &["up", "--wait"]).unwrap_err().to_string();
+
+    assert!(error.contains("component db") && error.contains("\"soon\""), "{error}");
+}
+
+#[test]
+fn a_wait_times_out_after_300_seconds_with_an_error_that_names_the_component() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("db").hook("ready", fixture.ready_after("db", 0)),
+        fixture.fake("web").hook("ready", fixture.ready_after("web", 100_000)),
+    ];
+
+    let error = fixture.run(&components, &["up", "--wait"]).unwrap_err().to_string();
+
+    assert!(error.contains("component web") && error.contains("300 seconds"), "{error}");
+    assert!((300.0..301.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn timeout_sets_the_limit_of_a_wait() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web").hook("ready", fixture.ready_after("web", 100_000))];
+
+    let error = fixture.run(&components, &["up", "--wait", "--timeout", "7"]).unwrap_err().to_string();
+
+    assert!(error.contains("component web") && error.contains("7 seconds"), "{error}");
+    assert!((7.0..8.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn a_timeout_that_is_not_a_whole_number_of_seconds_is_an_error_and_nothing_starts() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web")];
+
+    for value in ["soon", "-1", "1.5", ""] {
+        let error = fixture.run(&components, &["up", "--timeout", value]).unwrap_err().to_string();
+        assert!(error.contains("--timeout") && error.contains("seconds"), "{error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn the_wait_before_a_start_times_out_without_wait_too() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("db").hook("ready", fixture.ready_after("db", 100_000)),
+        fixture.fake("web").set("after", json!(["db"])),
+    ];
+
+    let error = fixture.run(&components, &["up", "--timeout", "3"]).unwrap_err().to_string();
+
+    assert!(error.contains("component db") && error.contains("3 seconds"), "{error}");
+    assert!(!fixture.calls().contains(&"start web".to_string()));
+}
+
+#[test]
+fn the_limit_of_a_component_is_measured_from_its_own_start() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("db").hook("ready", fixture.ready_after("db", 200)),
+        fixture.fake("web").set("after", json!(["db"])).hook("ready", fixture.ready_after("web", 450)),
+    ];
+
+    // `web` starts after 200 seconds, and is ready 250 seconds later.
+    fixture.run(&components, &["up", "--wait"]).unwrap();
+
+    assert!((450.0..451.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn a_timed_out_component_is_left_running_and_its_state_is_saved() {
+    let fixture = Fixture::new();
+    let components = [
+        Description::named("db")
+            .hook("start", |_, _| Ok(json!({ "container": "db-1" })))
+            .hook("stop", fixture.recorder("stop db".to_string()))
+            .hook("ready", fixture.ready_after("db", 100_000)),
+        fixture.fake("web").set("after", json!(["db"])),
+    ];
+
+    // The first wait is the one before `web` starts, and the second is the
+    // one that `--wait` asks for.
+    let cases = [(&components[..], &["up", "--timeout", "1"][..]), (&components[..1], &["up", "--wait", "--timeout", "1"])];
+    for (components, args) in cases {
+        fixture.run(components, args).unwrap_err();
+
+        let calls = fixture.calls();
+        assert!(calls.iter().all(|call| call == "ready db"), "{calls:?}");
+        let state_file = fixture.dir.path().join(".berth/state.json");
+        let state: Data = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(state["components"]["db"], json!({ "container": "db-1" }));
+        std::fs::remove_file(&state_file).unwrap();
+    }
+}
+
+#[test]
+fn a_ready_hook_receives_the_settings_and_the_state_that_start_returned() {
+    let fixture = Fixture::new();
+    let seen = Rc::new(RefCell::new(Data::Null));
+    let record = seen.clone();
+    let components = [Description::named("db")
+        .hook("configure", |_, settings| {
+            let mut settings = settings.clone();
+            settings["db_port"] = json!(5432);
+            Ok(settings)
+        })
+        .hook("start", |_, _| Ok(json!({ "container": "db-1" })))
+        .hook("ready", move |_, context| {
+            *record.borrow_mut() = context.clone();
+            Ok(json!(true))
+        })];
+
+    fixture.run(&components, &["up", "--wait"]).unwrap();
+
+    let context = seen.borrow();
+    assert_eq!(context["state"], json!({ "container": "db-1" }));
+    assert_eq!(context["settings"]["db_port"], json!(5432));
+}
+
+#[test]
+fn run_waits_on_the_clock_of_the_machine() {
+    let fixture = Fixture::new();
+    let asked = Rc::new(Cell::new(0));
+    let count = asked.clone();
+    let components = [fixture.fake("db").hook("ready", move |_, _| {
+        count.set(count.get() + 1);
+        Ok(json!(count.get() > 2))
+    })];
+    let args = ["up".to_string(), "--wait".to_string()];
+    let began = std::time::Instant::now();
+
+    berth::run(Invocation {
+        args: &args,
+        root: Some(fixture.dir.path()),
+        components: &components,
+        env: &BTreeMap::new(),
+        containment: &NoProcesses { calls: fixture.calls.clone() },
+        out: &mut Vec::new(),
+    })
+    .unwrap();
+
+    assert_eq!(asked.get(), 3);
+    assert!(began.elapsed() >= Duration::from_millis(100), "{:?}", began.elapsed());
+}

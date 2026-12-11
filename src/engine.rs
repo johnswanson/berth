@@ -31,6 +31,9 @@ Commands:
 Options of up, for one run:
   --with NAME[:VERSION]  Turn on the component NAME, which is off by default
   --without NAME         Turn off the component NAME
+  --wait                 Return only when every component is ready
+  --timeout SECONDS      Fail when a component is not ready SECONDS after it
+                         started (default 300); the component is left running
 
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the
@@ -117,6 +120,8 @@ struct Options {
     without: Vec<String>,
     /// Whether `--wait` was given.
     wait: bool,
+    /// The value of `--timeout`, when it was given.
+    timeout: Option<Duration>,
 }
 
 impl Options {
@@ -200,6 +205,16 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
                 options.add_without(&value.to_string_lossy());
             }
             Long("wait") if subcommand == Some(Subcommand::Up) => options.wait = true,
+            Long("timeout") if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                let value = value.to_string_lossy();
+                let seconds: u64 = value.parse().map_err(|_| {
+                    Error::new(format!(
+                        "--timeout {value}: the value must be a whole number of seconds"
+                    ))
+                })?;
+                options.timeout = Some(Duration::from_secs(seconds));
+            }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
                     Some("up") => Subcommand::Up,
@@ -379,13 +394,53 @@ impl Instance<'_> {
         // The time from which the limit of each component's readiness is
         // measured: the start of the component, or, for a component that this
         // run does not start, the time at which the starts begin.
+        let timeout = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let begun = self.clock.now();
         let mut since: BTreeMap<&str, Duration> =
             ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
         let mut started = serde_json::Map::new();
-        for component in &ordered {
+        // A failure of a start or of a wait does not keep the state of the
+        // components that did start from being saved.
+        let outcome = self.start(
+            &ordered,
+            &context,
+            &with_processes,
+            timeout,
+            &mut started,
+            &mut since,
+            out,
+        );
+
+        let state = json!({ "components": started });
+        let state_file = self.state_file();
+        std::fs::write(&state_file, format!("{state:#}\n"))
+            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
+        outcome?;
+
+        if options.wait {
+            self.wait_until_ready(&ordered, timeout, &context, &started, &since)?;
+        }
+        Ok(())
+    }
+
+    /// Starts each of `ordered` that has a start hook and is not running, in
+    /// order, once each component that it comes after is ready. Adds the
+    /// state of each component that it starts to `started`, and the time of
+    /// the start to `since`.
+    #[allow(clippy::too_many_arguments)]
+    fn start<'c>(
+        &self,
+        ordered: &[&'c Component],
+        context: &Data,
+        with_processes: &[String],
+        timeout: Duration,
+        started: &mut serde_json::Map<String, Data>,
+        since: &mut BTreeMap<&'c str, Duration>,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        for component in ordered {
             let Some(start) = &component.start else { continue };
-            if self.is_running(component, &context, &with_processes)? {
+            if self.is_running(component, context, with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
@@ -394,31 +449,23 @@ impl Instance<'_> {
                 .copied()
                 .filter(|other| component.comes_after(other))
                 .collect();
-            self.wait_until_ready(&earlier, &settings, &started, &since)?;
-            let state = self.call(start, &context)?;
+            self.wait_until_ready(&earlier, timeout, context, started, since)?;
+            let state = self.call(start, context)?;
             started.insert(component.name.clone(), state);
             since.insert(&component.name, self.clock.now());
             print(out, &format!("{}: started\n", component.name))?;
-        }
-
-        let state = json!({ "components": started });
-        let state_file = self.state_file();
-        std::fs::write(&state_file, format!("{state:#}\n"))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
-
-        if options.wait {
-            self.wait_until_ready(&ordered, &settings, &started, &since)?;
         }
         Ok(())
     }
 
     /// Waits until each of `components` is ready. A component without a
-    /// ready hook is ready. The limit of each component is measured from its
-    /// time in `since`.
+    /// ready hook is ready. Fails when a component is not ready once `timeout`
+    /// has passed since the component's time in `since`.
     fn wait_until_ready(
         &self,
         components: &[&Component],
-        settings: &Data,
+        timeout: Duration,
+        context: &Data,
         started: &serde_json::Map<String, Data>,
         since: &BTreeMap<&str, Duration>,
     ) -> Result<(), Error> {
@@ -427,12 +474,14 @@ impl Instance<'_> {
             .filter(|component| component.ready.is_some())
             .map(|component| Awaited { name: &component.name, since: since[component.name.as_str()] })
             .collect();
-        wait_until_ready(self.clock, DEFAULT_TIMEOUT, awaited, |name| {
+        wait_until_ready(self.clock, timeout, awaited, |name| {
             let component = components.iter().find(|component| component.name == name);
             let ready = component.and_then(|component| component.ready.as_ref());
             let ready = ready.expect("an awaited component has a ready hook");
             let state = started.get(name).cloned().unwrap_or(Data::Null);
-            match self.call(ready, &json!({ "settings": settings, "state": state }))? {
+            let mut context = context.clone();
+            context["state"] = state;
+            match self.call(ready, &context)? {
                 Data::Bool(ready) => Ok(ready),
                 other => Err(Error::new(format!(
                     "component {name}: the ready hook must return true or false, and it \

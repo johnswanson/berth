@@ -62,6 +62,10 @@ impl From<Hook> for Field {
 ///   component is on, in place of `on_by_default` and `--with`.
 /// - `configure`, a hook from the settings to the settings, changed.
 /// - `start`, a hook from a context to the component's state.
+/// - `ready`, a hook from a context to true or false: false means not yet,
+///   and an error means that the component can no longer become ready. A
+///   component without the hook is ready once it is started. Its context
+///   holds the state that `start` returned in this run, when `start` ran.
 /// - `status`, a hook from a context to a record whose `state` is `running`
 ///   or `stopped`.
 /// - `stop`, a hook from a context. Its result is ignored.
@@ -72,7 +76,7 @@ impl From<Hook> for Field {
 /// given, a `version`, and `without`, a list of names. A context is a record
 /// with `settings`, `state`, and, for `stop`, `down`.
 ///
-/// The fields `off_message`, `ports`, `restart_value`, `ready`, and `logs`
+/// The fields `off_message`, `ports`, `restart_value`, and `logs`
 /// are checked, and the engine does not act on them yet.
 #[derive(Clone, Default)]
 pub struct Description {
