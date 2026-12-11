@@ -76,7 +76,7 @@ Options of status:
 Options of logs:
   --tail LINES           Print the last LINES lines (default 200)
   --follow               Go on printing what the log gains, until the
-                         component has no process
+                         component stops
 
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the

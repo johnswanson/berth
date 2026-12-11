@@ -136,11 +136,14 @@ pub(crate) struct Definition {
     /// The port inside the container for each port label.
     pub ports: BTreeMap<String, u16>,
     pub env: BTreeMap<String, String>,
+    /// The command of the container, in place of the image's own. Empty
+    /// when the image's own command runs.
+    pub command: Vec<String>,
     pub ready: Ready,
 }
 
 /// The fields of a definition, for a message.
-const FIELDS: &str = "name, image, version, end_of_life, ports, env, ready";
+const FIELDS: &str = "name, image, version, end_of_life, ports, env, command, ready";
 
 /// The entries of `data` when it is a record. A table that Lua left empty
 /// arrives as an empty list, and is an empty record here.
@@ -179,6 +182,7 @@ impl Definition {
             end_of_life: None,
             ports: BTreeMap::new(),
             env: BTreeMap::new(),
+            command: Vec::new(),
             ready: Ready::default(),
             name: name.clone(),
         };
@@ -212,6 +216,18 @@ impl Definition {
                         let value = value.as_str().ok_or_else(wrong)?;
                         definition.env.insert(variable.clone(), value.to_string());
                     }
+                }
+                "command" => {
+                    let words = value.as_array().map(|words| {
+                        words.iter().map(|word| word.as_str().map(str::to_string)).collect()
+                    });
+                    definition.command = words.flatten().ok_or_else(|| {
+                        fail(
+                            "the field \"command\" must be a list of texts: the command of the \
+                             container, in place of the image's own"
+                                .to_string(),
+                        )
+                    })?;
                 }
                 "ready" => {
                     let wrong = || {
@@ -381,7 +397,8 @@ impl Commands<'_> {
 
     /// Creates the container of the component `component`, and prints its
     /// id. The container is not started.
-    pub(crate) fn create(&self, component: &str, wanted: &Wanted, env: &BTreeMap<String, String>) -> Vec<String> {
+    pub(crate) fn create(&self, wanted: &Wanted, definition: &Definition) -> Vec<String> {
+        let component = &definition.name;
         // A container's name allows fewer characters than a component's.
         let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
         let name: String = format!("berth-{}-{component}", self.identity)
@@ -391,7 +408,7 @@ impl Commands<'_> {
         let mut command = self.of(&["create", "--name", &name]);
         let labels = [
             (IDENTITY, self.identity.to_string()),
-            (COMPONENT, component.to_string()),
+            (COMPONENT, component.clone()),
             (IMAGE, wanted.image.clone()),
             (VERSION, wanted.version.clone()),
             (REQUESTED, wanted.requested.clone()),
@@ -403,10 +420,11 @@ impl Commands<'_> {
         for (host, inside) in wanted.ports.values() {
             command.extend(["--publish".to_string(), format!("127.0.0.1:{host}:{inside}")]);
         }
-        for (variable, value) in env {
+        for (variable, value) in &definition.env {
             command.extend(["--env".to_string(), format!("{variable}={value}")]);
         }
         command.push(wanted.image_name());
+        command.extend(definition.command.iter().cloned());
         command
     }
 

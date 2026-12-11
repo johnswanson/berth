@@ -223,6 +223,8 @@ end
 ///   number that the instance gave the label.
 /// - `env`, a table from the names of variables to texts: the environment of
 ///   the container.
+/// - `command`, a list of texts: the command of the container, in place of
+///   the image's own.
 /// - `ready`, a table with `exec`, a command that succeeds when run in the
 ///   container once the container is ready, which is a list of the program
 ///   and its arguments; or `tcp`, the label of a port that accepts a

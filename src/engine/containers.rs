@@ -105,7 +105,7 @@ impl Helpers<'_> {
                     }
                     self.container_run(&commands.pull(&image))?;
                 }
-                let created = self.container_run(&commands.create(name, &wanted, &definition.env))?;
+                let created = self.container_run(&commands.create(&wanted, &definition))?;
                 (created.trim().to_string(), image)
             }
         };

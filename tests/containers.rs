@@ -694,7 +694,7 @@ fn a_definition_with_a_wrong_field_fails_as_the_file_loads() {
         (
             r#"{ name = "postgres", image = "postgres", version = "17", port = 5432 }"#,
             "container postgres: unknown field \"port\" (the fields are: name, image, version, \
-             end_of_life, ports, env, ready)",
+             end_of_life, ports, env, command, ready)",
         ),
         (
             r#"{ name = "postgres", image = "postgres", version = "17", ready = { tcp = "port" } }"#,
@@ -803,4 +803,24 @@ fn a_container_program_that_is_not_installed_is_named_in_the_error() {
     let error = result.unwrap_err().to_string();
     assert!(error.starts_with("cannot run /nonexistent/docker: "), "{error}");
     assert!(error.contains("\"container_program\""), "{error}");
+}
+
+#[test]
+fn the_command_of_a_definition_replaces_the_command_of_the_image() {
+    let fixture = Fixture::new(
+        r#"
+        return berth.container_component({
+          name = "postgres",
+          image = "postgres",
+          version = "17",
+          command = { "postgres", "-c", "fsync=off" },
+        })
+        "#,
+    );
+
+    fixture.run(&["up", "--with", "postgres"]);
+
+    let commands = fixture.commands();
+    let create = commands.iter().find(|command| command.starts_with("docker create")).unwrap();
+    assert!(create.ends_with(" postgres:17 postgres -c fsync=off"), "{create}");
 }
