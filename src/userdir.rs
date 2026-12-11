@@ -1,5 +1,6 @@
 //! The user directory: `berth` under the user's configuration home. Its
-//! config file lists the component files to load.
+//! config file lists the component files to load and the default options of
+//! `up`, and says where in a worktree the instance directory is.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,14 @@ const CONFIG_FILE: &str = "config.toml";
 pub(crate) struct UserDirectory {
     /// The components of every listed file that loaded, checked.
     pub components: Vec<Description>,
+    /// The default options of `up`, as the command-line words that the
+    /// config file lists. They are not parsed.
+    pub default_options: Vec<String>,
+    /// The instance directory, as a path from the root of the worktree, when
+    /// the config file gives one.
+    pub instance_dir: Option<PathBuf>,
+    /// The config file, when there is a user directory.
+    pub config_file: Option<PathBuf>,
     /// The first failure, when the config file or a listed file is broken.
     /// Its message names the file.
     pub error: Option<Error>,
@@ -35,6 +44,31 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 struct Config {
     /// The component files to load, as paths from the user directory.
     components: Vec<String>,
+    /// The default options of `up`, one command-line word each.
+    default_options: Vec<String>,
+    /// The instance directory, as a path from the root of the worktree.
+    instance_dir: Option<PathBuf>,
+}
+
+/// Reads `value` as a list of texts.
+fn texts(value: &toml::Value) -> Option<Vec<String>> {
+    value.as_array()?.iter().map(|item| item.as_str().map(str::to_string)).collect()
+}
+
+/// Reads `value` as a path that stays within the directory that it is
+/// relative to, and names another directory than that one.
+fn path_within(value: &toml::Value) -> Option<PathBuf> {
+    use std::path::Component::{CurDir, Normal};
+
+    let mut path = PathBuf::new();
+    for component in Path::new(value.as_str()?).components() {
+        match component {
+            Normal(name) => path.push(name),
+            CurDir => {}
+            _ => return None,
+        }
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
 }
 
 /// Reads the config file at `path`. A file that does not exist is an empty
@@ -52,16 +86,33 @@ fn read_config(path: &Path) -> Result<Config, Error> {
     for (field, value) in table {
         match field.as_str() {
             "components" => {
-                let names = value.as_array().and_then(|items| {
-                    items.iter().map(|item| item.as_str().map(str::to_string)).collect()
-                });
-                config.components = names.ok_or_else(|| {
+                config.components = texts(&value).ok_or_else(|| {
                     Error::new("the field \"components\" must be a list of file names")
                 })?;
             }
+            "default_options" => {
+                config.default_options = texts(&value).ok_or_else(|| {
+                    Error::new(
+                        "the field \"default_options\" must be a list of command-line \
+                         arguments, one text for each word",
+                    )
+                })?;
+            }
+            "instance_dir" => {
+                config.instance_dir = Some(path_within(&value).ok_or_else(|| {
+                    let given = match value.as_str() {
+                        Some(text) => format!("{text:?}"),
+                        None => "not text".to_string(),
+                    };
+                    Error::new(format!(
+                        "the field \"instance_dir\" must be a path within the worktree, \
+                         relative to the worktree's root, and it is {given}"
+                    ))
+                })?);
+            }
             _ => {
                 return Err(Error::new(format!(
-                    "unknown field \"{field}\" (the fields are: components)"
+                    "unknown field \"{field}\" (the fields are: components, default_options, instance_dir)"
                 )));
             }
         }
@@ -84,7 +135,13 @@ struct Loaded {
 /// the check of the contract, or when one of its components has the name of
 /// an earlier component. No component of a broken file is returned.
 pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> UserDirectory {
-    let mut directory = UserDirectory { components: Vec::new(), error: None };
+    let mut directory = UserDirectory {
+        components: Vec::new(),
+        default_options: Vec::new(),
+        instance_dir: None,
+        config_file: None,
+        error: None,
+    };
     let Some(dir) = user_dir(env) else {
         return directory;
     };
@@ -93,6 +150,9 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
         directory.error = Some(in_file(&config_file, error));
         Config::default()
     });
+    directory.default_options = config.default_options;
+    directory.instance_dir = config.instance_dir;
+    directory.config_file = Some(config_file);
 
     let existing: Vec<String> = existing
         .iter()
@@ -120,7 +180,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
 }
 
 /// Adds the name of the file to the message of `error`.
-fn in_file(file: &Path, error: Error) -> Error {
+pub(crate) fn in_file(file: &Path, error: Error) -> Error {
     Error::new(format!("{}: {error}", file.display()))
 }
 

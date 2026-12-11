@@ -9,8 +9,9 @@ use serde_json::json;
 use crate::Error;
 use crate::component::Data;
 
-/// The saved options of `up` from one source: the command line, or the
-/// instance's saved options. A one-run option is never part of a layer, so
+/// The saved options of `up` from one source: the command line, the
+/// instance's saved options, the user's default options, or the defaults that
+/// the option specifications declare. A one-run option is never part of a layer, so
 /// it cannot be saved.
 ///
 /// A name is on at most one of the two lists.
@@ -165,12 +166,6 @@ impl Layer {
                 file.display()
             ))
         })
-    }
-
-    /// Writes the layer to `file` as the saved options.
-    pub fn save(&self, file: &Path) -> Result<(), Error> {
-        std::fs::write(file, format!("{:#}\n", self.to_data()))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
 }
 

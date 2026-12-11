@@ -70,7 +70,8 @@ impl Ports {
             .collect()
     }
 
-    fn to_data(&self) -> Data {
+    /// The ports as the instance saves them, for [`Ports::load`] to read.
+    pub fn to_data(&self) -> Data {
         let mut components = serde_json::Map::new();
         for (component, labels) in &self.by_component {
             let mut record = serde_json::Map::new();
@@ -100,8 +101,8 @@ impl Ports {
         Some(ports)
     }
 
-    /// Reads the ports that `save` wrote to `file`. Without the file, the
-    /// instance has given out no port.
+    /// Reads the ports that the instance saved in `file`. Without the file,
+    /// the instance has given out no port.
     pub fn load(file: &Path) -> Result<Ports, Error> {
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
@@ -114,11 +115,6 @@ impl Ports {
                 file.display()
             ))
         })
-    }
-
-    pub fn save(&self, file: &Path) -> Result<(), Error> {
-        std::fs::write(file, format!("{:#}\n", self.to_data()))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
 }
 
@@ -581,7 +577,7 @@ mod tests {
             assigned(&[("backend", WEB), ("db", &["sql"])], &Ports::default(), &|_| true).unwrap();
         let ports = assigned(&[("backend", WEB)], &ports, &|_| true).unwrap();
 
-        ports.save(&file).unwrap();
+        std::fs::write(&file, ports.to_data().to_string()).unwrap();
 
         assert_eq!(Ports::load(&file).unwrap(), ports);
         assert_eq!(Ports::load(&dir.path().join("none.json")).unwrap(), Ports::default());

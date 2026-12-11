@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Ports, View};
@@ -62,6 +63,8 @@ pub struct Invocation<'a> {
     /// also says where the user directory is: `berth` under
     /// `XDG_CONFIG_HOME` when that holds an absolute path, else under
     /// `.config` in `HOME`. With neither variable there is no user directory.
+    /// `up` runs git with this environment, to ask whether the repository
+    /// ignores the instance directory.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
@@ -106,7 +109,7 @@ pub fn run_with_ports(
     clock: &dyn Clock,
     port_is_free: &dyn Fn(u16) -> bool,
 ) -> Result<(), Error> {
-    let user = crate::userdir::load(invocation.env, invocation.components);
+    let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
     let specs: Vec<&Spec> = match &checked {
@@ -118,6 +121,16 @@ pub fn run_with_ports(
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
         Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
+    };
+    let defaults = match (&checked, &user.config_file) {
+        (Ok(components), Some(config_file)) => {
+            parse_defaults(&user.default_options, &specs, components).unwrap_or_else(|error| {
+                let error = Error::new(format!("the field \"default_options\": {error}"));
+                user.error.get_or_insert(crate::userdir::in_file(config_file, error));
+                Layer::default()
+            })
+        }
+        _ => Layer::default(),
     };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
@@ -145,11 +158,15 @@ pub fn run_with_ports(
         return Err(error.clone());
     }
     let components = checked?;
+    let instance_dir = user.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
     let instance = Instance {
         identity: identity_for_root(&root),
-        dir: root.join(INSTANCE_DIR),
+        dir: root.join(&instance_dir),
+        relative_dir: instance_dir,
         root,
+        defaults,
         env: invocation.env,
+        environment: RefCell::default(),
         containment: invocation.containment,
         clock,
         port_is_free,
@@ -161,6 +178,8 @@ pub fn run_with_ports(
         Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Help => unreachable!("handled above"),
     };
+    // Every error of a command leaves here, so no message holds a secret.
+    let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
     result.and(user.error.map_or(Ok(()), Err))
 }
@@ -255,6 +274,30 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
     Ok((root, subcommand, options))
 }
 
+/// Reads the user's default options of `up` from `words`, the command-line
+/// words that the config file lists, with the parser of the command line.
+/// Fails for an option that is not a saved option of `up`.
+fn parse_defaults(
+    words: &[String],
+    specs: &[&Spec],
+    components: &[Component],
+) -> Result<Layer, Error> {
+    let args = [&["up".to_string()], words].concat();
+    let (_, subcommand, options) = parse(&args, specs)?;
+    let one_run = [
+        ("--help", subcommand == Subcommand::Help),
+        ("--wait", options.wait),
+        ("--timeout", options.timeout.is_some()),
+    ];
+    if let Some((option, _)) = one_run.iter().find(|(_, given)| *given) {
+        return Err(Error::new(format!(
+            "{option} is an option for one run, and cannot be a default"
+        )));
+    }
+    options.check_names(components)?;
+    Ok(options.layer)
+}
+
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
     out.write_all(text.as_bytes())
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
@@ -268,22 +311,30 @@ pub struct Helpers<'a> {
 impl Helpers<'_> {
     /// Starts `command`, a program and its arguments, in the background as a
     /// process of the instance, in the group of the component `component`.
-    /// The process runs in the worktree's root with the caller's environment,
-    /// and its output replaces the component's log file. Returns the process
-    /// id.
+    /// The process runs in the worktree's root, and its output replaces the
+    /// component's log file. Its environment is the caller's, without the
+    /// variables that the settings declare for removal, then the settings'
+    /// environment, then their secret environment. Returns the process id.
     pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
         let instance = self.instance;
         let logs = instance.dir.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+        let env = instance.environment.borrow().for_process(instance.env);
         instance.containment.start(&Start {
             identity: &instance.identity,
             component,
             command,
-            env: instance.env,
+            env: &env,
             cwd: &instance.root,
             log: &logs.join(format!("{component}.log")),
         })
+    }
+
+    /// Whether the instance has a process in the group of the component
+    /// `component`.
+    pub fn has_processes(&self, component: &str) -> Result<bool, Error> {
+        Ok(self.instance.with_processes()?.iter().any(|name| name == component))
     }
 
     /// Stops the processes of the instance that are in the group of the
@@ -335,7 +386,14 @@ struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
+    /// The instance directory, as a path from the root.
+    relative_dir: PathBuf,
+    /// The user's default options of `up`.
+    defaults: Layer,
     env: &'a BTreeMap<String, String>,
+    /// What the settings of the run say about the environment. Empty until a
+    /// configure hook has run.
+    environment: RefCell<Environment>,
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
     port_is_free: &'a dyn Fn(u16) -> bool,
@@ -402,6 +460,26 @@ impl Instance<'_> {
         self.dir.join("state.json")
     }
 
+    /// Writes the file that a shell sources to get the environment of the
+    /// instance, from the settings of the run. `up` and `restart` call it
+    /// after the configure hooks.
+    fn write_environment_file(&self) -> Result<(), Error> {
+        self.environment.borrow().write_file(&self.dir.join("env"))
+    }
+
+    /// Writes `data` to `file`, a saved file of the instance, with the
+    /// secrets of the run redacted. Every saved file is written here.
+    fn save(&self, file: &Path, data: &Data) -> Result<(), Error> {
+        self.environment.borrow().save(file, data)
+    }
+
+    /// What a restart value hook receives: `settings` with each secret
+    /// replaced by its fingerprint.
+    #[allow(dead_code)] // Called once `up` plans a rerun (mb-dq5.6).
+    fn settings_for_restart_value(&self, settings: &Data) -> Data {
+        self.environment.borrow().with_fingerprints(settings)
+    }
+
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
         hook.call(&Helpers { instance: self }, argument)
     }
@@ -448,6 +526,9 @@ impl Instance<'_> {
                     component.name
                 )));
             }
+            let environment = Environment::of(&settings)
+                .map_err(|e| Error::new(format!("component {}: {e}", component.name)))?;
+            self.environment.replace(environment);
         }
         Ok(settings)
     }
@@ -491,13 +572,16 @@ impl Instance<'_> {
         self.read_saved_ports();
         let options_file = self.options_file();
         let last = Layer::load(&options_file)?;
+        let saved = last.under(&options.layer);
+        for argument in self.defaults.kept_under(&saved).arguments() {
+            print(out, &format!("from the config file: {argument}\n"))?;
+        }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let saved = last.under(&options.layer);
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
-        let resolved = declared(&specs).under(&saved);
+        let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, &resolved)? {
@@ -505,7 +589,10 @@ impl Instance<'_> {
             }
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.settings(resolved.to_data());
+        let mut settings = self.settings(resolved.to_data());
+        settings[ENV] = json!({});
+        settings[SECRET_ENV] = json!({});
+        settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
         self.assign_ports(components, &ordered, &settings)?;
         let settings = self.configure(&ordered, settings)?;
         let context = json!({ "settings": settings, "state": null });
@@ -516,9 +603,10 @@ impl Instance<'_> {
         self.ports.borrow().check_free(&starting, self.port_is_free)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root)?;
-        saved.save(&options_file)?;
-        self.ports.borrow().ports().save(&self.ports_file())?;
+        ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
+        self.save(&options_file, &saved.to_data())?;
+        self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
+        self.write_environment_file()?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -544,9 +632,7 @@ impl Instance<'_> {
         );
 
         let state = json!({ "components": started });
-        let state_file = self.state_file();
-        std::fs::write(&state_file, format!("{state:#}\n"))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
+        self.save(&self.state_file(), &state)?;
         outcome?;
 
         if options.wait {

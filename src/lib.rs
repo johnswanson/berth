@@ -3,6 +3,7 @@
 mod component;
 pub mod containment;
 mod engine;
+mod environment;
 mod error;
 mod help;
 mod identity;

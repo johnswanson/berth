@@ -218,7 +218,7 @@ fn an_unknown_field_of_the_config_file_is_an_error() {
 
     assert_eq!(
         fixture.error(&["up"]),
-        format!("{}: unknown field \"componets\" (the fields are: components)", config.display())
+        format!("{}: unknown field \"componets\" (the fields are: components, default_options, instance_dir)", config.display())
     );
 }
 
@@ -463,7 +463,7 @@ fn stop_goes_on_when_the_config_file_is_broken() {
     assert_eq!(fixture.calls(), ["kill every process"]);
     assert_eq!(
         result.unwrap_err().to_string(),
-        format!("{}: unknown field \"files\" (the fields are: components)", config.display())
+        format!("{}: unknown field \"files\" (the fields are: components, default_options, instance_dir)", config.display())
     );
 }
 
