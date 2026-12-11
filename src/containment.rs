@@ -1,0 +1,241 @@
+//! Containment: which processes belong to an instance, and how they are
+//! started and stopped as a group.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::Error;
+
+/// The environment variable that names the identity of the instance that a
+/// process belongs to. Every implementation sets it on every command that it
+/// starts.
+pub const IDENTITY_VAR: &str = "BERTH_IDENTITY";
+
+/// The environment variable that names the component that started a process.
+pub const COMPONENT_VAR: &str = "BERTH_COMPONENT";
+
+/// A command to start as a process of an instance.
+pub struct Start<'a> {
+    pub identity: &'a str,
+    /// The component that the process belongs to within the instance.
+    pub component: &'a str,
+    /// The program and its arguments.
+    pub command: &'a [String],
+    /// The whole environment of the process, apart from the variables that
+    /// containment adds. Nothing is inherited from the calling process.
+    pub env: &'a BTreeMap<String, String>,
+    pub cwd: &'a Path,
+    /// The file that receives the process's output and errors. Its previous
+    /// content is discarded.
+    pub log: &'a Path,
+}
+
+/// A process that belongs to an instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub pid: u32,
+    /// The component that started the process, when that is known.
+    pub component: Option<String>,
+}
+
+/// What a memory limit covers under an implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCoverage {
+    /// The limit applies to every process of the instance together.
+    WholeInstance,
+    /// The implementation cannot limit memory. A component can still apply
+    /// the limit to its own process, such as a maximum heap size.
+    NotEnforced,
+}
+
+/// One way to keep the processes of an instance together.
+///
+/// Every implementation sets [`IDENTITY_VAR`] and [`COMPONENT_VAR`] on the
+/// commands that it starts, and `members` and `stop` find processes by
+/// [`IDENTITY_VAR`], so that one implementation finds what another started.
+pub trait Containment {
+    /// Starts the command in the background, and returns its process id once
+    /// the program is running. Does not wait for the command to finish.
+    fn start(&self, start: &Start) -> Result<u32, Error>;
+
+    /// Lists the processes of the instance `identity`.
+    fn members(&self, identity: &str) -> Result<Vec<Member>, Error>;
+
+    /// Stops the processes of the instance `identity`: those of `component`,
+    /// or all of them when `component` is `None`. Sends each a termination
+    /// signal, waits for up to `grace`, and then kills the ones that remain.
+    /// Returns once none remains. Succeeds when there was nothing to stop.
+    fn stop(&self, identity: &str, component: Option<&str>, grace: Duration)
+    -> Result<(), Error>;
+
+    /// Sets the memory limit of the instance `identity` to `bytes`, or
+    /// removes the limit when `bytes` is `None`. Returns what the limit
+    /// covers.
+    fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error>;
+}
+
+/// Containment without help from the kernel. Each command starts in its own
+/// session and process group, and members are found only by [`IDENTITY_VAR`].
+/// A descendant that removes the variable from its environment leaves the
+/// instance.
+pub struct BestEffort;
+
+/// How often `stop` looks again at which members remain.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How long `stop` goes on killing after the grace period before it reports
+/// the processes that remain.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Containment for BestEffort {
+    fn start(&self, start: &Start) -> Result<u32, Error> {
+        let fail = |reason: &dyn std::fmt::Display| {
+            Error::new(format!("cannot start {}: {reason}", start.component))
+        };
+        let (program, args) = start.command.split_first().ok_or_else(|| fail(&"the command is empty"))?;
+        let log = File::create(start.log)
+            .map_err(|e| fail(&format!("cannot write {}: {e}", start.log.display())))?;
+        let errors = log.try_clone().map_err(|e| fail(&e))?;
+
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .envs(start.env)
+            .env(IDENTITY_VAR, start.identity)
+            .env(COMPONENT_VAR, start.component)
+            .current_dir(start.cwd)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(errors);
+        // SAFETY: setsid is async-signal-safe, and the closure does nothing
+        // else between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().map_err(|e| fail(&format!("{program}: {e}")))?;
+        let pid = child.id();
+        // Reap the child if it exits while this process is still alive, so
+        // that it does not remain as a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(pid)
+    }
+
+    fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
+        processes_with_identity(identity)
+    }
+
+    fn stop(
+        &self,
+        identity: &str,
+        component: Option<&str>,
+        grace: Duration,
+    ) -> Result<(), Error> {
+        let own_pid = std::process::id();
+        let remaining = || -> Result<Vec<u32>, Error> {
+            Ok(processes_with_identity(identity)?
+                .into_iter()
+                .filter(|member| component.is_none() || member.component.as_deref() == component)
+                // A berth that an instance's own process runs must live to
+                // finish the stop.
+                .filter(|member| member.pid != own_pid)
+                .map(|member| member.pid)
+                .collect())
+        };
+
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + grace;
+        loop {
+            let pids = remaining()?;
+            if pids.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            // A member that appeared since the last look is asked too.
+            for pid in pids {
+                if !asked.contains(&pid) {
+                    signal(pid, libc::SIGTERM);
+                    asked.push(pid);
+                }
+            }
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+
+        let deadline = Instant::now() + KILL_TIMEOUT;
+        loop {
+            let pids = remaining()?;
+            if pids.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+                return Err(Error::new(format!(
+                    "cannot kill these processes of {identity}: {}",
+                    pids.join(", ")
+                )));
+            }
+            for pid in pids {
+                signal(pid, libc::SIGKILL);
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
+        Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+fn signal(pid: u32, signal: libc::c_int) {
+    // A failure means that the process is already gone, which is the goal.
+    unsafe { libc::kill(pid as libc::pid_t, signal) };
+}
+
+/// Lists the processes whose environment sets [`IDENTITY_VAR`] to `identity`.
+/// Sees only the processes of the current user, and skips zombies.
+#[cfg(target_os = "linux")]
+fn processes_with_identity(identity: &str) -> Result<Vec<Member>, Error> {
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|e| Error::new(format!("cannot list processes: cannot read /proc: {e}")))?;
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Unreadable for another user's process, and empty for a zombie.
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        let value_of = |name: &str| {
+            environ.split(|byte| *byte == 0).find_map(|variable| {
+                let value = variable.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+                Some(String::from_utf8_lossy(value).into_owned())
+            })
+        };
+        if value_of(IDENTITY_VAR).as_deref() == Some(identity) {
+            members.push(Member { pid, component: value_of(COMPONENT_VAR) });
+        }
+    }
+    Ok(members)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn processes_with_identity(_identity: &str) -> Result<Vec<Member>, Error> {
+    Err(Error::new(
+        "cannot list processes: berth can read process environments only on Linux so far",
+    ))
+}
