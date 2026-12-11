@@ -78,8 +78,7 @@ impl Instance<'_> {
         let settings = self.saved_settings()?;
         let state = State::load(&self.state_file())?;
         let ports = self.ports.borrow().ports().to_data();
-        let (options, _) = self.resolve(components, &Layer::load(&self.options_file())?)?;
-        let on = self.on(components, &options)?;
+        let on = self.select(components, &Layer::load(&self.options_file())?)?.on;
 
         let mut records = serde_json::Map::new();
         for component in every(components)? {

@@ -605,6 +605,29 @@ struct Stop<'c> {
     off: bool,
 }
 
+/// The components of a run of `up` or `restart`, and its options.
+struct Selection<'c> {
+    /// The options that hooks receive.
+    options: Layer,
+    /// The memory limit that the options give, in bytes.
+    limit: Option<u64>,
+    /// The components that are on, in the order of their definition.
+    on: Vec<&'c Component>,
+}
+
+/// What a run of `up` or `restart` runs with, settled before the run stops
+/// or starts anything.
+struct Prepared<'c> {
+    /// The components that are on, in order.
+    ordered: Vec<&'c Component>,
+    /// The settings after the configure hooks.
+    settings: Data,
+    /// The saved state, which the run changes as it starts and stops.
+    state: State,
+    /// The ports as the instance had saved them before the run.
+    saved_ports: Ports,
+}
+
 /// What a run of `up` does.
 struct Plan<'c> {
     /// The settings that the running components were started with, as far
@@ -764,18 +787,58 @@ impl Instance<'_> {
         })
     }
 
-    /// The options of a run of `up` or `restart` whose saved options are
-    /// `saved`: the options that hooks receive, and the memory limit that
-    /// the options give, in bytes.
-    fn resolve(&self, components: &[Component], saved: &Layer) -> Result<(Layer, Option<u64>), Error> {
+    /// Selects the components of a run of `up` or `restart` whose saved
+    /// options are `saved`.
+    fn select<'c>(&self, components: &'c [Component], saved: &Layer) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
-        let mut resolved = declared(&specs).under(&self.defaults).under(saved);
+        let mut options = declared(&specs).under(&self.defaults).under(saved);
         // Hooks read the limit from the containment settings.
-        let limit = match resolved.values.remove(memory::OPTION) {
+        let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,
             None => None,
         };
-        Ok((resolved, limit))
+        let on = self.on(components, &options)?;
+        Ok(Selection { options, limit, on })
+    }
+
+    /// Settles what a run of `up` or `restart` with `selection` runs with:
+    /// orders the components, gives the ports their numbers, and runs the
+    /// configure hooks. With `only`, the user's mapper is asked about the
+    /// ports of that component alone. Changes no saved file and no process.
+    fn prepare<'c>(
+        &self,
+        components: &'c [Component],
+        selection: Selection<'c>,
+        only: Option<&str>,
+    ) -> Result<Prepared<'c>, Error> {
+        let ordered = order(&selection.on, OnCycle::Fail)?;
+        let settings = self.settings_of_run(selection.options.to_data(), selection.limit);
+        let saved_ports = self.assign_ports(components, &ordered, &settings, only)?;
+        let settings = self.configure(&ordered, settings)?;
+        let state = State::load(&self.state_file())?;
+        Ok(Prepared { ordered, settings, state, saved_ports })
+    }
+
+    /// Saves what `up` and `restart` save before they stop or start anything:
+    /// the files of the run, with `options` as the saved options, and the
+    /// memory limit, which containment is given. Returns the limit, in
+    /// bytes, with what it covers.
+    fn save_run(&self, options: &Layer, run: &Prepared) -> Result<Option<(u64, MemoryCoverage)>, Error> {
+        self.save_files(options, &run.settings)?;
+        self.apply_memory_limit(&run.settings)
+    }
+
+    /// Carries out `act` on the state of `run`, and saves the state whether
+    /// or not `act` fails, so that the components that did start are
+    /// recorded.
+    fn finish<'c>(
+        &self,
+        run: &mut Prepared<'c>,
+        act: impl FnOnce(&mut Prepared<'c>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let outcome = act(run);
+        self.save(&self.state_file(), &run.state.to_data())?;
+        outcome
     }
 
     /// The settings of a run of `up` or `restart` with `options` and the
@@ -886,17 +949,10 @@ impl Instance<'_> {
         Ok(value)
     }
 
-    /// Decides what a run of `up` with `settings` does with each of
-    /// `components`, of which `ordered` are the ones that are on, in order.
-    /// `saved_ports` are the ports before this run. Changes nothing.
-    fn plan<'c>(
-        &self,
-        components: &'c [Component],
-        ordered: &[&'c Component],
-        settings: &Data,
-        state: &State,
-        saved_ports: &Ports,
-    ) -> Result<Plan<'c>, Error> {
+    /// Decides what the run of `up` that `run` holds does with each of
+    /// `components`. Changes nothing.
+    fn plan<'c>(&self, components: &'c [Component], run: &Prepared<'c>) -> Result<Plan<'c>, Error> {
+        let Prepared { ordered, settings, state, saved_ports } = run;
         let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
         let with_processes = self.with_processes()?;
         let is_running = |component: &Component| {
@@ -983,17 +1039,11 @@ impl Instance<'_> {
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
         }
-        let (resolved, limit) = self.resolve(components, &saved)?;
-        let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
-        let settings = self.settings_of_run(resolved.to_data(), limit);
-        let saved_ports = self.assign_ports(components, &ordered, &settings, None)?;
-        let settings = self.configure(&ordered, settings)?;
-        let mut state = State::load(&self.state_file())?;
-        let plan = self.plan(components, &ordered, &settings, &state, &saved_ports)?;
-        self.check_ports_free(&plan, &saved_ports)?;
+        let mut run = self.prepare(components, self.select(components, &saved)?, None)?;
+        let plan = self.plan(components, &run)?;
+        self.check_ports_free(&plan, &run.saved_ports)?;
 
-        self.save_files(&saved, &settings)?;
-        if let Some((bytes, MemoryCoverage::NotEnforced)) = self.apply_memory_limit(&settings)? {
+        if let Some((bytes, MemoryCoverage::NotEnforced)) = self.save_run(&saved, &run)? {
             print(
                 out,
                 &format!(
@@ -1016,15 +1066,11 @@ impl Instance<'_> {
         let timeout = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let begun = self.clock.now();
         let mut since: BTreeMap<&str, Duration> =
-            ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
-        // A failure of a stop, of a start, or of a wait does not keep the
-        // state of the components that did start from being saved.
-        let outcome = self.act(&plan, &ordered, &settings, timeout, &mut state, &mut since, out);
-        self.save(&self.state_file(), &state.to_data())?;
-        outcome?;
+            run.ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
+        self.finish(&mut run, |run| self.act(&plan, run, timeout, &mut since, out))?;
 
         if options.wait {
-            self.wait_until_ready(&ordered, timeout, &settings, &state, &since)?;
+            self.wait_until_ready(&run.ordered, timeout, &run.settings, &run.state, &since)?;
         }
         Ok(())
     }
@@ -1033,17 +1079,15 @@ impl Instance<'_> {
     /// plan starts, in order, each once every component that it comes after
     /// is ready. Records each start in `state`, and the time of the start in
     /// `since`.
-    #[allow(clippy::too_many_arguments)]
     fn act<'c>(
         &self,
         plan: &Plan<'c>,
-        ordered: &[&'c Component],
-        settings: &Data,
+        run: &mut Prepared<'c>,
         timeout: Duration,
-        state: &mut State,
         since: &mut BTreeMap<&'c str, Duration>,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
+        let Prepared { ordered, settings, state, .. } = run;
         for Stop { component, off } in &plan.stops {
             self.stop_one(component, &plan.prior, state)?;
             if *off {
@@ -1131,10 +1175,10 @@ impl Instance<'_> {
         }
         self.read_saved_ports();
         let saved = Layer::load(&self.options_file())?;
-        let (resolved, limit) = self.resolve(components, &saved)?;
-        let on = self.on(components, &resolved)?;
-        if !on.iter().any(|on| on.name == name) {
-            let by_predicate = component.on.is_some() && !resolved.without.iter().any(|n| n == name);
+        let selection = self.select(components, &saved)?;
+        if !selection.on.iter().any(|on| on.name == name) {
+            let by_predicate =
+                component.on.is_some() && !selection.options.without.iter().any(|n| n == name);
             return Err(Error::new(match (by_predicate, &component.off_message) {
                 (true, Some(message)) => message.clone(),
                 (true, None) => format!(
@@ -1147,22 +1191,16 @@ impl Instance<'_> {
                 ),
             }));
         }
-        let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.settings_of_run(resolved.to_data(), limit);
-        let saved_ports = self.assign_ports(components, &ordered, &settings, Some(name))?;
-        let settings = self.configure(&ordered, settings)?;
-        let mut state = State::load(&self.state_file())?;
-        self.ports.borrow().check_free(&[], &[name], &saved_ports, self.port_is_free)?;
-        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
-        let restart_value = self.restart_value(component, &settings)?;
+        let mut run = self.prepare(components, selection, Some(name))?;
+        self.ports.borrow().check_free(&[], &[name], &run.saved_ports, self.port_is_free)?;
+        let prior = self.prior_settings()?.unwrap_or_else(|| run.settings.clone());
+        let restart_value = self.restart_value(component, &run.settings)?;
 
-        self.save_files(&saved, &settings)?;
-        self.apply_memory_limit(&settings)?;
-        let outcome = self
-            .stop_one(component, &prior, &state)
-            .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state, out));
-        self.save(&self.state_file(), &state.to_data())?;
-        outcome?;
+        self.save_run(&saved, &run)?;
+        self.finish(&mut run, |run| {
+            self.stop_one(component, &prior, &run.state)?;
+            self.start_one(component, &run.settings, &restart_value, &mut run.state, out)
+        })?;
         print(out, &format!("{name}: restarted\n"))
     }
 
