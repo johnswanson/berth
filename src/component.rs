@@ -50,6 +50,30 @@ impl From<Hook> for Field {
 
 /// A component as its author wrote it: fields by name, not yet checked.
 /// `berth::run` checks every description before it does anything.
+///
+/// The fields that the engine acts on:
+///
+/// - `name`, text, required: unique among the components.
+/// - `after`, `before`, lists of names: this component comes after, or
+///   before, each named component that is on for the run.
+/// - `on_by_default`, true or false, true when absent: false turns the
+///   component off unless `--with` names it.
+/// - `on`, a hook from the options to true or false: decides whether the
+///   component is on, in place of `on_by_default` and `--with`.
+/// - `configure`, a hook from the settings to the settings, changed.
+/// - `start`, a hook from a context to the component's state.
+/// - `status`, a hook from a context to a record whose `state` is `running`
+///   or `stopped`.
+/// - `stop`, a hook from a context. Its result is ignored.
+///
+/// The settings are a record with `root`, `instance_dir`, `identity`,
+/// `options`, and whatever configure hooks added. The options of `up` are a
+/// record with `with`, a list of records with a `name` and, when one was
+/// given, a `version`, and `without`, a list of names. A context is a record
+/// with `settings`, `state`, and, for `stop`, `down`.
+///
+/// The fields `off_message`, `ports`, `restart_value`, `ready`, and `logs`
+/// are checked, and the engine does not act on them yet.
 #[derive(Clone, Default)]
 pub struct Description {
     fields: Vec<(String, Field)>,
