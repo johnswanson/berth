@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use berth::containment::{Containment, Member, MemoryCoverage, Start};
-use berth::{Description, Error, Invocation};
+use berth::{Clock, Description, Error, Invocation};
 
 /// A containment that starts nothing. It records each command that it is
 /// asked to start, answers with the process id 4242, and records each stop.
@@ -34,6 +34,18 @@ impl Containment for Recording {
     }
     fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
         Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+/// A clock for commands that never wait.
+struct NoWaits;
+
+impl Clock for NoWaits {
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, _duration: Duration) {
+        panic!("a test of the user directory waited")
     }
 }
 
@@ -105,7 +117,8 @@ impl Fixture {
     }
 
     /// Runs berth in the worktree with the fixture's configuration home, and
-    /// returns what it printed with its result.
+    /// returns what it printed with its result. Every port is free, so that
+    /// no test probes a port of the machine.
     fn run_with(
         &self,
         components: &[Description],
@@ -114,14 +127,18 @@ impl Fixture {
     ) -> (String, Result<(), Error>) {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let mut out = Vec::new();
-        let result = berth::run(Invocation {
-            args: &args,
-            root: Some(self.worktree.path()),
-            components,
-            env,
-            containment: &self.containment,
-            out: &mut out,
-        });
+        let result = berth::run_with_ports(
+            Invocation {
+                args: &args,
+                root: Some(self.worktree.path()),
+                components,
+                env,
+                containment: &self.containment,
+                out: &mut out,
+            },
+            &NoWaits,
+            &|_| true,
+        );
         (String::from_utf8(out).unwrap(), result)
     }
 
