@@ -391,6 +391,36 @@ fn under_systemd_a_descendant_without_the_identity_variable_is_still_a_member_an
 }
 
 #[test]
+fn under_best_effort_a_descendant_without_the_identity_variable_is_a_member_while_its_session_has_a_marked_process() {
+    let instance = Instance::new(&BestEffort);
+    let bystander = Bystander::in_dir(instance.dir.path());
+    let web = instance.start(
+        "web",
+        &sh("env -i \"$(command -v sleep)\" 30 & echo $! > cleared.pid
+             wait"),
+    );
+    let cleared = pid_from_file(&instance.path("cleared.pid"));
+    wait_for("the descendant to clear its environment", || {
+        std::fs::read_link(format!("/proc/{cleared}/exe")).is_ok_and(|exe| exe.ends_with("sleep"))
+            && std::fs::read(format!("/proc/{cleared}/environ")).is_ok_and(|environ| environ.is_empty())
+    });
+
+    let mut members = BestEffort.members(&instance.identity).unwrap();
+    members.sort_by_key(|member| member.pid);
+    let mut expected = vec![
+        Member { pid: web, component: Some("web".to_string()) },
+        Member { pid: cleared, component: Some("web".to_string()) },
+    ];
+    expected.sort_by_key(|member| member.pid);
+    assert_eq!(members, expected);
+
+    instance.stop(GRACE);
+
+    wait_for("the descendant to die", || !alive(cleared));
+    assert!(alive(bystander.pid()), "stop killed an unrelated process");
+}
+
+#[test]
 fn a_process_started_under_best_effort_is_listed_and_stopped_under_systemd() {
     if !systemd_is_usable() {
         return;

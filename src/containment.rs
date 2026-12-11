@@ -61,7 +61,8 @@ pub enum MemoryCoverage {
 ///
 /// Every implementation sets [`IDENTITY_VAR`] and [`COMPONENT_VAR`] on the
 /// commands that it starts. In every implementation, `members` and `stop`
-/// find processes by [`IDENTITY_VAR`] and, when systemd can be asked, in the
+/// find processes by [`IDENTITY_VAR`], by a session or a process group that
+/// they share with such a process, and, when systemd can be asked, in the
 /// slice of the instance, so that one implementation finds what another
 /// started.
 pub trait Containment {
@@ -132,9 +133,15 @@ pub fn detect(env: &BTreeMap<String, String>) -> Kind {
 }
 
 /// Containment without help from the kernel. Each command starts in its own
-/// session and process group, and only [`IDENTITY_VAR`] marks it as a member.
-/// A descendant that removes the variable from its environment leaves the
-/// instance.
+/// session and process group, and [`IDENTITY_VAR`] marks it as a member. A
+/// process without the variable is a member while it shares a session or a
+/// process group with a process that has the variable.
+///
+/// A descendant leaves the instance, so that `members` does not list it and
+/// `stop` does not kill it, when it has removed the variable from its
+/// environment and either leads a session and a process group of its own, or
+/// has outlived every process of its session and its group that has the
+/// variable.
 pub struct BestEffort;
 
 /// How often `stop` looks again at which members remain.
@@ -309,22 +316,48 @@ fn signal(pid: u32, signal: libc::c_int) {
     unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
-/// Lists the processes whose environment sets [`IDENTITY_VAR`] to `identity`.
-/// Sees only the processes of the current user, and skips zombies.
+/// Lists the processes whose environment sets [`IDENTITY_VAR`] to `identity`,
+/// and the processes that share a session or a process group with one of
+/// those: a descendant that removed the variable stays in the session of
+/// its command unless it starts a session of its own. Such a process has the
+/// component of the process that it shares with. Sees only the processes of
+/// the current user, and skips zombies.
 #[cfg(target_os = "linux")]
 fn processes_with_identity(identity: &str) -> Result<Vec<Member>, Error> {
+    /// A process, with its process group and its session.
+    struct Process {
+        pid: u32,
+        group: u32,
+        session: u32,
+    }
+
     let entries = std::fs::read_dir("/proc")
         .map_err(|e| Error::new(format!("cannot list processes: cannot read /proc: {e}")))?;
-    let mut members = Vec::new();
+    let mut marked: Vec<(Process, Option<String>)> = Vec::new();
+    let mut others: Vec<Process> = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
         else {
             continue;
         };
-        // Unreadable for another user's process, and empty for a zombie.
+        // Unreadable for another user's process.
         let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
             continue;
         };
+        // The fields after the parenthesized command name: the state, the
+        // parent, the process group, the session.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let mut fields = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or_default().split_whitespace();
+        if fields.next().is_none_or(|state| state == "Z") {
+            continue;
+        }
+        let mut number = || fields.next().and_then(|field| field.parse::<u32>().ok());
+        let (Some(_parent), Some(group), Some(session)) = (number(), number(), number()) else {
+            continue;
+        };
+        let process = Process { pid, group, session };
         let value_of = |name: &str| {
             environ.split(|byte| *byte == 0).find_map(|variable| {
                 let value = variable.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
@@ -332,9 +365,21 @@ fn processes_with_identity(identity: &str) -> Result<Vec<Member>, Error> {
             })
         };
         if value_of(IDENTITY_VAR).as_deref() == Some(identity) {
-            members.push(Member { pid, component: value_of(COMPONENT_VAR) });
+            marked.push((process, value_of(COMPONENT_VAR)));
+        } else {
+            others.push(process);
         }
     }
+    let mut members: Vec<Member> = Vec::new();
+    for other in others {
+        let shares = |(process, _): &&(Process, Option<String>)| {
+            process.session == other.session || process.group == other.group
+        };
+        if let Some((_, component)) = marked.iter().find(shares) {
+            members.push(Member { pid: other.pid, component: component.clone() });
+        }
+    }
+    members.extend(marked.into_iter().map(|(process, component)| Member { pid: process.pid, component }));
     Ok(members)
 }
 
