@@ -112,16 +112,57 @@ impl Fixture {
     /// Runs berth in the worktree with the fixture's configuration home, and
     /// returns what it printed.
     fn run(&self, components: &[Description], args: &[&str]) -> Result<String, Error> {
+        self.run_in(&self.env(), &NoProcesses, components, args)
+    }
+
+    /// Runs berth in the worktree with the environment `env` and the
+    /// containment `containment`, and returns what it printed.
+    fn run_in(
+        &self,
+        env: &BTreeMap<String, String>,
+        containment: &dyn Containment,
+        components: &[Description],
+        args: &[&str],
+    ) -> Result<String, Error> {
         let mut out = Vec::new();
         berth::run(Invocation {
             args: &common::argv(args),
             root: Some(self.worktree.path()),
             components,
-            env: &self.env(),
-            containment: &NoProcesses,
+            env,
+            containment,
             out: &mut out,
         })?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// The fixture's environment with the `PATH` of the test, so that berth
+    /// finds programs such as git.
+    fn env_with_path(&self) -> BTreeMap<String, String> {
+        let mut env = self.env();
+        env.extend(common::plain_env());
+        env
+    }
+
+    /// Runs git in the worktree with no configuration but the repository's,
+    /// and returns whether it succeeded.
+    fn git(&self, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(self.root())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.root())
+            .env("XDG_CONFIG_HOME", self.config_home.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// The content of the local exclude file of the worktree's repository.
+    fn exclude(&self) -> String {
+        std::fs::read_to_string(self.root().join(".git/info/exclude")).unwrap_or_default()
     }
 
     /// The message of the error that the command fails with.
@@ -380,4 +421,48 @@ fn an_instance_directory_that_is_not_a_path_within_the_worktree_is_an_error() {
         );
         assert_eq!(fixture.calls(), [] as [&str; 0]);
     }
+}
+
+#[test]
+fn up_makes_version_control_ignore_the_instance_directory_that_the_config_file_names() {
+    let fixture = Fixture::with_config("instance_dir = \"local/dev-instance\"\n");
+    let components = [fixture.fake("web")];
+    assert!(fixture.git(&["init", "-q"]));
+    assert!(!fixture.git(&["check-ignore", "-q", "local/dev-instance/state.json"]));
+
+    fixture.run_in(&fixture.env_with_path(), &NoProcesses, &components, &["up"]).unwrap();
+    fixture.run_in(&fixture.env_with_path(), &NoProcesses, &components, &["up"]).unwrap();
+
+    assert!(fixture.git(&["check-ignore", "-q", "local/dev-instance/state.json"]));
+    let exclude = fixture.exclude();
+    assert_eq!(exclude.matches("/local/dev-instance/\n").count(), 1, "{exclude}");
+    assert!(!exclude.contains(".berth"), "{exclude}");
+}
+
+#[test]
+fn up_leaves_the_exclude_file_alone_when_the_repository_already_ignores_the_instance_directory() {
+    for (config, ignored) in [("instance_dir = \"local/dev-instance\"\n", "local/\n"), ("", ".berth\n")] {
+        let fixture = Fixture::with_config(config);
+        assert!(fixture.git(&["init", "-q"]));
+        std::fs::write(fixture.root().join(".gitignore"), ignored).unwrap();
+        let before = fixture.exclude();
+
+        fixture.run_in(&fixture.env_with_path(), &NoProcesses, &[fixture.fake("web")], &["up"]).unwrap();
+
+        assert_eq!(fixture.exclude(), before, "with {ignored:?} in .gitignore");
+    }
+}
+
+#[test]
+fn up_adds_the_instance_directory_to_the_exclude_file_when_it_cannot_ask_git() {
+    let fixture = Fixture::with_config("instance_dir = \"local/dev-instance\"\n");
+    assert!(fixture.git(&["init", "-q"]));
+    std::fs::write(fixture.root().join(".gitignore"), "local/\n").unwrap();
+
+    // A PATH with one directory, which holds no git.
+    let mut env = fixture.env();
+    env.insert("PATH".to_string(), fixture.config_home.path().to_str().unwrap().to_string());
+    fixture.run_in(&env, &NoProcesses, &[fixture.fake("web")], &["up"]).unwrap();
+
+    assert!(fixture.exclude().ends_with("/local/dev-instance/\n"), "{}", fixture.exclude());
 }

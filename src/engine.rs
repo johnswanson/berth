@@ -454,7 +454,7 @@ impl Instance<'_> {
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root, &self.relative_dir)?;
+        ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
         saved.save(&options_file)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
