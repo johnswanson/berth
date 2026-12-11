@@ -5,7 +5,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::json;
+
+use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
 
@@ -13,33 +17,22 @@ use crate::{Error, identity_for_root};
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 pub const USAGE: &str = "\
-Usage: berth [--root PATH] COMMAND
+Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
   status  Show which components are running
   stop    Stop every process of the instance, and keep its files
 
+Options of up, for one run:
+  --with NAME[:VERSION]  Turn on the component NAME, which is off by default
+  --without NAME         Turn off the component NAME
+
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the
                current directory
   -h, --help   Print this help
 ";
-
-/// A named part of an instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Component {
-    name: String,
-    command: Vec<String>,
-}
-
-impl Component {
-    /// A component that is one process: `command` is the program and its
-    /// arguments, run in the worktree's root.
-    pub fn process(name: impl Into<String>, command: Vec<String>) -> Component {
-        Component { name: name.into(), command }
-    }
-}
 
 /// One run of berth.
 pub struct Invocation<'a> {
@@ -49,8 +42,9 @@ pub struct Invocation<'a> {
     /// `None` when the current directory is in no worktree. A leading
     /// `--root PATH` in `args` takes its place.
     pub root: Option<&'a Path>,
-    /// The components of the instance.
-    pub components: &'a [Component],
+    /// The descriptions of the components of the instance. Each is checked
+    /// before the command does anything.
+    pub components: &'a [Description],
     /// The caller's environment, which the instance's processes inherit.
     pub env: &'a BTreeMap<String, String>,
     pub containment: &'a dyn Containment,
@@ -58,6 +52,7 @@ pub struct Invocation<'a> {
     pub out: &'a mut dyn Write,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
     Up,
     Status,
@@ -68,7 +63,7 @@ enum Subcommand {
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
-    let (root_option, subcommand) = parse(invocation.args)?;
+    let (root_option, subcommand, options) = parse(invocation.args)?;
     if let Subcommand::Help = subcommand {
         return print(invocation.out, USAGE);
     }
@@ -87,36 +82,110 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         .ok()
         .filter(|root| root.is_dir())
         .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
+    let components = Component::check_all(invocation.components)?;
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),
         root,
-        components: invocation.components,
         env: invocation.env,
         containment: invocation.containment,
     };
     match subcommand {
-        Subcommand::Up => instance.up(invocation.out),
-        Subcommand::Status => instance.status(invocation.out),
-        Subcommand::Stop => instance.stop(invocation.out),
+        Subcommand::Up => instance.up(&components, &options, invocation.out),
+        Subcommand::Status => instance.status(&components, invocation.out),
+        Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Help => unreachable!("handled above"),
     }
 }
 
-fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand), Error> {
+/// The options of `up` that say which components are on.
+#[derive(Default)]
+struct Options {
+    /// Each name with its version, when the option gave one.
+    with: Vec<(String, Option<String>)>,
+    without: Vec<String>,
+}
+
+impl Options {
+    /// Takes one value of `--with`: `NAME` or `NAME:VERSION`.
+    fn add_with(&mut self, value: &str) -> Result<(), Error> {
+        let (name, version) = match value.split_once(':') {
+            Some((name, version)) => (name, Some(version)),
+            None => (value, None),
+        };
+        if name.is_empty() || version == Some("") {
+            return Err(Error::new(format!(
+                "--with {value}: the value must be NAME or NAME:VERSION"
+            )));
+        }
+        self.with.retain(|(earlier, _)| earlier != name);
+        self.without.retain(|earlier| earlier != name);
+        self.with.push((name.to_string(), version.map(str::to_string)));
+        Ok(())
+    }
+
+    /// Takes one value of `--without`: a name.
+    fn add_without(&mut self, name: &str) {
+        self.with.retain(|(earlier, _)| earlier != name);
+        self.without.retain(|earlier| earlier != name);
+        self.without.push(name.to_string());
+    }
+
+    /// Fails when an option names a component that is not in `components`.
+    fn check_names(&self, components: &[Component]) -> Result<(), Error> {
+        let with = self.with.iter().map(|(name, _)| ("--with", name));
+        let without = self.without.iter().map(|name| ("--without", name));
+        for (option, name) in with.chain(without) {
+            if !components.iter().any(|component| &component.name == name) {
+                return Err(Error::new(if components.is_empty() {
+                    format!("{option}: no component has the name \"{name}\": no components are defined")
+                } else {
+                    format!(
+                        "{option}: no component has the name \"{name}\" (the components are: {})",
+                        names_of(components)
+                    )
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn to_data(&self) -> Data {
+        let with: Vec<Data> = self
+            .with
+            .iter()
+            .map(|(name, version)| match version {
+                Some(version) => json!({ "name": name, "version": version }),
+                None => json!({ "name": name }),
+            })
+            .collect();
+        json!({ "with": with, "without": self.without })
+    }
+}
+
+fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
     use lexopt::prelude::*;
 
     let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
     let mut parser = lexopt::Parser::from_args(args);
     let mut root = None;
     let mut subcommand = None;
+    let mut options = Options::default();
     while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
         match arg {
             Long("root") if subcommand.is_none() => {
                 let path = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 root = Some(PathBuf::from(path));
             }
-            Short('h') | Long("help") => return Ok((root, Subcommand::Help)),
+            Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
+            Long("with") if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.add_with(&value.to_string_lossy())?;
+            }
+            Long("without") if subcommand == Some(Subcommand::Up) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                options.add_without(&value.to_string_lossy());
+            }
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
                     Some("up") => Subcommand::Up,
@@ -129,7 +198,7 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand), Error> {
         }
     }
     let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
-    Ok((root, subcommand))
+    Ok((root, subcommand, options))
 }
 
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
@@ -137,11 +206,50 @@ fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
 }
 
+/// What a hook can ask of the engine while the hook runs.
+pub struct Helpers<'a> {
+    instance: &'a Instance<'a>,
+}
+
+impl Helpers<'_> {
+    /// Starts `command`, a program and its arguments, in the background as a
+    /// process of the instance, in the group of the component `component`.
+    /// The process runs in the worktree's root with the caller's environment,
+    /// and its output replaces the component's log file. Returns the process
+    /// id.
+    pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
+        let instance = self.instance;
+        let logs = instance.dir.join("logs");
+        std::fs::create_dir_all(&logs)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+        instance.containment.start(&Start {
+            identity: &instance.identity,
+            component,
+            command,
+            env: instance.env,
+            cwd: &instance.root,
+            log: &logs.join(format!("{component}.log")),
+        })
+    }
+
+    /// Stops the processes of the instance that are in the group of the
+    /// component `component`. Succeeds when there are none.
+    pub fn stop_processes(&self, component: &str) -> Result<(), Error> {
+        let instance = self.instance;
+        instance.containment.stop(&instance.identity, Some(component), STOP_GRACE)
+    }
+}
+
+/// Every component, in order. Never fails for a cycle, so that `stop` and
+/// `status` work on components that `up` refuses.
+fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
+    order(&components.iter().collect::<Vec<_>>(), OnCycle::Break)
+}
+
 struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
-    components: &'a [Component],
     env: &'a BTreeMap<String, String>,
     containment: &'a dyn Containment,
 }
@@ -151,62 +259,157 @@ impl Instance<'_> {
         self.dir.join("state.json")
     }
 
-    fn log_file(&self, component: &Component) -> PathBuf {
-        self.dir.join("logs").join(format!("{}.log", component.name))
+    fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
+        hook.call(&Helpers { instance: self }, argument)
+    }
+
+    /// Whether `component` is on for a run with `options`.
+    fn is_on(&self, component: &Component, options: &Options) -> Result<bool, Error> {
+        if options.without.contains(&component.name) {
+            return Ok(false);
+        }
+        let Some(predicate) = &component.on else {
+            let with = options.with.iter().any(|(name, _)| name == &component.name);
+            return Ok(with || component.on_by_default);
+        };
+        match self.call(predicate, &options.to_data())? {
+            Data::Bool(on) => Ok(on),
+            other => Err(Error::new(format!(
+                "component {}: the \"on\" hook must return true or false, and it returned {other}",
+                component.name
+            ))),
+        }
+    }
+
+    /// The settings as they are before the first configure hook.
+    fn settings(&self, options: Data) -> Data {
+        json!({
+            "root": self.root.to_string_lossy(),
+            "instance_dir": self.dir.to_string_lossy(),
+            "identity": self.identity,
+            "options": options,
+        })
+    }
+
+    /// Runs the configure hooks of `ordered`, in order, over `settings`.
+    fn configure(&self, ordered: &[&Component], mut settings: Data) -> Result<Data, Error> {
+        for component in ordered {
+            let Some(configure) = &component.configure else { continue };
+            settings = self.call(configure, &settings)?;
+            if !settings.is_object() {
+                return Err(Error::new(format!(
+                    "component {}: the configure hook must return the settings, and it returned \
+                     {settings}",
+                    component.name
+                )));
+            }
+        }
+        Ok(settings)
     }
 
     /// The names of the components that have a running process.
-    fn running(&self) -> Result<Vec<String>, Error> {
+    fn with_processes(&self) -> Result<Vec<String>, Error> {
         let members = self.containment.members(&self.identity)?;
         Ok(members.into_iter().filter_map(|member| member.component).collect())
     }
 
-    fn up(&self, out: &mut dyn Write) -> Result<(), Error> {
-        let running = self.running()?;
-        let logs = self.dir.join("logs");
-        std::fs::create_dir_all(&logs)
-            .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+    /// Whether `component` is running: what its status hook says, or, for a
+    /// component without one, whether it has a process.
+    fn is_running(
+        &self,
+        component: &Component,
+        context: &Data,
+        with_processes: &[String],
+    ) -> Result<bool, Error> {
+        let Some(hook) = &component.status else {
+            return Ok(with_processes.contains(&component.name));
+        };
+        let record = self.call(hook, context)?;
+        match record.get("state").and_then(Data::as_str) {
+            Some("running") => Ok(true),
+            Some("stopped") => Ok(false),
+            _ => Err(Error::new(format!(
+                "component {}: the status hook must return a record whose state is \
+                 \"running\" or \"stopped\", and it returned {record}",
+                component.name
+            ))),
+        }
+    }
+
+    fn up(
+        &self,
+        components: &[Component],
+        options: &Options,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        options.check_names(components)?;
+        let mut on: Vec<&Component> = Vec::new();
+        for component in components {
+            if self.is_on(component, options)? {
+                on.push(component);
+            }
+        }
+        let ordered = order(&on, OnCycle::Fail)?;
+        let settings = self.configure(&ordered, self.settings(options.to_data()))?;
+        let context = json!({ "settings": settings, "state": null });
+
+        let with_processes = self.with_processes()?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
-        if self.components.is_empty() {
+        if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
 
         let mut started = serde_json::Map::new();
-        for component in self.components {
-            if running.contains(&component.name) {
+        for component in ordered {
+            let Some(start) = &component.start else { continue };
+            if self.is_running(component, &context, &with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
-            let pid = self.containment.start(&Start {
-                identity: &self.identity,
-                component: &component.name,
-                command: &component.command,
-                env: self.env,
-                cwd: &self.root,
-                log: &self.log_file(component),
-            })?;
-            started.insert(component.name.clone(), serde_json::json!({ "pid": pid }));
+            let state = self.call(start, &context)?;
+            started.insert(component.name.clone(), state);
             print(out, &format!("{}: started\n", component.name))?;
         }
 
-        let state = serde_json::json!({ "components": started });
+        let state = json!({ "components": started });
         let state_file = self.state_file();
         std::fs::write(&state_file, format!("{state:#}\n"))
             .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))
     }
 
-    fn status(&self, out: &mut dyn Write) -> Result<(), Error> {
-        let running = self.running()?;
+    fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let with_processes = self.with_processes()?;
+        let context = json!({ "settings": self.settings(json!({})), "state": null });
         print(out, &format!("instance {}\n", self.identity))?;
-        for component in self.components {
-            let state = if running.contains(&component.name) { "running" } else { "stopped" };
+        for component in every(components)? {
+            if component.only_configures() {
+                continue;
+            }
+            let running = self.is_running(component, &context, &with_processes)?;
+            let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
         }
         Ok(())
     }
 
-    fn stop(&self, out: &mut dyn Write) -> Result<(), Error> {
+    fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let context =
+            json!({ "settings": self.settings(json!({})), "state": null, "down": false });
+        // A stop hook that fails does not keep the rest from stopping.
+        let mut failure = None;
+        for component in every(components)?.into_iter().rev() {
+            if let Some(stop) = &component.stop
+                && let Err(error) = self.call(stop, &context)
+            {
+                failure.get_or_insert(error);
+            }
+        }
         self.containment.stop(&self.identity, None, STOP_GRACE)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let state_file = self.state_file();
         match std::fs::remove_file(&state_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

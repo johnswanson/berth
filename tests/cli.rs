@@ -88,7 +88,7 @@ fn help_lists_the_commands() {
 
     assert!(output.status.success());
     let help = text(&output.stdout);
-    for word in ["up", "status", "stop", "--root PATH"] {
+    for word in ["up", "status", "stop", "--root PATH", "--with NAME[:VERSION]", "--without NAME"] {
         assert!(help.contains(word), "{word} is missing from:\n{help}");
     }
 }

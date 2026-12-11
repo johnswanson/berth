@@ -1,0 +1,315 @@
+//! The component contract: what a description holds, and how it is checked.
+
+use std::rc::Rc;
+
+use serde_json::json;
+
+use crate::Error;
+use crate::engine::Helpers;
+
+/// Plain data: what settings, options, component state, and the arguments
+/// and results of hooks are made of.
+pub type Data = serde_json::Value;
+
+type HookFn = dyn Fn(&Helpers<'_>, &Data) -> Result<Data, Error>;
+
+/// A function of a component that the engine calls. It takes one argument
+/// and returns one result, both plain data. An error that it returns is shown
+/// to the user as it is.
+#[derive(Clone)]
+pub struct Hook(Rc<HookFn>);
+
+impl Hook {
+    pub fn new(function: impl Fn(&Helpers<'_>, &Data) -> Result<Data, Error> + 'static) -> Hook {
+        Hook(Rc::new(function))
+    }
+
+    pub(crate) fn call(&self, helpers: &Helpers<'_>, argument: &Data) -> Result<Data, Error> {
+        (self.0)(helpers, argument)
+    }
+}
+
+/// The value of one field of a description.
+#[derive(Clone)]
+pub enum Field {
+    Data(Data),
+    Hook(Hook),
+}
+
+impl From<Data> for Field {
+    fn from(data: Data) -> Field {
+        Field::Data(data)
+    }
+}
+
+impl From<Hook> for Field {
+    fn from(hook: Hook) -> Field {
+        Field::Hook(hook)
+    }
+}
+
+/// A component as its author wrote it: fields by name, not yet checked.
+/// `berth::run` checks every description before it does anything.
+///
+/// The fields that the engine acts on:
+///
+/// - `name`, text, required: unique among the components.
+/// - `after`, `before`, lists of names: this component comes after, or
+///   before, each named component that is on for the run.
+/// - `on_by_default`, true or false, true when absent: false turns the
+///   component off unless `--with` names it.
+/// - `on`, a hook from the options to true or false: decides whether the
+///   component is on, in place of `on_by_default` and `--with`.
+/// - `configure`, a hook from the settings to the settings, changed.
+/// - `start`, a hook from a context to the component's state.
+/// - `status`, a hook from a context to a record whose `state` is `running`
+///   or `stopped`.
+/// - `stop`, a hook from a context. Its result is ignored.
+///
+/// The settings are a record with `root`, `instance_dir`, `identity`,
+/// `options`, and whatever configure hooks added. The options of `up` are a
+/// record with `with`, a list of records with a `name` and, when one was
+/// given, a `version`, and `without`, a list of names. A context is a record
+/// with `settings`, `state`, and, for `stop`, `down`.
+///
+/// The fields `off_message`, `ports`, `restart_value`, `ready`, and `logs`
+/// are checked, and the engine does not act on them yet.
+#[derive(Clone, Default)]
+pub struct Description {
+    fields: Vec<(String, Field)>,
+}
+
+impl Description {
+    /// A description with no fields.
+    pub fn new() -> Description {
+        Description::default()
+    }
+
+    /// A description with only the field `name`.
+    pub fn named(name: &str) -> Description {
+        Description::new().set("name", json!(name))
+    }
+
+    /// Sets the field `field` to `value`, in place of any earlier value.
+    pub fn set(mut self, field: &str, value: impl Into<Field>) -> Description {
+        self.fields.retain(|(name, _)| name != field);
+        self.fields.push((field.to_string(), value.into()));
+        self
+    }
+
+    /// Sets the field `field` to a hook that calls `function`.
+    pub fn hook(
+        self,
+        field: &str,
+        function: impl Fn(&Helpers<'_>, &Data) -> Result<Data, Error> + 'static,
+    ) -> Description {
+        self.set(field, Hook::new(function))
+    }
+
+    /// A component that is one process: `command` is the program and its
+    /// arguments, run in the worktree's root.
+    pub fn process(name: &str, command: Vec<String>) -> Description {
+        let (start_name, stop_name) = (name.to_string(), name.to_string());
+        Description::named(name)
+            .hook("start", move |helpers, _| {
+                let pid = helpers.start_process(&start_name, &command)?;
+                Ok(json!({ "pid": pid }))
+            })
+            .hook("stop", move |helpers, _| {
+                helpers.stop_processes(&stop_name)?;
+                Ok(Data::Null)
+            })
+    }
+
+    /// Checks the description against the contract: its name, and the name
+    /// and the kind of every field. An error names the component and the
+    /// field.
+    pub fn check(&self) -> Result<(), Error> {
+        Component::check(self).map(|_| ())
+    }
+
+    fn get(&self, field: &str) -> Option<&Field> {
+        self.fields.iter().find(|(name, _)| name == field).map(|(_, value)| value)
+    }
+
+    fn hook_field(&self, field: &str) -> Option<Hook> {
+        match self.get(field) {
+            Some(Field::Hook(hook)) => Some(hook.clone()),
+            _ => None,
+        }
+    }
+
+    fn names_field(&self, field: &str) -> Vec<String> {
+        match self.get(field) {
+            Some(Field::Data(Data::Array(names))) => {
+                names.iter().filter_map(Data::as_str).map(str::to_string).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// What the value of a field must be.
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    /// A list of texts. `of` says what the texts are, in the plural.
+    List { of: &'static str },
+    Boolean,
+    Function,
+}
+
+/// Every field that a description may have.
+const FIELDS: &[(&str, Kind)] = &[
+    ("name", Kind::Text),
+    ("after", Kind::List { of: "names" }),
+    ("before", Kind::List { of: "names" }),
+    ("on_by_default", Kind::Boolean),
+    ("on", Kind::Function),
+    ("off_message", Kind::Text),
+    ("ports", Kind::List { of: "labels" }),
+    ("configure", Kind::Function),
+    ("restart_value", Kind::Function),
+    ("start", Kind::Function),
+    ("ready", Kind::Function),
+    ("status", Kind::Function),
+    ("stop", Kind::Function),
+    ("logs", Kind::Function),
+];
+
+impl Kind {
+    fn admits(self, value: &Field) -> bool {
+        match (self, value) {
+            (Kind::Text, Field::Data(Data::String(_))) => true,
+            (Kind::List { .. }, Field::Data(Data::Array(items))) => items.iter().all(Data::is_string),
+            (Kind::Boolean, Field::Data(Data::Bool(_))) => true,
+            (Kind::Function, Field::Hook(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn noun(self) -> String {
+        match self {
+            Kind::Text => "text".to_string(),
+            Kind::List { of } => format!("a list of {of}"),
+            Kind::Boolean => "true or false".to_string(),
+            Kind::Function => "a function".to_string(),
+        }
+    }
+}
+
+/// Says what `value` is, for an error message.
+fn noun(value: &Field) -> String {
+    match value {
+        Field::Hook(_) => "a function".to_string(),
+        Field::Data(Data::Null) => "nothing".to_string(),
+        Field::Data(Data::Bool(_)) => "true or false".to_string(),
+        Field::Data(Data::Number(_)) => "a number".to_string(),
+        Field::Data(Data::String(_)) => "text".to_string(),
+        Field::Data(data @ Data::Array(_)) => format!("the list {data}"),
+        Field::Data(Data::Object(_)) => "a record".to_string(),
+    }
+}
+
+/// A description that passed its check.
+pub(crate) struct Component {
+    pub name: String,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    pub on_by_default: bool,
+    pub on: Option<Hook>,
+    pub configure: Option<Hook>,
+    pub start: Option<Hook>,
+    pub status: Option<Hook>,
+    pub stop: Option<Hook>,
+}
+
+impl Component {
+    /// True for a component with none of the start, stop, and status hooks.
+    pub(crate) fn only_configures(&self) -> bool {
+        self.start.is_none() && self.stop.is_none() && self.status.is_none()
+    }
+
+    pub(crate) fn check(description: &Description) -> Result<Component, Error> {
+        let name = match description.get("name") {
+            Some(Field::Data(Data::String(name))) if !name.is_empty() => name.clone(),
+            Some(Field::Data(Data::String(_))) => {
+                return Err(Error::new("the \"name\" field of a component is empty"));
+            }
+            Some(other) => {
+                return Err(Error::new(format!(
+                    "the \"name\" field of a component must be text, and it is {}",
+                    noun(other)
+                )));
+            }
+            None => return Err(Error::new("a component has no \"name\" field")),
+        };
+        for (field, value) in &description.fields {
+            let Some((_, kind)) = FIELDS.iter().find(|(known, _)| known == field) else {
+                let known: Vec<&str> = FIELDS.iter().map(|(known, _)| *known).collect();
+                return Err(Error::new(format!(
+                    "component {name}: unknown field \"{field}\" (the fields are: {})",
+                    known.join(", ")
+                )));
+            };
+            if !kind.admits(value) {
+                return Err(Error::new(format!(
+                    "component {name}: the field \"{field}\" must be {}, and it is {}",
+                    kind.noun(),
+                    noun(value)
+                )));
+            }
+        }
+        Ok(Component {
+            name,
+            after: description.names_field("after"),
+            before: description.names_field("before"),
+            on_by_default: !matches!(
+                description.get("on_by_default"),
+                Some(Field::Data(Data::Bool(false)))
+            ),
+            on: description.hook_field("on"),
+            configure: description.hook_field("configure"),
+            start: description.hook_field("start"),
+            status: description.hook_field("status"),
+            stop: description.hook_field("stop"),
+        })
+    }
+
+    /// Checks each description, that no two have one name, and that every
+    /// name in an `after` or a `before` field is the name of a component.
+    pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
+        let mut components: Vec<Component> = Vec::new();
+        for description in descriptions {
+            let component = Component::check(description)?;
+            if components.iter().any(|earlier| earlier.name == component.name) {
+                return Err(Error::new(format!(
+                    "two components have the name \"{}\"",
+                    component.name
+                )));
+            }
+            components.push(component);
+        }
+        for component in &components {
+            for (field, names) in [("after", &component.after), ("before", &component.before)] {
+                for name in names {
+                    if !components.iter().any(|other| &other.name == name) {
+                        return Err(Error::new(format!(
+                            "component {}: the field \"{field}\" names \"{name}\", and no \
+                             component has that name (the components are: {})",
+                            component.name,
+                            names_of(&components)
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(components)
+    }
+}
+
+/// The names of `components`, for a message.
+pub(crate) fn names_of(components: &[Component]) -> String {
+    let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
+    names.join(", ")
+}
