@@ -82,6 +82,12 @@ pub trait Containment {
     /// removes the limit when `bytes` is `None`. Returns what the limit
     /// covers.
     fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error>;
+
+    /// Which implementation this is. Components read the answer from the
+    /// settings. Best effort unless the implementation says otherwise.
+    fn kind(&self) -> Kind {
+        Kind::BestEffort
+    }
 }
 
 /// The implementations of [`Containment`].
@@ -94,6 +100,14 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The name of the implementation in the settings that hooks receive.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::KernelEnforced => "kernel-enforced",
+            Kind::BestEffort => "best-effort",
+        }
+    }
+
     pub fn containment(self) -> Box<dyn Containment> {
         match self {
             Kind::KernelEnforced => Box::new(Systemd),
