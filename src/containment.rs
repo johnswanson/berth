@@ -70,15 +70,20 @@ pub trait Containment {
     /// the program is running. Does not wait for the command to finish.
     fn start(&self, start: &Start) -> Result<u32, Error>;
 
-    /// Lists the processes of the instance `identity`.
-    fn members(&self, identity: &str) -> Result<Vec<Member>, Error>;
+    /// Lists the processes of the instance `identity`. The implementations
+    /// of berth share the one that is given here.
+    fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
+        members_of(identity)
+    }
 
     /// Stops the processes of the instance `identity`: those of `component`,
     /// or all of them when `component` is `None`. Sends each a termination
     /// signal, waits for up to `grace`, and then kills the ones that remain.
     /// Returns once none remains. Succeeds when there was nothing to stop.
-    fn stop(&self, identity: &str, component: Option<&str>, grace: Duration)
-    -> Result<(), Error>;
+    /// The implementations of berth share the one that is given here.
+    fn stop(&self, identity: &str, component: Option<&str>, grace: Duration) -> Result<(), Error> {
+        stop_members(identity, component, grace)
+    }
 
     /// Sets the memory limit of the instance `identity` to `bytes`, or
     /// removes the limit when `bytes` is `None`. Returns what the limit
@@ -166,19 +171,6 @@ impl Containment for BestEffort {
         }
         let child = command.spawn().map_err(|e| cannot_spawn(start, &e))?;
         Ok(reaped_in_background(child))
-    }
-
-    fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
-        members_of(identity)
-    }
-
-    fn stop(
-        &self,
-        identity: &str,
-        component: Option<&str>,
-        grace: Duration,
-    ) -> Result<(), Error> {
-        stop_members(identity, component, grace)
     }
 
     fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {

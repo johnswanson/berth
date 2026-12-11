@@ -387,19 +387,6 @@ impl Containment for Systemd {
         Ok(super::reaped_in_background(child))
     }
 
-    fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
-        super::members_of(identity)
-    }
-
-    fn stop(
-        &self,
-        identity: &str,
-        component: Option<&str>,
-        grace: Duration,
-    ) -> Result<(), Error> {
-        super::stop_members(identity, component, grace)
-    }
-
     fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
         let slice = slice_name(identity);
         let fail = |e: Error| Error::new(format!("cannot limit the memory of {identity}: {e}"));

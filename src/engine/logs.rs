@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{Helpers, Instance, print_now};
+use super::{Helpers, HookOutput, Instance, print_now};
 use crate::Error;
 use crate::component::{Component, no_such_component};
 use crate::state::State;
@@ -62,7 +62,7 @@ impl Instance<'_> {
         context["logs"] = json!({ "tail": options.tail, "follow": options.follow });
         let out = RefCell::new(out);
         let printer = |text: &str| print_now(&out, text);
-        hook.call(&Helpers { instance: self, printer: Some(&printer), progress: None }, &context)?;
+        hook.call(&Helpers { instance: self, output: HookOutput::Logs(&printer) }, &context)?;
         Ok(())
     }
 

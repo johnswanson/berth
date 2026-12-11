@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::Helpers;
+use super::{Helpers, HookOutput};
 use crate::Error;
 use crate::component::{Data, RunState};
 use crate::container::{Commands, Definition, Found, Wanted, fetch, name_of, no_such_image};
@@ -122,7 +122,7 @@ impl Helpers<'_> {
                 without_image.push(version.as_str());
                 continue;
             }
-            if let Some(progress) = self.progress {
+            if let HookOutput::Progress(progress) = self.output {
                 let passed_over = match without_image.as_slice() {
                     [] => String::new(),
                     [one] => format!(
@@ -196,7 +196,7 @@ impl Helpers<'_> {
                 let wanted = self.container_resolved(&definition, wanted)?;
                 let image = wanted.image_name();
                 if !self.instance.containers.run(&commands.has_image(&image))?.success {
-                    if let Some(progress) = self.progress {
+                    if let HookOutput::Progress(progress) = self.output {
                         progress(&format!("{name}: downloading the image {image}\n"))?;
                     }
                     self.container_run(&commands.pull(&image))?;

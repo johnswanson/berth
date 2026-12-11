@@ -224,12 +224,19 @@ fn print_now(out: &RefCell<&mut dyn Write>, text: &str) -> Result<(), Error> {
 /// What a hook can ask of the engine while the hook runs.
 pub struct Helpers<'a> {
     instance: &'a Instance<'a>,
-    /// Writes a text to the output of the command, for a logs hook.
-    printer: Option<&'a Printer<'a>>,
-    /// Writes a text to the output of the command, for a start hook that a
-    /// helper of berth carries out: a line that says what the start waits
-    /// for.
-    progress: Option<&'a Printer<'a>>,
+    output: HookOutput<'a>,
+}
+
+/// The output of the command that a hook can write to.
+#[derive(Clone, Copy)]
+enum HookOutput<'a> {
+    /// The hook has no output.
+    None,
+    /// For a logs hook: receives the log that the hook prints.
+    Logs(&'a Printer<'a>),
+    /// For a start hook that a helper of berth carries out: receives a line
+    /// that says what the start waits for.
+    Progress(&'a Printer<'a>),
 }
 
 /// Writes a text to the output of the command.
@@ -278,7 +285,7 @@ impl Helpers<'_> {
     /// that the run knows redacted. A logs hook prints the component's log
     /// with it. Fails in every other hook.
     pub fn print(&self, text: &str) -> Result<(), Error> {
-        let Some(printer) = self.printer else {
+        let HookOutput::Logs(printer) = self.output else {
             return Err(Error::new("only a logs hook can print: no other hook has output"));
         };
         printer(&self.instance.environment.borrow().redact(text))
@@ -535,7 +542,7 @@ impl Instance<'_> {
     }
 
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
-        hook.call(&Helpers { instance: self, printer: None, progress: None }, argument)
+        hook.call(&Helpers { instance: self, output: HookOutput::None }, argument)
     }
 
     /// Whether `component` is on for a run with `options`.
@@ -918,7 +925,7 @@ impl Instance<'_> {
         let context = state.context(&component.name, settings);
         let out = RefCell::new(out);
         let progress = |text: &str| print_now(&out, text);
-        let helpers = Helpers { instance: self, printer: None, progress: Some(&progress) };
+        let helpers = Helpers { instance: self, output: HookOutput::Progress(&progress) };
         let returned = start.call(&helpers, &context)?;
         state.started(&component.name, returned, restart_value.clone());
         Ok(())
