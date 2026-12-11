@@ -79,6 +79,13 @@ fn check(config: Config) -> Result<Config, Error> {
              to say which worktrees it applies to",
         ));
     }
+    for url in &config.remotes {
+        if remotes::normalize(url).is_none() {
+            return Err(Error::new(format!(
+                "the field \"remotes\": the entry {url:?} is not the URL of a git remote"
+            )));
+        }
+    }
     for pattern in &config.paths {
         if from_home(pattern).is_none() && !pattern.starts_with('/') {
             return Err(Error::new(format!(

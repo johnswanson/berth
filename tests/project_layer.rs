@@ -682,3 +682,147 @@ fn a_remote_matches_however_its_url_is_written() {
     fixture.run(&["up"]).unwrap();
     assert_eq!(fixture.calls(), [] as [&str; 0]);
 }
+
+#[test]
+fn a_project_applies_when_either_a_remote_or_a_path_matches() {
+    let remote = "https://example.com/team/app";
+    for (remotes, paths, applies) in [
+        (remote, "~/work/app", true),
+        (remote, "~/work/elsewhere", true),
+        ("https://example.com/team/other", "~/work/app", true),
+        ("https://example.com/team/other", "~/work/elsewhere", false),
+    ] {
+        let fixture = Fixture::in_git_repository();
+        git(&fixture.root(), &["remote", "add", "origin", remote]);
+        let config = format!(
+            "remotes = [\"https://example.com/team/none\", {remotes:?}]\n\
+             paths = [\"/srv/none\", {paths:?}]\n\
+             components = [\"web.lua\"]\n"
+        );
+        fixture.in_project("app", "config.toml", &config);
+        fixture.in_project("app", "web.lua", &process("web", ""));
+
+        fixture.run(&["up"]).unwrap();
+
+        let started = if applies { vec!["start web: web"] } else { vec![] };
+        assert_eq!(fixture.calls(), started, "the remote {remotes}, the path {paths}");
+    }
+}
+
+/// Writes two projects to `fixture`: `by-remote`, whose component `web` is
+/// for the remote `https://example.com/team/app`, and `by-path`, whose
+/// component `api` is for the fixture's worktree.
+fn one_project_by_remote_and_one_by_path(fixture: &Fixture) {
+    fixture.project_of_remote("by-remote", "https://example.com/team/app");
+    fixture.project_here("by-path", "components = [\"api.lua\"]\n");
+    fixture.in_project("by-path", "api.lua", &process("api", ""));
+}
+
+#[test]
+fn without_git_on_the_path_only_a_path_matches_and_no_error_is_reported() {
+    let mut fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    one_project_by_remote_and_one_by_path(&fixture);
+    let with_git = fixture.path.clone();
+
+    for path in [Some(fixture.in_user_directory("bin/README", "").parent().unwrap()), None] {
+        fixture.path = path.map(|dir| dir.to_str().unwrap().to_string());
+        assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\n", "with the PATH {path:?}");
+        fixture.run(&["down"]).unwrap();
+    }
+
+    // With git, the same repository matches by its remote too.
+    fixture.path = with_git;
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\nweb: started\n");
+}
+
+#[test]
+fn outside_a_repository_only_a_path_matches_and_no_error_is_reported() {
+    let fixture = Fixture::new().with_path(&std::env::var("PATH").unwrap());
+    one_project_by_remote_and_one_by_path(&fixture);
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\n");
+}
+
+#[test]
+fn when_git_fails_only_a_path_matches_and_no_error_is_reported() {
+    let fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    one_project_by_remote_and_one_by_path(&fixture);
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\nweb: started\n");
+    fixture.run(&["down"]).unwrap();
+
+    // git cannot read a configuration that is not one.
+    fixture.in_repository(".git/config", "[remote \"origin\"\nurl = https://example.com/team/app\n");
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\n");
+}
+
+/// Writes a program `git` to the directory `bin` of the fixture's home. It
+/// creates the file `asked` in that directory and then runs the real git.
+/// Returns the directory and the file.
+fn recording_git(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.home().join("bin");
+    let asked = bin.join("asked");
+    let script = format!(
+        "#!/bin/sh\n: > '{}'\nPATH='{}' exec git \"$@\"\n",
+        asked.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let program = write(&bin.join("git"), &script);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, asked)
+}
+
+#[test]
+fn git_is_run_from_the_path_of_the_invocation_and_only_when_a_project_names_a_remote() {
+    let mut fixture = Fixture::in_git_repository();
+    git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+    let (bin, asked) = recording_git(&fixture);
+    fixture.path = Some(bin.to_str().unwrap().to_string());
+    fixture.in_repository("berth.toml", "components = []\n");
+    fixture.in_user_directory("config.toml", "components = []\n");
+    fixture.project_here("by-path", "components = [\"api.lua\"]\n");
+    fixture.in_project("by-path", "api.lua", &process("api", ""));
+    // A project whose config file is broken names no remote that berth reads.
+    fixture.in_project("broken", "config.toml", "remotes = [\"https://example.com/team/app\"]\nx = 1\n");
+
+    // The broken project fails `up`, and `--help` goes on without it.
+    fixture.error(&["up"]);
+    let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
+    assert!(help.contains("\n  api\n"), "{help}");
+
+    assert!(!asked.exists(), "berth ran git, and no project names a remote");
+
+    std::fs::remove_dir_all(fixture.home().join(".config/berth/projects/broken")).unwrap();
+    fixture.project_of_remote("by-remote", "git@example.com:team/app.git");
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "api: started\nweb: started\n");
+    assert!(asked.exists(), "berth did not run the git of the invocation's PATH");
+}
+
+#[test]
+fn a_remotes_entry_that_is_not_a_url_is_an_error_that_names_the_projects_config_file() {
+    for entry in ["", "  ", "https://", "git@"] {
+        let fixture = Fixture::in_git_repository();
+        git(&fixture.root(), &["remote", "add", "origin", "https://example.com/team/app"]);
+        let config = fixture.in_project(
+            "app",
+            "config.toml",
+            &format!("remotes = [\"https://example.com/team/app\", {entry:?}]\ncomponents = [\"web.lua\"]\n"),
+        );
+        fixture.in_project("app", "web.lua", &process("web", ""));
+
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "{}: the field \"remotes\": the entry {entry:?} is not the URL of a git remote",
+                config.display()
+            )
+        );
+        // None of the project's files load, as for any broken config file.
+        let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
+        assert!(help.ends_with("\nComponents:\n  none are loaded\n"), "{help}");
+    }
+}
