@@ -1,5 +1,6 @@
 //! The engine: parses a command line and carries the command out.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
+use crate::ports::{self, Declared, DefaultMapper, Ports, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, help, identity_for_root};
@@ -94,6 +96,16 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 /// Does what [`run`] does, and measures and spends the time of a readiness
 /// wait on `clock`.
 pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
+    run_with_ports(invocation, clock, &ports::nothing_listens)
+}
+
+/// Does what [`run_with_clock`] does, and asks `port_is_free` whether a port
+/// is free: whether nothing listens on it.
+pub fn run_with_ports(
+    invocation: Invocation,
+    clock: &dyn Clock,
+    port_is_free: &dyn Fn(u16) -> bool,
+) -> Result<(), Error> {
     let user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
@@ -140,6 +152,8 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         env: invocation.env,
         containment: invocation.containment,
         clock,
+        port_is_free,
+        ports: RefCell::default(),
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -278,6 +292,37 @@ impl Helpers<'_> {
         let instance = self.instance;
         instance.containment.stop(&instance.identity, Some(component), STOP_GRACE)
     }
+
+    /// The number of the port `label` of the component `component`, or
+    /// `None` when the instance has given that port no number. The answer is
+    /// the same in every hook of a run.
+    ///
+    /// During `up`, fails when no component has the name, and when the
+    /// component is on and does not declare the label; the error lists the
+    /// valid names or labels. For a component that is off, and in every other
+    /// command, returns the number that the instance saved, or `None`.
+    pub fn port(&self, component: &str, label: &str) -> Result<Option<u16>, Error> {
+        self.instance.ports.borrow().port(component, label)
+    }
+
+    /// The ports that the component `component` uses in this run, by label:
+    /// its declared ports, without those that a configure hook that already
+    /// ran marked unused. A component that is off uses none.
+    ///
+    /// During `up`, fails when no component has the name. In every other
+    /// command, returns the ports that the component used in the last `up`.
+    pub fn ports_in_use(&self, component: &str) -> Result<BTreeMap<String, u16>, Error> {
+        self.instance.ports.borrow().in_use(component)
+    }
+
+    /// `settings` with the port `label` of the component `component` marked
+    /// unused for this run: `up` does not check that the port is free, and
+    /// the port keeps its number. For a configure hook, which returns the
+    /// marked settings. `up` fails when the hook marks a port that is not a
+    /// declared port of the hook's own component.
+    pub fn mark_port_unused(&self, settings: &Data, component: &str, label: &str) -> Data {
+        ports::mark_unused(settings, component, label)
+    }
 }
 
 /// Every component, in order. Never fails for a cycle, so that `stop` and
@@ -293,9 +338,62 @@ struct Instance<'a> {
     env: &'a BTreeMap<String, String>,
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
+    port_is_free: &'a dyn Fn(u16) -> bool,
+    /// What the port lookups of the hooks read.
+    ports: RefCell<View>,
 }
 
 impl Instance<'_> {
+    fn ports_file(&self) -> PathBuf {
+        self.dir.join("ports.json")
+    }
+
+    /// Makes the port lookups read the ports that the instance saved. A file
+    /// that cannot be read holds no ports here, so that a command that needs
+    /// no port still works.
+    fn read_saved_ports(&self) {
+        let saved = Ports::load(&self.ports_file()).unwrap_or_default();
+        *self.ports.borrow_mut() = View::saved(saved);
+    }
+
+    /// Gives every declared port of `ordered`, the components that are on, a
+    /// number, and makes the port lookups read the ports of this run.
+    /// `settings` are the settings before the configure hooks.
+    fn assign_ports(
+        &self,
+        components: &[Component],
+        ordered: &[&Component],
+        settings: &Data,
+    ) -> Result<(), Error> {
+        let saved = Ports::load(&self.ports_file())?;
+        let declared: Vec<Declared> = ordered
+            .iter()
+            .map(|component| Declared { component: &component.name, labels: &component.ports })
+            .collect();
+        let default = DefaultMapper { is_free: self.port_is_free };
+        let ports = ports::assign(&declared, &saved, None, &default, settings)?;
+        let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
+        *self.ports.borrow_mut() = View::of_run(ports, &names, &declared);
+        Ok(())
+    }
+
+    /// The components of `ordered` that `up` is about to start: those with a
+    /// start hook that are not running.
+    fn about_to_start<'c>(
+        &self,
+        ordered: &[&'c Component],
+        context: &Data,
+        with_processes: &[String],
+    ) -> Result<Vec<&'c Component>, Error> {
+        let mut starting = Vec::new();
+        for component in ordered {
+            if component.start.is_some() && !self.is_running(component, context, with_processes)? {
+                starting.push(*component);
+            }
+        }
+        Ok(starting)
+    }
+
     fn options_file(&self) -> PathBuf {
         self.dir.join("options.json")
     }
@@ -340,7 +438,9 @@ impl Instance<'_> {
     fn configure(&self, ordered: &[&Component], mut settings: Data) -> Result<Data, Error> {
         for component in ordered {
             let Some(configure) = &component.configure else { continue };
-            settings = self.call(configure, &settings)?;
+            let before = settings;
+            settings = self.call(configure, &before)?;
+            self.ports.borrow_mut().take_marks(&component.name, &before, &settings)?;
             if !settings.is_object() {
                 return Err(Error::new(format!(
                     "component {}: the configure hook must return the settings, and it returned \
@@ -404,14 +504,21 @@ impl Instance<'_> {
             }
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
+        self.read_saved_ports();
+        let settings = self.settings(resolved.to_data());
+        self.assign_ports(components, &ordered, &settings)?;
+        let settings = self.configure(&ordered, settings)?;
         let context = json!({ "settings": settings, "state": null });
 
         let with_processes = self.with_processes()?;
+        let starting = self.about_to_start(&ordered, &context, &with_processes)?;
+        let starting: Vec<&str> = starting.iter().map(|component| component.name.as_str()).collect();
+        self.ports.borrow().check_free(&starting, self.port_is_free)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
         saved.save(&options_file)?;
+        self.ports.borrow().ports().save(&self.ports_file())?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -429,7 +536,7 @@ impl Instance<'_> {
         let outcome = self.start(
             &ordered,
             &context,
-            &with_processes,
+            &starting,
             timeout,
             &mut started,
             &mut since,
@@ -448,8 +555,7 @@ impl Instance<'_> {
         Ok(())
     }
 
-    /// Starts each of `ordered` that has a start hook and is not running, in
-    /// order, once each component that it comes after is ready. Adds the
+    /// Starts each of `ordered` that `starting` names, in order, once each component that it comes after is ready. Adds the
     /// state of each component that it starts to `started`, and the time of
     /// the start to `since`.
     #[allow(clippy::too_many_arguments)]
@@ -457,7 +563,7 @@ impl Instance<'_> {
         &self,
         ordered: &[&'c Component],
         context: &Data,
-        with_processes: &[String],
+        starting: &[&str],
         timeout: Duration,
         started: &mut serde_json::Map<String, Data>,
         since: &mut BTreeMap<&'c str, Duration>,
@@ -465,7 +571,7 @@ impl Instance<'_> {
     ) -> Result<(), Error> {
         for component in ordered {
             let Some(start) = &component.start else { continue };
-            if self.is_running(component, context, with_processes)? {
+            if !starting.contains(&component.name.as_str()) {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
@@ -517,6 +623,7 @@ impl Instance<'_> {
     }
 
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        self.read_saved_ports();
         let with_processes = self.with_processes()?;
         let context = json!({ "settings": self.settings(json!({})), "state": null });
         print(out, &format!("instance {}\n", self.identity))?;
@@ -532,6 +639,7 @@ impl Instance<'_> {
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        self.read_saved_ports();
         let context =
             json!({ "settings": self.settings(json!({})), "state": null, "down": false });
         // A stop hook that fails does not keep the rest from stopping.

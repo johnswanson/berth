@@ -66,7 +66,12 @@ impl From<Hook> for Field {
 ///   record with `name`, text, required, and three optional texts: `value`,
 ///   what `--help` calls the value; `default`, the value when the option was
 ///   never given; and `help`, one line for `--help`.
-/// - `configure`, a hook from the settings to the settings, changed.
+/// - `ports`, a list of labels: the ports that the component has. The engine
+///   gives each a number before the configure hooks, and a hook reads the
+///   number with [`Helpers::port`]. No component chooses a number.
+/// - `configure`, a hook from the settings to the settings, changed. It can
+///   mark a port of its own component unused for the run with
+///   [`Helpers::mark_port_unused`].
 /// - `start`, a hook from a context to the component's state.
 /// - `ready`, a hook from a context to true or false: false means not yet,
 ///   and an error means that the component can no longer become ready. A
@@ -84,7 +89,7 @@ impl From<Hook> for Field {
 /// was given or has a default. A context is a record
 /// with `settings`, `state`, and, for `stop`, `down`.
 ///
-/// The fields `off_message`, `ports`, `restart_value`, and `logs`
+/// The fields `off_message`, `restart_value`, and `logs`
 /// are checked, and the engine does not act on them yet.
 #[derive(Clone, Default)]
 pub struct Description {
@@ -236,6 +241,8 @@ pub(crate) struct Component {
     pub on_by_default: bool,
     pub on: Option<Hook>,
     pub options: Vec<Spec>,
+    /// The labels of the ports that the component declares.
+    pub ports: Vec<String>,
     pub configure: Option<Hook>,
     pub start: Option<Hook>,
     pub ready: Option<Hook>,
@@ -289,9 +296,18 @@ impl Component {
             Some(Field::Data(field)) => Spec::list(&name, field)?,
             _ => Vec::new(),
         };
+        let ports = description.names_field("ports");
+        for (index, label) in ports.iter().enumerate() {
+            if ports[..index].contains(label) {
+                return Err(Error::new(format!(
+                    "component {name}: the field \"ports\" has the label \"{label}\" twice"
+                )));
+            }
+        }
         Ok(Component {
             name,
             options,
+            ports,
             after: description.names_field("after"),
             before: description.names_field("before"),
             on_by_default: !matches!(

@@ -15,7 +15,7 @@ mod userdir;
 mod worktree;
 
 pub use component::{Data, Description, Field, Hook};
-pub use engine::{Helpers, Invocation, USAGE, run, run_with_clock};
+pub use engine::{Helpers, Invocation, USAGE, run, run_with_clock, run_with_ports};
 pub use error::Error;
 pub use identity::identity_for_root;
 pub use ready::Clock;

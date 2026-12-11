@@ -24,6 +24,9 @@ type Helper = fn(&Helpers<'_>, &[Data]) -> Result<Data, Error>;
 const HELPERS: &[(&str, Helper)] = &[
     ("start_process", start_process),
     ("stop_processes", stop_processes),
+    ("port", port),
+    ("ports_in_use", ports_in_use),
+    ("mark_port_unused", mark_port_unused),
 ];
 
 /// `berth.start_process(component, command)`: `command` is a list of the
@@ -48,6 +51,36 @@ fn stop_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Err
     };
     helpers.stop_processes(component)?;
     Ok(Data::Null)
+}
+
+/// `berth.port(component, label)`. Returns the number of the port, or nothing
+/// when the instance has given that port no number.
+fn port(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(component), Data::String(label)] = arguments else {
+        return Err(Error::new("berth.port takes a component's name and a port's label"));
+    };
+    Ok(json!(helpers.port(component, label)?))
+}
+
+/// `berth.ports_in_use(component)`. Returns a table from each label of a
+/// port that the component uses in this run to the port's number.
+fn ports_in_use(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(component)] = arguments else {
+        return Err(Error::new("berth.ports_in_use takes a component's name"));
+    };
+    Ok(json!(helpers.ports_in_use(component)?))
+}
+
+/// `berth.mark_port_unused(settings, component, label)`. Returns the
+/// settings with the port marked unused for the run.
+fn mark_port_unused(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [settings @ Data::Object(_), Data::String(component), Data::String(label)] = arguments
+    else {
+        return Err(Error::new(
+            "berth.mark_port_unused takes the settings, a component's name, and a port's label",
+        ));
+    };
+    Ok(helpers.mark_port_unused(settings, component, label))
 }
 
 /// Run in each interpreter before the file. Makes `error(message)` raise the
