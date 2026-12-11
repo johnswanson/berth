@@ -488,6 +488,7 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         options.check_names(components)?;
+        self.read_saved_ports();
         let options_file = self.options_file();
         let last = Layer::load(&options_file)?;
         for argument in last.kept_under(&options.layer).arguments() {
@@ -504,7 +505,6 @@ impl Instance<'_> {
             }
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        self.read_saved_ports();
         let settings = self.settings(resolved.to_data());
         self.assign_ports(components, &ordered, &settings)?;
         let settings = self.configure(&ordered, settings)?;

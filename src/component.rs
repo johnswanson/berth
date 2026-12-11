@@ -82,7 +82,8 @@ impl From<Hook> for Field {
 /// - `stop`, a hook from a context. Its result is ignored.
 ///
 /// The settings are a record with `root`, `instance_dir`, `identity`,
-/// `options`, and whatever configure hooks added. The options of `up` are a
+/// `options`, and whatever configure hooks added; `unused_ports` holds the
+/// marks of [`Helpers::mark_port_unused`], and never a port's number. The options of `up` are a
 /// record with `with`, a list of records with a `name` and, when one was
 /// given, a `version`; `without`, a list of names; and one text for each
 /// option that a component adds, under the option's name, when the option
