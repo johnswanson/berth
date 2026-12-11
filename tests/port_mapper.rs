@@ -383,3 +383,94 @@ fn the_mapper_can_give_the_first_and_the_last_port_and_a_whole_number_that_lua_h
     assert_eq!(fixture.port("backend", "high")["port"], 65535);
     assert_eq!(fixture.port("backend", "half")["port"], 3000);
 }
+
+#[test]
+fn up_fails_before_it_starts_anything_when_the_mapper_gives_one_port_to_two_labels() {
+    let fixture = Fixture::new();
+    let file = fixture.mapper("return { port = function() return 3000 end }\n");
+    let components = [fixture.fake("backend", &["web"]), fixture.fake("frontend", &["dev"])];
+
+    let error = fixture.error(&components, &["up"]);
+
+    assert_eq!(
+        error,
+        format!(
+            "the port mapper {} gave the port 3000 to two ports: port \"web\" of the component backend \
+             and port \"dev\" of the component frontend",
+            file.display()
+        )
+    );
+    assert_nothing_happened(&fixture);
+}
+
+#[test]
+fn up_fails_before_it_starts_anything_when_the_mapper_gives_a_port_that_the_instance_gave_to_another() {
+    let fixture = Fixture::new();
+    // The first up, without a mapper, gives "sql" its number.
+    let components = [fixture.fake("backend", &["web"]), fixture.fake("db", &["sql"])];
+    fixture.up(&components, &[]);
+    let before = fixture.saved("ports.json");
+    let sql = fixture.port("db", "sql")["port"].as_u64().unwrap();
+    fixture.starts.borrow_mut().clear();
+    let file = fixture.mapper(&format!(
+        "return {{ port = function(settings, component, label)\n\
+           if label == 'web' then return {sql} end\n\
+         end }}\n"
+    ));
+
+    // The port stays given while its component is off.
+    let error = fixture.error(&components, &["up", "--without", "db"]);
+
+    assert_eq!(
+        error,
+        format!(
+            "the port mapper {} gave the port {sql} to the port \"web\" of the component backend, \
+             and the instance already gave that port to the port \"sql\" of the component db: \
+             change the mapper, or run berth down to give up the instance's ports",
+            file.display()
+        )
+    );
+    assert_eq!(*fixture.starts.borrow(), [] as [&str; 0]);
+    assert_eq!(fixture.saved("ports.json"), before);
+    assert_eq!(fixture.saved("options.json").unwrap()["without"], json!([]));
+}
+
+#[test]
+fn the_mapper_can_exchange_the_ports_of_two_labels() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("backend", &["web", "repl"])];
+    fixture.mapper(
+        "local numbers = { web = 3000, repl = 3001 }\n\
+         return { port = function(settings, component, label) return numbers[label] end }\n",
+    );
+    fixture.up(&components, &[]);
+
+    fixture.mapper(
+        "local numbers = { web = 3001, repl = 3000 }\n\
+         return { port = function(settings, component, label) return numbers[label] end }\n",
+    );
+    fixture.up(&components, &[]);
+
+    assert_eq!(fixture.port("backend", "web")["port"], 3001);
+    assert_eq!(fixture.port("backend", "repl")["port"], 3000);
+}
+
+#[test]
+fn the_default_mapper_gives_no_port_that_the_mapper_chose_for_a_later_label() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("backend", &["web", "repl"])];
+    // Find the number that "web" gets by default, then give it to "repl".
+    fixture.up(&components, &[]);
+    let web = fixture.port("backend", "web")["port"].as_u64().unwrap();
+    std::fs::remove_file(fixture.worktree.path().join(".berth/ports.json")).unwrap();
+    fixture.mapper(&format!(
+        "return {{ port = function(settings, component, label)\n\
+           if label == 'repl' then return {web} end\n\
+         end }}\n"
+    ));
+
+    fixture.up(&components, &[]);
+
+    assert_eq!(fixture.port("backend", "repl")["port"], web);
+    assert_ne!(fixture.port("backend", "web")["port"], web);
+}
