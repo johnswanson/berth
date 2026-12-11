@@ -270,7 +270,7 @@ fn a_lua_component_can_use_every_field_of_the_contract() {
     assert_eq!(fixture.run(&["up"]).unwrap(), "early: started\nfull: started\n");
     assert_eq!(
         fixture.trace(),
-        ["configure full", "start early", "status full", "start full, greeting hello"]
+        ["configure full", "status full", "start early", "start full, greeting hello"]
     );
     let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
@@ -599,7 +599,7 @@ fn a_lua_hook_starts_and_stops_processes_through_the_helpers() {
     assert_eq!(fixture.calls(), ["start server: serve --port 8080"]);
     let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
-    assert_eq!(state["components"]["server"], serde_json::json!({ "pid": 4242 }));
+    assert_eq!(state["components"]["server"]["state"], serde_json::json!({ "pid": 4242 }));
 
     fixture.run(&["stop"]).unwrap();
     assert_eq!(fixture.calls()[1..], ["kill server", "kill every process"]);
