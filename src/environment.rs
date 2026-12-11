@@ -3,6 +3,10 @@
 //! for removal.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use crate::Error;
 use crate::component::Data;
@@ -55,6 +59,31 @@ impl Environment {
         env.extend(self.env.clone());
         env.extend(self.secret_env.clone());
         env
+    }
+
+    /// Writes the environment and the secret environment to `file`, in place
+    /// of any earlier file, as lines that a POSIX shell sources to export
+    /// each variable. Only the owner can read or write the file, from the
+    /// moment that it holds anything.
+    pub(crate) fn write_file(&self, file: &Path) -> Result<(), Error> {
+        let mut text = String::new();
+        for (name, value) in self.env.iter().chain(&self.secret_env) {
+            text.push_str(&format!("export {name}='{}'\n", value.replace('\'', "'\\''")));
+        }
+        // The new file replaces the old one whole, so a shell never sources
+        // half of a file.
+        let partial = file.with_extension("partial");
+        let write = || -> std::io::Result<()> {
+            match std::fs::remove_file(&partial) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let mut created =
+                OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)?;
+            created.write_all(text.as_bytes())?;
+            std::fs::rename(&partial, file)
+        };
+        write().map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
 }
 

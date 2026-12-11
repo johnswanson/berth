@@ -281,3 +281,60 @@ fn a_configure_hook_that_leaves_a_wrong_environment_is_an_error_that_names_the_c
         assert!(!fixture.instance_dir().exists());
     }
 }
+
+/// A configure-only component that sets `PORT`, a greeting with characters
+/// that a shell treats specially, and the secret `TOKEN`.
+fn settings_with_a_secret() -> Description {
+    configures("settings", |settings| {
+        settings["env"]["PORT"] = json!("3000");
+        settings["env"]["GREETING"] = json!("it's $HOME; `date`\nsecond line");
+        settings["secret_env"]["TOKEN"] = json!(SECRET);
+    })
+}
+
+/// The variables that a shell has after it sources `file`, given none.
+fn sourced(file: &Path) -> BTreeMap<String, String> {
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", ". \"$1\" && env -0", "sh"])
+        .arg(file)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let variables = String::from_utf8(output.stdout).unwrap();
+    let mut sourced = BTreeMap::new();
+    for variable in variables.split('\0').filter(|variable| !variable.is_empty()) {
+        let (name, value) = variable.split_once('=').unwrap();
+        // The shell sets these itself.
+        if !["PWD", "SHLVL", "_", "OLDPWD"].contains(&name) {
+            sourced.insert(name.to_string(), value.to_string());
+        }
+    }
+    sourced
+}
+
+#[test]
+fn up_writes_a_file_that_a_shell_sources_to_get_both_environments_and_only_the_owner_can_read_it() {
+    let fixture = Fixture::new().inherit("PATH", "/bin");
+    let file = fixture.instance_dir().join("env");
+
+    fixture.run(&[settings_with_a_secret()], &["up"]).unwrap();
+
+    assert_eq!(
+        sourced(&file),
+        map(&[
+            ("PORT", "3000"),
+            ("GREETING", "it's $HOME; `date`\nsecond line"),
+            ("TOKEN", SECRET),
+        ])
+    );
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // The next up replaces the file, whatever its mode had become.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let changed = configures("settings", |settings| settings["env"]["PORT"] = json!("3001"));
+    fixture.run(&[changed], &["up"]).unwrap();
+
+    assert_eq!(sourced(&file), map(&[("PORT", "3001")]));
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+}

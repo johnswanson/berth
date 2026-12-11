@@ -312,6 +312,13 @@ impl Instance<'_> {
         self.dir.join("state.json")
     }
 
+    /// Writes the file that a shell sources to get the environment of the
+    /// instance, from the settings of the run. `up` and `restart` call it
+    /// after the configure hooks.
+    fn write_environment_file(&self) -> Result<(), Error> {
+        self.environment.borrow().write_file(&self.dir.join("env"))
+    }
+
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
         hook.call(&Helpers { instance: self }, argument)
     }
@@ -427,6 +434,7 @@ impl Instance<'_> {
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
         ignore_instance_dir(&self.root)?;
         saved.save(&options_file)?;
+        self.write_environment_file()?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
