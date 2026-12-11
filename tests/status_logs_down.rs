@@ -249,6 +249,7 @@ fn status_json_is_one_object_with_the_identity_the_components_the_ports_and_the_
             "identity": fixture.identity(),
             "root": fixture.root(),
             "instance_dir": fixture.instance_dir(),
+            "layers": [],
             "components": {
                 "web": {
                     "on": true,
@@ -311,6 +312,7 @@ fn status_shows_a_person_each_components_state_readiness_ports_log_and_extra_fie
         format!(
             "instance {identity}\n\
              directory {dir}\n\
+             layers: none\n\
              web: running, not ready\n\
              \x20 port http: {http} (assigned)\n\
              \x20 log: {dir}/logs/web.log\n\
@@ -695,7 +697,7 @@ fn status_text_says_in_one_line_that_every_component_is_off() {
     assert_eq!(
         status,
         format!(
-            "instance {}\ndirectory {}\nevery component is off\nprocesses: none\n",
+            "instance {}\ndirectory {}\nlayers: none\nevery component is off\nprocesses: none\n",
             fixture.identity(),
             fixture.instance_dir().display()
         )
@@ -733,7 +735,7 @@ fn status_text_lists_a_component_that_is_off_only_while_it_still_runs() {
     );
     assert_eq!(status["components"]["web"]["state"], "stopped");
     let text = fixture.run(&components, &["status"]);
-    let headers: Vec<&str> = text.lines().skip(2).filter(|line| !line.starts_with(' ')).collect();
+    let headers: Vec<&str> = text.lines().skip(3).filter(|line| !line.starts_with(' ')).collect();
     assert_eq!(
         headers,
         [

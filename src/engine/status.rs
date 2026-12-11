@@ -7,6 +7,8 @@ use serde_json::json;
 use super::{Instance, all_in_order, print, ready_said_by};
 use crate::Error;
 use crate::component::{Component, Data, RunState};
+use crate::layer::Kind;
+use crate::layers;
 use crate::options::Layer;
 use crate::state::State;
 
@@ -25,7 +27,18 @@ impl Instance<'_> {
         } else {
             let ordered: Vec<&str> =
                 all_in_order(components)?.iter().map(|component| component.name.as_str()).collect();
-            text_of(&report, &ordered)
+            let layer_lines = self.layers.iter().map(|layer| {
+                let file = layers::shown(&layer.config_file, self.env);
+                match &layer.kind {
+                    Kind::Project(name) => format!("layer project {name}: {file}\n"),
+                    kind => format!("layer {}: {file}\n", kind.name()),
+                }
+            });
+            let layer_lines = match self.layers {
+                [] => "layers: none\n".to_string(),
+                _ => layer_lines.collect(),
+            };
+            text_of(&report, &layer_lines, &ordered)
         };
         // A status hook supplies some of the text.
         print(out, &self.environment.borrow().redact(&text))
@@ -38,6 +51,10 @@ impl Instance<'_> {
     ///   "identity": "app-1a2b3c4d",
     ///   "root": "/work/app",
     ///   "instance_dir": "/work/app/.berth",
+    ///   "layers": [
+    ///     {"kind": "repository", "name": null, "config_file": "/work/app/berth.toml"},
+    ///     {"kind": "project", "name": "app", "config_file": "/home/ada/.config/berth/projects/app/config.toml"}
+    ///   ],
     ///   "components": {
     ///     "web": {
     ///       "on": true,
@@ -53,6 +70,9 @@ impl Instance<'_> {
     /// }
     /// ```
     ///
+    /// - `layers` has the configuration layers that apply to the worktree,
+    ///   from the least to the most personal. `kind` is `repository`, `user`,
+    ///   or `project`, and `name` is the name of a project, or null.
     /// - `components` has every component that does more than configure, by
     ///   name. `on` is whether the component is on for the saved options:
     ///   whether an `up` without options runs it. A component that is off
@@ -118,10 +138,22 @@ impl Instance<'_> {
             .iter()
             .map(|member| json!({ "pid": member.pid, "component": member.component }))
             .collect();
+        let layers: Vec<Data> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let name = match &layer.kind {
+                    Kind::Project(name) => Some(name),
+                    _ => None,
+                };
+                json!({ "kind": layer.kind.name(), "name": name, "config_file": layer.config_file })
+            })
+            .collect();
         Ok(json!({
             "identity": self.identity,
             "root": self.root,
             "instance_dir": self.dir,
+            "layers": layers,
             "components": records,
             "ports": ports,
             "processes": processes,
@@ -144,12 +176,13 @@ fn shown(value: &Data) -> String {
     }
 }
 
-/// The report of [`Instance::report`] as text, with the components in the
-/// order of `ordered`, their names. A component that is off is left out
+/// The report of [`Instance::report`] as text, with `layer_lines`, the lines
+/// of the layers that apply, and with the components in the order of
+/// `ordered`, their names. A component that is off is left out
 /// unless it runs; one line stands for the components when all are left out.
-fn text_of(report: &Data, ordered: &[&str]) -> String {
+fn text_of(report: &Data, layer_lines: &str, ordered: &[&str]) -> String {
     let mut text = format!(
-        "instance {}\ndirectory {}\n",
+        "instance {}\ndirectory {}\n{layer_lines}",
         shown(&report["identity"]),
         shown(&report["instance_dir"])
     );

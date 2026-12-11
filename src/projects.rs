@@ -6,16 +6,20 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::layer::{self, Config, Unloaded};
+use crate::layer::{self, Config, Kind, Unloaded};
 use crate::remotes;
 
 /// The name of a project's config file, within the project's directory.
 const PROJECT_FILE: &str = "config.toml";
 
-/// The config files of the projects of the user directory `user_dir` that
-/// apply to the worktree at `root`, which is canonical, for the environment
-/// `env`, in the order of the projects' names. An entry of `projects` that
-/// is not a directory with a config file is not a project.
+/// The name of the directory of the projects, within the user directory.
+pub(crate) const PROJECTS_DIR: &str = "projects";
+
+/// The config file of each project of the user directory `user_dir`, in the
+/// order of the projects' names, with whether the project applies to the
+/// worktree at `root`, which is canonical, for the environment `env`. An
+/// entry of `projects` that is not a directory with a config file is not a
+/// project.
 ///
 /// A project applies when one of its path patterns matches `root`, or when
 /// one of its remotes is a remote of the git repository that holds `root`,
@@ -27,11 +31,11 @@ pub(crate) fn select(
     user_dir: &Path,
     root: Option<&Path>,
     env: &BTreeMap<String, String>,
-) -> Vec<Unloaded> {
+) -> Vec<(Unloaded, bool)> {
     // The root is canonical, so the home must be too.
     let home = env.get("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
     let home = home.map(|home| home.canonicalize().unwrap_or(home));
-    let Ok(entries) = std::fs::read_dir(user_dir.join("projects")) else {
+    let Ok(entries) = std::fs::read_dir(user_dir.join(PROJECTS_DIR)) else {
         return Vec::new();
     };
     let mut config_files: Vec<PathBuf> = entries
@@ -46,7 +50,8 @@ pub(crate) fn select(
     let mut remotes: Option<Vec<String>> = None;
     let mut selected = Vec::new();
     for config_file in config_files {
-        let mut unloaded = layer::read(&config_file, true);
+        let name = config_file.parent().and_then(Path::file_name).unwrap_or_default();
+        let mut unloaded = layer::read(&config_file, Kind::Project(name.to_string_lossy().into_owned()));
         unloaded.config = unloaded.config.and_then(check);
         let applies = match &unloaded.config {
             Ok(config) => root.is_some_and(|root| {
@@ -64,9 +69,7 @@ pub(crate) fn select(
             // cannot tell which worktrees the project is for.
             Err(_) => true,
         };
-        if applies {
-            selected.push(unloaded);
-        }
+        selected.push((unloaded, applies));
     }
     selected
 }

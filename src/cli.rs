@@ -141,9 +141,11 @@ Commands:
     }
     section "\nOptions of status:\n", Some(Subcommand::Status), saved: false {
         "json", Takes::Nothing(|options| options.json = true), "  --json                 Print one JSON object with the fields identity,
-                         root, instance_dir, components (by name, each with
-                         state, ready, ports, log, and extra, which holds the
-                         other fields of its status hook), ports (by
+                         root, instance_dir, layers (the configuration layers
+                         that apply, each with kind, name, and config_file),
+                         components (by name, each with state, ready, ports,
+                         log, and extra, which holds the other fields of its
+                         status hook), ports (by
                          component and label, each with port, source, and
                          in_use), and processes (each with pid and
                          component). The number of a port is at

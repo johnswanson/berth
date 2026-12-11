@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::component::Component;
-use crate::layer::{self, ConfigLayer, Unloaded, in_file};
+use crate::layer::{self, ConfigLayer, Kind, Unloaded, in_file};
 use crate::mapper::UserMapper;
 use crate::projects;
 
@@ -26,6 +26,12 @@ pub(crate) struct Configuration {
     /// are checked, except that an `after` or a `before` field can name no
     /// component when `error` is set.
     pub components: Vec<Component>,
+    /// Where each of `components` comes from, in the same order.
+    pub origins: Vec<Origin>,
+    /// The layers that apply, from the least to the most personal.
+    pub layers: Vec<Applied>,
+    /// Every project of the user directory, in the order of the names.
+    pub projects: Vec<Project>,
     /// The default options of `up` of each layer that gives some, the least
     /// personal layer first.
     pub default_options: Vec<Defaults>,
@@ -40,6 +46,38 @@ pub(crate) struct Configuration {
     /// The first failure, when a file of a layer is broken. Its message
     /// names the file.
     pub error: Option<Error>,
+}
+
+/// A layer that applies to the worktree.
+pub(crate) struct Applied {
+    pub kind: Kind,
+    pub config_file: PathBuf,
+}
+
+/// A project of the user directory.
+pub(crate) struct Project {
+    pub name: String,
+    pub applies: Applies,
+}
+
+/// Whether a project applies to the worktree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Applies {
+    Yes,
+    No,
+    /// The project's config file is broken, so berth cannot tell, and
+    /// treats the project as one that applies.
+    Broken,
+}
+
+/// Where a component in effect comes from.
+pub(crate) struct Origin {
+    /// The layer of the component, and the file that defines it. `None` for
+    /// a component of berth itself.
+    pub file: Option<(Kind, PathBuf)>,
+    /// What had each component that this one replaces, from the least
+    /// personal: a layer, or berth itself as `None`.
+    pub replaces: Vec<Option<Kind>>,
 }
 
 /// The default options of `up` that one config file lists.
@@ -60,22 +98,47 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     Some(config_home.join("berth"))
 }
 
+/// `path` as a person reads it: with `~` in place of the home directory of
+/// the environment `env`, when `path` is in that directory.
+pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
+    let home = env.get("HOME").map(Path::new).filter(|home| home.is_absolute());
+    // A path that berth made canonical is in the canonical home.
+    let homes = home.into_iter().flat_map(|home| [home.canonicalize().ok(), Some(home.to_path_buf())]);
+    let mut within = homes.flatten().filter_map(|home| path.strip_prefix(home).ok().map(Path::to_path_buf));
+    match within.next() {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// The config files of the layers that apply to the worktree at `root`, for
 /// the environment `env`, from the least to the most personal: the
 /// repository's file, then the file of the user directory, and then the file
 /// of each project of the user directory that matches `root`. A file that
-/// does not exist gives no layer.
-fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> Vec<Unloaded> {
-    let repository = root.map(|root| root.join(REPOSITORY_FILE));
+/// does not exist gives no layer. With them, every project of the user
+/// directory.
+fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> (Vec<Unloaded>, Vec<Project>) {
+    let repository = root.map(|root| (root.join(REPOSITORY_FILE), Kind::Repository));
     let user_dir = user_dir(env);
-    let user = user_dir.as_ref().map(|dir| dir.join(USER_FILE));
-    let may_exist = |file: &PathBuf| !matches!(file.try_exists(), Ok(false));
-    let shared = repository.into_iter().chain(user).filter(may_exist);
-    let mut selected: Vec<Unloaded> = shared.map(|file| layer::read(&file, false)).collect();
-    if let Some(dir) = user_dir {
-        selected.extend(projects::select(&dir, root, env));
+    let user = user_dir.as_ref().map(|dir| (dir.join(USER_FILE), Kind::User));
+    let shared = repository.into_iter().chain(user);
+    let shared = shared.filter(|(file, _)| !matches!(file.try_exists(), Ok(false)));
+    let mut selected: Vec<Unloaded> = shared.map(|(file, kind)| layer::read(&file, kind)).collect();
+    let mut all = Vec::new();
+    for (unloaded, applies) in user_dir.iter().flat_map(|dir| projects::select(dir, root, env)) {
+        let Kind::Project(name) = &unloaded.kind else { continue };
+        let applies = match (&unloaded.config, applies) {
+            (Err(_), _) => Applies::Broken,
+            (Ok(_), true) => Applies::Yes,
+            (Ok(_), false) => Applies::No,
+        };
+        all.push(Project { name: name.clone(), applies });
+        if applies != Applies::No {
+            selected.push(unloaded);
+        }
     }
-    selected
+    (selected, all)
 }
 
 /// Loads the layers that apply to the worktree at `root`, for the
@@ -86,8 +149,9 @@ pub(crate) fn load(
     env: &BTreeMap<String, String>,
     built_in: Vec<Component>,
 ) -> Configuration {
-    let layers = select(root, env).into_iter().map(Unloaded::load).collect();
-    combine(built_in, layers)
+    let (selected, projects) = select(root, env);
+    let layers = selected.into_iter().map(Unloaded::load).collect();
+    Configuration { projects, ..combine(built_in, layers) }
 }
 
 /// Combines `layers`, which are in order from the least to the most
@@ -107,28 +171,36 @@ pub(crate) fn load(
 fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration {
     let mut configuration = Configuration::default();
     let error = &mut configuration.error;
-    // The name of a component, and the index of the layer that defines it.
-    let defined: Vec<(String, usize)> = layers
-        .iter()
-        .enumerate()
-        .flat_map(|(index, layer)| {
-            let components = layer.files.iter().flat_map(|file| &file.components);
-            components.map(move |component| (component.name.clone(), index))
-        })
-        .collect();
+    // The name of a component, and what defines it: the index of a layer,
+    // or berth itself as `None`.
+    let of_berth = built_in.iter().map(|component| (component.name.clone(), None));
+    let of_layers = layers.iter().enumerate().flat_map(|(index, layer)| {
+        let components = layer.files.iter().flat_map(|file| &file.components);
+        components.map(move |component| (component.name.clone(), Some(index)))
+    });
+    let defined: Vec<(String, Option<usize>)> = of_berth.chain(of_layers).collect();
     // Whether a layer above `below` replaces the component `name`.
     let replaced = |name: &str, below: Option<usize>| {
-        defined.iter().any(|(other, index)| other == name && Some(*index) > below)
+        defined.iter().any(|(other, index)| other == name && *index > below)
+    };
+    let kinds: Vec<Kind> = layers.iter().map(|layer| layer.kind.clone()).collect();
+    // What the component `name` of the layer `index` replaces.
+    let replaces = |name: &str, index: usize| -> Vec<Option<Kind>> {
+        let below = defined.iter().filter(|(other, at)| other == name && *at < Some(index));
+        below.map(|(_, at)| at.map(|at| kinds[at].clone())).collect()
     };
 
     // Each component in effect, with the file that defines it.
-    let mut placed: Vec<(Option<PathBuf>, Component)> = built_in
+    let mut placed: Vec<(Origin, Component)> = built_in
         .into_iter()
         .filter(|component| !replaced(&component.name, None))
-        .map(|component| (None, component))
+        .map(|component| (Origin { file: None, replaces: Vec::new() }, component))
         .collect();
     let mut mapper_file = None;
     for (index, layer) in layers.into_iter().enumerate() {
+        configuration
+            .layers
+            .push(Applied { kind: layer.kind.clone(), config_file: layer.config_file.clone() });
         if let Some(failure) = layer.error {
             error.get_or_insert(failure);
         }
@@ -140,8 +212,13 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
                 .collect();
             let earlier = || placed.iter().map(|(_, component)| component);
             match components.iter().try_for_each(|component| component.check_options_beside(earlier())) {
-                Ok(()) => placed
-                    .extend(components.into_iter().map(|component| (Some(file.path.clone()), component))),
+                Ok(()) => placed.extend(components.into_iter().map(|component| {
+                    let origin = Origin {
+                        file: Some((layer.kind.clone(), file.path.clone())),
+                        replaces: replaces(&component.name, index),
+                    };
+                    (origin, component)
+                })),
                 Err(failure) => {
                     error.get_or_insert(in_file(&file.path, failure));
                 }
@@ -161,7 +238,8 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
     // and `stop` and `down` need the file's stop hooks.
     let in_effect: Vec<&Component> = placed.iter().map(|(_, component)| component).collect();
     if let Some((component, field, name)) = Component::unknown_order_name(&in_effect)
-        && let Some((Some(file), _)) = placed.iter().find(|(_, other)| std::ptr::eq(other, component))
+        && let Some((Origin { file: Some((_, file)), .. }, _)) =
+            placed.iter().find(|(_, other)| std::ptr::eq(other, component))
     {
         let failure = Error::new(format!(
             "component {}: the field \"{field}\" names \"{name}\", and no component has that name",
@@ -181,6 +259,6 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
             }
         }
     }
-    configuration.components = placed.into_iter().map(|(_, component)| component).collect();
+    (configuration.origins, configuration.components) = placed.into_iter().unzip();
     configuration
 }

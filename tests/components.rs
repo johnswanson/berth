@@ -494,7 +494,7 @@ fn status_lists_the_components_that_do_more_than_configure_with_what_their_statu
     let output = fixture.run(&components, &["status"]).unwrap();
 
     let listed: Vec<&str> =
-        output.lines().skip(2).filter(|line| !line.starts_with(' ') && *line != "processes: none").collect();
+        output.lines().skip(3).filter(|line| !line.starts_with(' ') && *line != "processes: none").collect();
     assert_eq!(listed, ["route: running, ready", "file: stopped", "web: stopped"]);
     assert_eq!(fixture.calls(), Vec::<String>::new());
 }

@@ -9,8 +9,31 @@ use std::path::{Path, PathBuf};
 use crate::component::Component;
 use crate::{Error, lua};
 
+/// Which of the layers a config file is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The `berth.toml` of the worktree.
+    Repository,
+    /// The config file of the user directory.
+    User,
+    /// The config file of the project of the user directory with this name.
+    Project(String),
+}
+
+impl Kind {
+    /// The word for the kind, without the name of a project.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Repository => "repository",
+            Kind::User => "user",
+            Kind::Project(_) => "project",
+        }
+    }
+}
+
 /// What one layer gave.
 pub(crate) struct ConfigLayer {
+    pub kind: Kind,
     pub config_file: PathBuf,
     /// The listed component files that loaded, in the order of the list.
     pub files: Vec<File>,
@@ -38,6 +61,7 @@ pub(crate) struct File {
 
 /// A config file that was read, before the files that it names are loaded.
 pub(crate) struct Unloaded {
+    pub kind: Kind,
     pub config_file: PathBuf,
     /// The file's record, or the failure to read it. The message of the
     /// failure does not name the file.
@@ -160,11 +184,11 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
     Ok(config)
 }
 
-/// Reads the config file `config_file`, which is that of a project when
-/// `project` is true. A config file that does not exist gives an empty
-/// record.
-pub(crate) fn read(config_file: &Path, project: bool) -> Unloaded {
-    Unloaded { config_file: config_file.to_path_buf(), config: read_config(config_file, project) }
+/// Reads the config file `config_file` of the layer `kind`. A config file
+/// that does not exist gives an empty record.
+pub(crate) fn read(config_file: &Path, kind: Kind) -> Unloaded {
+    let config = read_config(config_file, matches!(kind, Kind::Project(_)));
+    Unloaded { kind, config_file: config_file.to_path_buf(), config }
 }
 
 impl Unloaded {
@@ -195,6 +219,7 @@ impl Unloaded {
             }
         }
         ConfigLayer {
+            kind: self.kind,
             port_mapper: config.port_mapper.map(|name| dir.join(name)),
             config_file,
             files,

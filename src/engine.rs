@@ -14,7 +14,7 @@ use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::layer::in_file;
-use crate::layers::{self, Configuration};
+use crate::layers::{self, Applied, Configuration};
 use crate::mapper::UserMapper;
 use crate::options::{Layer, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
@@ -188,6 +188,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         ports: RefCell::default(),
         containers,
         container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
+        layers: &config.layers,
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -461,6 +462,9 @@ struct Instance<'a> {
     containers: &'a dyn Runner,
     /// The container program, such as `docker`.
     container_program: String,
+    /// The configuration layers that apply, from the least to the most
+    /// personal.
+    layers: &'a [Applied],
 }
 
 impl Instance<'_> {
