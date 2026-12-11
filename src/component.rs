@@ -428,18 +428,28 @@ impl Component {
         if earlier.iter().any(|other| other.name == component.name) {
             return Err(same_name(&component.name));
         }
+        component.check_options_beside(earlier)?;
+        Ok(component)
+    }
+
+    /// Fails when this component adds an option that a component of
+    /// `earlier` adds.
+    pub(crate) fn check_options_beside<'a>(
+        &self,
+        earlier: impl IntoIterator<Item = &'a Component>,
+    ) -> Result<(), Error> {
         for other in earlier {
-            for spec in &component.options {
+            for spec in &self.options {
                 if other.options.iter().any(|option| option.name == spec.name) {
                     return Err(Error::new(format!(
                         "component {}: the field \"options\": the component {} already adds the \
                          option --{}",
-                        component.name, other.name, spec.name
+                        self.name, other.name, spec.name
                     )));
                 }
             }
         }
-        Ok(component)
+        Ok(())
     }
 
     /// Checks each description, that no two have one name, and that no two

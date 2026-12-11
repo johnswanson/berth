@@ -334,7 +334,7 @@ fn a_description_from_lua_gets_the_checks_of_the_contract_and_the_error_names_th
 }
 
 #[test]
-fn a_component_with_the_name_of_an_existing_component_is_an_error_that_names_the_file() {
+fn a_component_with_the_name_of_another_of_the_user_directory_is_an_error_that_names_the_file() {
     let fixture = Fixture::new();
     fixture.write("config.toml", "components = [\"one.lua\", \"two.lua\"]\n");
     let one = fixture.write("one.lua", "return { name = 'web' }\n");
@@ -355,16 +355,6 @@ fn a_component_with_the_name_of_an_existing_component_is_an_error_that_names_the
         format!(
             "{}: the component \"api\" has the same name as another component of this file",
             two.display()
-        )
-    );
-
-    fixture.write("two.lua", "return { name = 'other' }\n");
-    let (_, result) = fixture.run_with(&[Description::named("web")], &fixture.env(), &["up"]);
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        format!(
-            "{}: the component \"web\" has the same name as a component that berth already has",
-            one.display()
         )
     );
 }

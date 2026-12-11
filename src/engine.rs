@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults};
+use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults, root_of};
 use crate::component::{Component, Data, Description, Hook, RunState, no_such_component};
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
+use crate::layer::in_file;
+use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
 use crate::options::{Layer, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
@@ -104,18 +106,23 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     let clock = invocation.machine.clock.unwrap_or(&system_clock);
     let port_is_free = invocation.machine.port_is_free.unwrap_or(&ports::nothing_listens);
     let containers = invocation.machine.containers.unwrap_or(&system_containers);
-    let mut user = crate::userdir::load(invocation.env, invocation.components);
-    let checked = Component::check_all(invocation.components).and_then(|mut components| {
-        // The user directory checked its components beside the caller's.
-        components.append(&mut user.components);
+    // The layers depend on the root, and the parser needs the options that
+    // their components add.
+    let root_of_layers = root_of(invocation.args)
+        .or_else(|| invocation.root.map(Path::to_path_buf))
+        .map(|root| root.canonicalize().unwrap_or(root));
+    let mut config = Configuration::default();
+    let checked = Component::check_all(invocation.components).and_then(|built_in| {
+        config = layers::load(root_of_layers.as_deref(), invocation.env, built_in);
+        let components = std::mem::take(&mut config.components);
         // With a broken file, a name can be that of a component of the
         // file. The order ignores such a name.
-        if user.error.is_none() {
+        if config.error.is_none() {
             Component::check_order_names(&components)?;
         }
         Ok(components)
     });
-    let mapper = user.mapper.take();
+    let mapper = config.mapper.take();
     let specs: Vec<&Spec> = match &checked {
         Ok(components) => specs_of(components, mapper.as_ref()),
         Err(_) => Vec::new(),
@@ -124,23 +131,28 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         Ok(parsed) => parsed,
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
-        Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
+        Err(error) => return Err(checked.err().or(config.error).unwrap_or(error)),
     };
-    let defaults = match (&checked, &user.config_file) {
-        (Ok(components), Some(config_file)) => {
-            parse_defaults(&user.default_options, &specs, components).unwrap_or_else(|error| {
+    // Each list is checked alone, so that an error names its file. The lists
+    // that pass are read as one, and so a later layer's value for an option
+    // wins.
+    let mut default_words: Vec<String> = Vec::new();
+    let components_or_none = checked.as_deref().unwrap_or_default();
+    for defaults in &config.default_options {
+        match parse_defaults(&defaults.words, &specs, components_or_none) {
+            Ok(_) => default_words.extend(defaults.words.iter().cloned()),
+            Err(error) => {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
-                user.error.get_or_insert(crate::userdir::in_file(config_file, error));
-                Layer::default()
-            })
+                config.error.get_or_insert(in_file(&defaults.config_file, error));
+            }
         }
-        _ => Layer::default(),
-    };
+    }
+    let defaults = parse_defaults(&default_words, &specs, components_or_none).unwrap_or_default();
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
         let of_mapper = mapper.as_ref().map(|mapper| mapper.options.as_slice());
         print(invocation.out, &help::of_components(&checked?, of_mapper.unwrap_or_default()))?;
-        return user.error.map_or(Ok(()), Err);
+        return config.error.map_or(Ok(()), Err);
     }
     let root = match (&root_option, invocation.root) {
         (Some(path), _) => path.as_path(),
@@ -153,13 +165,13 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         }
     };
     let root = canonical_root(root, subcommand.acts_on_a_deleted_root())?;
-    if let Some(error) = &user.error
+    if let Some(error) = &config.error
         && !subcommand.goes_on_without_broken_files()
     {
         return Err(error.clone());
     }
     let components = checked?;
-    let instance_dir = user.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
+    let instance_dir = config.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
     let instance = Instance {
         identity: identity_for_root(&root),
         dir: root.join(&instance_dir),
@@ -174,7 +186,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         mapper: mapper.as_ref(),
         ports: RefCell::default(),
         containers,
-        container_program: user.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
+        container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -195,7 +207,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // Every error of a command leaves here, so no message holds a secret.
     let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
-    result.and(user.error.map_or(Ok(()), Err))
+    result.and(config.error.map_or(Ok(()), Err))
 }
 
 /// Whether the component `name` is ready, when its ready hook returned

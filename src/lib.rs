@@ -10,6 +10,8 @@ mod error;
 mod files;
 mod help;
 mod identity;
+mod layer;
+mod layers;
 mod lua;
 mod mapper;
 mod memory;
@@ -20,7 +22,6 @@ mod probe;
 mod order;
 mod ready;
 mod state;
-mod userdir;
 mod versions;
 mod worktree;
 

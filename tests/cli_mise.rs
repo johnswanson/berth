@@ -78,19 +78,12 @@ fn with_mise_writes_the_environment_that_a_user_component_set_and_stop_removes_i
 }
 
 #[test]
-fn a_user_file_that_defines_a_component_named_mise_is_an_error_that_names_the_file() {
+fn a_user_file_that_defines_a_component_named_mise_replaces_the_built_in_one() {
     let worktree = worktree();
     let config_home = config_home("return { name = 'mise' }\n");
 
-    let up = berth(worktree.path(), config_home.path(), &["up"]);
+    let up = berth(worktree.path(), config_home.path(), &["up", "--with", "mise"]);
 
-    assert_eq!(
-        text(&up.stderr),
-        format!(
-            "berth: {}: the component \"mise\" has the same name as a component that berth \
-             already has\n",
-            config_home.path().join("berth/component.lua").display()
-        )
-    );
-    assert_eq!(up.status.code(), Some(1));
+    assert_eq!((text(&up.stdout).as_str(), text(&up.stderr).as_str()), ("", ""));
+    assert!(!worktree.path().join("mise.local.toml").exists(), "the built-in component ran");
 }

@@ -218,6 +218,18 @@ impl Options {
     }
 }
 
+/// The value of the leading `--root` of the command line `args`, when it has
+/// one. Reads only as far as the command, so it needs to know no option that
+/// a component adds.
+pub(crate) fn root_of(args: &[String]) -> Option<PathBuf> {
+    let mut parser = lexopt::Parser::from_args(args);
+    let mut root = None;
+    while let Ok(Some(lexopt::Arg::Long("root"))) = parser.next() {
+        root = Some(PathBuf::from(parser.value().ok()?));
+    }
+    root
+}
+
 /// Reads the command line `args`: the value of a leading `--root`, the
 /// command, and its options. `specs` are the options that components and the
 /// port mapper add to `up`.
