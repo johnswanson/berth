@@ -12,6 +12,7 @@ mod options;
 mod ports;
 mod order;
 mod ready;
+mod state;
 mod userdir;
 mod worktree;
 

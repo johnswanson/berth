@@ -375,7 +375,7 @@ fn a_secret_is_in_no_saved_file_but_the_environment_file() {
     let files = files_under(&fixture.instance_dir());
     let names: Vec<&str> =
         files.iter().map(|(path, _)| path.file_name().unwrap().to_str().unwrap()).collect();
-    assert_eq!(names.len(), 4, "the saved files are {names:?}");
+    assert_eq!(names.len(), 5, "the saved files are {names:?}");
     for (path, content) in &files {
         let is_environment_file = path == &fixture.instance_dir().join("env");
         assert_eq!(content.contains(SECRET), is_environment_file, "{}", path.display());
@@ -384,7 +384,7 @@ fn a_secret_is_in_no_saved_file_but_the_environment_file() {
         serde_json::from_str(&std::fs::read_to_string(fixture.instance_dir().join("state.json")).unwrap())
             .unwrap();
     assert_eq!(
-        state["components"]["leaky"],
+        state["components"]["leaky"]["state"],
         json!({ "token": "[secret TOKEN]", "url": "http://localhost/?token=[secret TOKEN]&x=1" })
     );
 }
@@ -461,7 +461,7 @@ fn a_component_built_from_a_command_line_has_start_stop_and_status_hooks() {
     let member = Member { pid: 4242, component: Some("server".to_string()) };
     fixture.containment.members.borrow_mut().push(member);
     assert_eq!(fixture.run(&components, &["status"]).unwrap().lines().last(), Some("server: running"));
-    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "server: already running\n");
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "server: unchanged\n");
     fixture.run(&components, &["stop"]).unwrap();
     assert_eq!(*fixture.containment.stopped.borrow(), ["server", "every process"]);
 }
@@ -491,7 +491,7 @@ fn lua_builds_a_component_from_a_command_line_and_can_change_it() {
     assert_eq!(started.command, ["serve", "--port", "3000"]);
     let state = std::fs::read_to_string(fixture.instance_dir().join("state.json")).unwrap();
     let state: Data = serde_json::from_str(&state).unwrap();
-    assert_eq!(state["components"]["server"], json!({ "pid": 4242 }));
+    assert_eq!(state["components"]["server"]["state"], json!({ "pid": 4242 }));
 
     let member = Member { pid: 4242, component: Some("server".to_string()) };
     fixture.containment.members.borrow_mut().push(member);

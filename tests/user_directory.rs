@@ -291,7 +291,8 @@ fn a_lua_component_can_use_every_field_of_the_contract() {
     );
     let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
-    assert_eq!(state["components"]["full"], serde_json::json!({ "answer": 42 }));
+    assert_eq!(state["components"]["full"],
+        serde_json::json!({ "state": { "answer": 42 }, "restart_value": "hello" }));
 
     fixture.run(&["stop"]).unwrap();
     assert_eq!(fixture.trace().last().unwrap(), "stop full, down false");
@@ -616,7 +617,7 @@ fn a_lua_hook_starts_and_stops_processes_through_the_helpers() {
     assert_eq!(fixture.calls(), ["start server: serve --port 8080"]);
     let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
-    assert_eq!(state["components"]["server"], serde_json::json!({ "pid": 4242 }));
+    assert_eq!(state["components"]["server"]["state"], serde_json::json!({ "pid": 4242 }));
 
     fixture.run(&["stop"]).unwrap();
     assert_eq!(fixture.calls()[1..], ["kill server", "kill every process"]);

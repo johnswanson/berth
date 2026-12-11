@@ -15,6 +15,7 @@ use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Ports, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
+use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, help, identity_for_root};
 
@@ -31,6 +32,9 @@ Commands:
   up      Start the instance of the worktree in the background
   status  Show which components are running
   stop    Stop every process of the instance, and keep its files
+  restart NAME
+          Stop and start the component NAME, with the options that the
+          instance saved, and leave the other components as they are
 
 Options of up, which the instance saves for the next up:
   --with NAME[:VERSION]  Turn on the component NAME
@@ -76,6 +80,7 @@ enum Subcommand {
     Up,
     Status,
     Stop,
+    Restart,
     Help,
 }
 
@@ -176,6 +181,10 @@ pub fn run_with_ports(
         Subcommand::Up => instance.up(&components, &options, invocation.out),
         Subcommand::Status => instance.status(&components, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
+        Subcommand::Restart => {
+            let name = options.component.as_deref().expect("parse requires the name");
+            instance.restart(&components, name, invocation.out)
+        }
         Subcommand::Help => unreachable!("handled above"),
     };
     // Every error of a command leaves here, so no message holds a secret.
@@ -184,7 +193,8 @@ pub fn run_with_ports(
     result.and(user.error.map_or(Ok(()), Err))
 }
 
-/// The options of `up`, as the command line gave them.
+/// The options of `up` and the argument of `restart`, as the command line
+/// gave them.
 #[derive(Default)]
 struct Options {
     /// The options that `up` saves. An option for one run is a field beside
@@ -194,6 +204,8 @@ struct Options {
     wait: bool,
     /// The value of `--timeout`, when it was given.
     timeout: Option<Duration>,
+    /// The component that `restart` names.
+    component: Option<String>,
 }
 
 impl Options {
@@ -264,13 +276,20 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                     Some("up") => Subcommand::Up,
                     Some("status") => Subcommand::Status,
                     Some("stop") => Subcommand::Stop,
+                    Some("restart") => Subcommand::Restart,
                     _ => return Err(usage_error(format!("unknown command {word:?}"))),
                 });
+            }
+            Value(name) if subcommand == Some(Subcommand::Restart) && options.component.is_none() => {
+                options.component = Some(name.to_string_lossy().into_owned());
             }
             other => return Err(usage_error(other.unexpected().to_string())),
         }
     }
     let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
+    if subcommand == Subcommand::Restart && options.component.is_none() {
+        return Err(usage_error("restart: name the component to restart".to_string()));
+    }
     Ok((root, subcommand, options))
 }
 
@@ -348,7 +367,7 @@ impl Helpers<'_> {
     /// `None` when the instance has given that port no number. The answer is
     /// the same in every hook of a run.
     ///
-    /// During `up`, fails when no component has the name, and when the
+    /// During `up` and `restart`, fails when no component has the name, and when the
     /// component is on and does not declare the label; the error lists the
     /// valid names or labels. For a component that is off, and in every other
     /// command, returns the number that the instance saved, or `None`.
@@ -360,7 +379,7 @@ impl Helpers<'_> {
     /// its declared ports, without those that a configure hook that already
     /// ran marked unused. A component that is off uses none.
     ///
-    /// During `up`, fails when no component has the name. In every other
+    /// During `up` and `restart`, fails when no component has the name. In every other
     /// command, returns the ports that the component used in the last `up`.
     pub fn ports_in_use(&self, component: &str) -> Result<BTreeMap<String, u16>, Error> {
         self.instance.ports.borrow().in_use(component)
@@ -380,6 +399,42 @@ impl Helpers<'_> {
 /// `status` work on components that `up` refuses.
 fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
     order(&components.iter().collect::<Vec<_>>(), OnCycle::Break)
+}
+
+/// What a run of `up` does with a component that is on.
+enum Action {
+    /// The component is running and its restart value has not changed.
+    Leave,
+    /// The component is not running.
+    Start,
+    /// The component is running and its restart value has changed.
+    Restart,
+}
+
+/// One component that is on and has a start hook, in a plan.
+struct Step<'c> {
+    component: &'c Component,
+    action: Action,
+    /// The component's restart value for the run.
+    restart_value: Data,
+}
+
+/// One component that a plan stops.
+struct Stop<'c> {
+    component: &'c Component,
+    /// Whether the component is off for the run, and so is not started again.
+    off: bool,
+}
+
+/// What a run of `up` does.
+struct Plan<'c> {
+    /// The settings that the running components were started with, as far
+    /// as the instance saved them: the settings for a stop hook.
+    prior: Data,
+    /// The components to stop, in the order of the stops.
+    stops: Vec<Stop<'c>>,
+    /// In the order of the starts.
+    steps: Vec<Step<'c>>,
 }
 
 struct Instance<'a> {
@@ -435,25 +490,26 @@ impl Instance<'_> {
         Ok(())
     }
 
-    /// The components of `ordered` that `up` is about to start: those with a
-    /// start hook that are not running.
-    fn about_to_start<'c>(
-        &self,
-        ordered: &[&'c Component],
-        context: &Data,
-        with_processes: &[String],
-    ) -> Result<Vec<&'c Component>, Error> {
-        let mut starting = Vec::new();
-        for component in ordered {
-            if component.start.is_some() && !self.is_running(component, context, with_processes)? {
-                starting.push(*component);
-            }
-        }
-        Ok(starting)
+    /// Fails when something listens on a port of a component that `plan` is
+    /// about to start. A component that is running holds its own ports, so
+    /// the ports of a component that the plan leaves or restarts are not
+    /// checked.
+    fn check_ports_free(&self, plan: &Plan) -> Result<(), Error> {
+        let starting: Vec<&str> = plan
+            .steps
+            .iter()
+            .filter(|step| matches!(step.action, Action::Start))
+            .map(|step| step.component.name.as_str())
+            .collect();
+        self.ports.borrow().check_free(&starting, self.port_is_free)
     }
 
     fn options_file(&self) -> PathBuf {
         self.dir.join("options.json")
+    }
+
+    fn settings_file(&self) -> PathBuf {
+        self.dir.join("settings.json")
     }
 
     fn state_file(&self) -> PathBuf {
@@ -475,7 +531,6 @@ impl Instance<'_> {
 
     /// What a restart value hook receives: `settings` with each secret
     /// replaced by its fingerprint.
-    #[allow(dead_code)] // Called once `up` plans a rerun (mb-dq5.6).
     fn settings_for_restart_value(&self, settings: &Data) -> Data {
         self.environment.borrow().with_fingerprints(settings)
     }
@@ -510,6 +565,16 @@ impl Instance<'_> {
             "identity": self.identity,
             "options": options,
         })
+    }
+
+    /// The settings of a run of `up` or `restart` with `options`, as they
+    /// are before the first configure hook.
+    fn settings_of_run(&self, options: Data) -> Data {
+        let mut settings = self.settings(options);
+        settings[ENV] = json!({});
+        settings[SECRET_ENV] = json!({});
+        settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
+        settings
     }
 
     /// Runs the configure hooks of `ordered`, in order, over `settings`.
@@ -562,6 +627,100 @@ impl Instance<'_> {
         }
     }
 
+    /// The components of `components` that are on for a run with `options`.
+    fn on<'c>(&self, components: &'c [Component], options: &Layer) -> Result<Vec<&'c Component>, Error> {
+        let mut on = Vec::new();
+        for component in components {
+            if self.is_on(component, options)? {
+                on.push(component);
+            }
+        }
+        Ok(on)
+    }
+
+    /// The restart value of `component` for a run with `settings`: what the
+    /// component's hook returns for the settings with each secret replaced
+    /// by its fingerprint. Without the hook, the value is those settings, in
+    /// which the `--with` list holds only the component's own entry and the
+    /// `--without` list is absent, so that turning another component on or
+    /// off does not restart this one.
+    fn restart_value(&self, component: &Component, settings: &Data) -> Result<Data, Error> {
+        let mut value = self.settings_for_restart_value(settings);
+        if let Some(hook) = &component.restart_value {
+            return self.call(hook, &value);
+        }
+        if let Some(options) = value.get_mut("options").and_then(Data::as_object_mut) {
+            options.remove("without");
+            if let Some(Data::Array(with)) = options.get_mut("with") {
+                with.retain(|entry| entry["name"] == component.name.as_str());
+            }
+        }
+        Ok(value)
+    }
+
+    /// Decides what a run of `up` with `settings` does with each of
+    /// `components`, of which `ordered` are the ones that are on, in order.
+    /// Changes nothing.
+    fn plan<'c>(
+        &self,
+        components: &'c [Component],
+        ordered: &[&'c Component],
+        settings: &Data,
+        state: &State,
+    ) -> Result<Plan<'c>, Error> {
+        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
+        let with_processes = self.with_processes()?;
+        let is_running = |component: &Component| {
+            let context = json!({ "settings": prior, "state": state.of(&component.name) });
+            self.is_running(component, &context, &with_processes)
+        };
+        let mut steps = Vec::new();
+        for component in ordered {
+            if component.start.is_none() {
+                continue;
+            }
+            let restart_value = self.restart_value(component, settings)?;
+            let action = if !is_running(component)? {
+                Action::Start
+            } else if state.restart_value(&component.name) == Some(&restart_value) {
+                Action::Leave
+            } else {
+                Action::Restart
+            };
+            steps.push(Step { component, action, restart_value });
+        }
+        let mut stops = Vec::new();
+        for component in every(components)?.into_iter().rev() {
+            let step = steps.iter().find(|step| std::ptr::eq(step.component, component));
+            let stop = match step {
+                Some(step) => matches!(step.action, Action::Restart),
+                None if ordered.iter().any(|on| std::ptr::eq(*on, component)) => false,
+                None => !component.only_configures() && is_running(component)?,
+            };
+            if stop {
+                stops.push(Stop { component, off: step.is_none() });
+            }
+        }
+        Ok(Plan { prior, stops, steps })
+    }
+
+    /// The settings that the last `up` or `restart` saved, when one did.
+    fn prior_settings(&self) -> Result<Option<Data>, Error> {
+        state::load(&self.settings_file())
+    }
+
+    /// Writes the files that `up` and `restart` write before they stop or
+    /// start anything.
+    fn save_files(&self, options: &Layer, settings: &Data) -> Result<(), Error> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
+        ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
+        self.save(&self.options_file(), &options.to_data())?;
+        self.save(&self.settings_file(), settings)?;
+        self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
+        self.write_environment_file()
+    }
+
     fn up(
         &self,
         components: &[Component],
@@ -570,8 +729,7 @@ impl Instance<'_> {
     ) -> Result<(), Error> {
         options.check_names(components)?;
         self.read_saved_ports();
-        let options_file = self.options_file();
-        let last = Layer::load(&options_file)?;
+        let last = Layer::load(&self.options_file())?;
         let saved = last.under(&options.layer);
         for argument in self.defaults.kept_under(&saved).arguments() {
             print(out, &format!("from the config file: {argument}\n"))?;
@@ -582,31 +740,15 @@ impl Instance<'_> {
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
         let resolved = declared(&specs).under(&self.defaults).under(&saved);
-        let mut on: Vec<&Component> = Vec::new();
-        for component in components {
-            if self.is_on(component, &resolved)? {
-                on.push(component);
-            }
-        }
-        let ordered = order(&on, OnCycle::Fail)?;
-        let mut settings = self.settings(resolved.to_data());
-        settings[ENV] = json!({});
-        settings[SECRET_ENV] = json!({});
-        settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
+        let ordered = order(&self.on(components, &resolved)?, OnCycle::Fail)?;
+        let settings = self.settings_of_run(resolved.to_data());
         self.assign_ports(components, &ordered, &settings)?;
         let settings = self.configure(&ordered, settings)?;
-        let context = json!({ "settings": settings, "state": null });
+        let mut state = State::load(&self.state_file())?;
+        let plan = self.plan(components, &ordered, &settings, &state)?;
+        self.check_ports_free(&plan)?;
 
-        let with_processes = self.with_processes()?;
-        let starting = self.about_to_start(&ordered, &context, &with_processes)?;
-        let starting: Vec<&str> = starting.iter().map(|component| component.name.as_str()).collect();
-        self.ports.borrow().check_free(&starting, self.port_is_free)?;
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
-        ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
-        self.save(&options_file, &saved.to_data())?;
-        self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
-        self.write_environment_file()?;
+        self.save_files(&saved, &settings)?;
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
@@ -618,61 +760,145 @@ impl Instance<'_> {
         let begun = self.clock.now();
         let mut since: BTreeMap<&str, Duration> =
             ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
-        let mut started = serde_json::Map::new();
-        // A failure of a start or of a wait does not keep the state of the
-        // components that did start from being saved.
-        let outcome = self.start(
-            &ordered,
-            &context,
-            &starting,
-            timeout,
-            &mut started,
-            &mut since,
-            out,
-        );
-
-        let state = json!({ "components": started });
-        self.save(&self.state_file(), &state)?;
+        // A failure of a stop, of a start, or of a wait does not keep the
+        // state of the components that did start from being saved.
+        let outcome = self.act(&plan, &ordered, &settings, timeout, &mut state, &mut since, out);
+        self.save(&self.state_file(), &state.to_data())?;
         outcome?;
 
         if options.wait {
-            self.wait_until_ready(&ordered, timeout, &context, &started, &since)?;
+            self.wait_until_ready(&ordered, timeout, &settings, &state, &since)?;
         }
         Ok(())
     }
 
-    /// Starts each of `ordered` that `starting` names, in order, once each component that it comes after is ready. Adds the
-    /// state of each component that it starts to `started`, and the time of
-    /// the start to `since`.
+    /// Carries out `plan`: stops what the plan stops, then starts what the
+    /// plan starts, in order, each once every component that it comes after
+    /// is ready. Records each start in `state`, and the time of the start in
+    /// `since`.
     #[allow(clippy::too_many_arguments)]
-    fn start<'c>(
+    fn act<'c>(
         &self,
+        plan: &Plan<'c>,
         ordered: &[&'c Component],
-        context: &Data,
-        starting: &[&str],
+        settings: &Data,
         timeout: Duration,
-        started: &mut serde_json::Map<String, Data>,
+        state: &mut State,
         since: &mut BTreeMap<&'c str, Duration>,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
-        for component in ordered {
-            let Some(start) = &component.start else { continue };
-            if !starting.contains(&component.name.as_str()) {
-                print(out, &format!("{}: already running\n", component.name))?;
-                continue;
+        for Stop { component, off } in &plan.stops {
+            self.stop_one(component, &plan.prior, state)?;
+            if *off {
+                state.stopped(&component.name);
+                print(out, &format!("{}: stopped\n", component.name))?;
             }
+        }
+        for Step { component, action, restart_value } in &plan.steps {
+            let name = &component.name;
+            let done = match action {
+                Action::Leave => {
+                    print(out, &format!("{name}: unchanged\n"))?;
+                    continue;
+                }
+                Action::Start => "started",
+                Action::Restart => "restarted",
+            };
             let earlier: Vec<&Component> = ordered
                 .iter()
                 .copied()
                 .filter(|other| component.comes_after(other))
                 .collect();
-            self.wait_until_ready(&earlier, timeout, context, started, since)?;
-            let state = self.call(start, context)?;
-            started.insert(component.name.clone(), state);
-            since.insert(&component.name, self.clock.now());
-            print(out, &format!("{}: started\n", component.name))?;
+            self.wait_until_ready(&earlier, timeout, settings, state, since)?;
+            self.start_one(component, settings, restart_value, state)?;
+            since.insert(name, self.clock.now());
+            print(out, &format!("{name}: {done}\n"))?;
         }
         Ok(())
+    }
+
+    /// Stops `component`, which was started with the settings `settings`:
+    /// calls its stop hook, then stops the processes that remain in its
+    /// group.
+    fn stop_one(&self, component: &Component, settings: &Data, state: &State) -> Result<(), Error> {
+        if let Some(stop) = &component.stop {
+            let context = json!({
+                "settings": settings,
+                "state": state.of(&component.name),
+                "down": false,
+            });
+            self.call(stop, &context)?;
+        }
+        self.containment.stop(&self.identity, Some(&component.name), STOP_GRACE)
+    }
+
+    /// Calls the start hook of `component`, and records the start in `state`.
+    fn start_one(
+        &self,
+        component: &Component,
+        settings: &Data,
+        restart_value: &Data,
+        state: &mut State,
+    ) -> Result<(), Error> {
+        let Some(start) = &component.start else { return Ok(()) };
+        let context = json!({ "settings": settings, "state": state.of(&component.name) });
+        let returned = self.call(start, &context)?;
+        state.started(&component.name, returned, restart_value.clone());
+        Ok(())
+    }
+
+    fn restart(&self, components: &[Component], name: &str, out: &mut dyn Write) -> Result<(), Error> {
+        let Some(component) = components.iter().find(|component| component.name == name) else {
+            return Err(Error::new(if components.is_empty() {
+                format!("restart {name}: no component has that name: no components are defined")
+            } else {
+                format!(
+                    "restart {name}: no component has that name (the components are: {})",
+                    names_of(components)
+                )
+            }));
+        };
+        if component.only_configures() {
+            return Err(Error::new(format!(
+                "restart {name}: the component {name} only configures, so there is nothing to \
+                 restart"
+            )));
+        }
+        self.read_saved_ports();
+        let saved = Layer::load(&self.options_file())?;
+        let specs: Vec<&Spec> =
+            components.iter().flat_map(|component| &component.options).collect();
+        let resolved = declared(&specs).under(&self.defaults).under(&saved);
+        let on = self.on(components, &resolved)?;
+        if !on.iter().any(|on| on.name == name) {
+            let by_predicate = component.on.is_some() && !resolved.without.iter().any(|n| n == name);
+            return Err(Error::new(match (by_predicate, &component.off_message) {
+                (true, Some(message)) => message.clone(),
+                (true, None) => format!(
+                    "restart {name}: the component {name} is off: its \"on\" hook turned it off \
+                     for the saved options"
+                ),
+                (false, _) => format!(
+                    "restart {name}: the component {name} is off: turn it on with berth up --with \
+                     {name}"
+                ),
+            }));
+        }
+        let ordered = order(&on, OnCycle::Fail)?;
+        let settings = self.settings_of_run(resolved.to_data());
+        self.assign_ports(components, &ordered, &settings)?;
+        let settings = self.configure(&ordered, settings)?;
+        let mut state = State::load(&self.state_file())?;
+        let prior = self.prior_settings()?.unwrap_or_else(|| settings.clone());
+        let restart_value = self.restart_value(component, &settings)?;
+
+        self.save_files(&saved, &settings)?;
+        let outcome = self
+            .stop_one(component, &prior, &state)
+            .and_then(|()| self.start_one(component, &settings, &restart_value, &mut state));
+        self.save(&self.state_file(), &state.to_data())?;
+        outcome?;
+        print(out, &format!("{name}: restarted\n"))
     }
 
     /// Waits until each of `components` is ready. A component without a
@@ -682,8 +908,8 @@ impl Instance<'_> {
         &self,
         components: &[&Component],
         timeout: Duration,
-        context: &Data,
-        started: &serde_json::Map<String, Data>,
+        settings: &Data,
+        state: &State,
         since: &BTreeMap<&str, Duration>,
     ) -> Result<(), Error> {
         let awaited = components
@@ -695,9 +921,7 @@ impl Instance<'_> {
             let component = components.iter().find(|component| component.name == name);
             let ready = component.and_then(|component| component.ready.as_ref());
             let ready = ready.expect("an awaited component has a ready hook");
-            let state = started.get(name).cloned().unwrap_or(Data::Null);
-            let mut context = context.clone();
-            context["state"] = state;
+            let context = json!({ "settings": settings, "state": state.of(name) });
             match self.call(ready, &context)? {
                 Data::Bool(ready) => Ok(ready),
                 other => Err(Error::new(format!(
@@ -711,12 +935,14 @@ impl Instance<'_> {
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         self.read_saved_ports();
         let with_processes = self.with_processes()?;
-        let context = json!({ "settings": self.settings(json!({})), "state": null });
+        let settings = self.settings(json!({}));
+        let state = State::load(&self.state_file())?;
         print(out, &format!("instance {}\n", self.identity))?;
         for component in every(components)? {
             if component.only_configures() {
                 continue;
             }
+            let context = json!({ "settings": settings, "state": state.of(&component.name) });
             let running = self.is_running(component, &context, &with_processes)?;
             let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
@@ -726,11 +952,18 @@ impl Instance<'_> {
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         self.read_saved_ports();
-        let context =
-            json!({ "settings": self.settings(json!({})), "state": null, "down": false });
+        let settings = self.settings(json!({}));
+        // A state file that cannot be read does not keep anything from
+        // stopping.
+        let state = State::load(&self.state_file()).unwrap_or_default();
         // A stop hook that fails does not keep the rest from stopping.
         let mut failure = None;
         for component in every(components)?.into_iter().rev() {
+            let context = json!({
+                "settings": settings,
+                "state": state.of(&component.name),
+                "down": false,
+            });
             if let Some(stop) = &component.stop
                 && let Err(error) = self.call(stop, &context)
             {

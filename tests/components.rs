@@ -510,7 +510,7 @@ fn a_status_hook_that_returns_no_state_is_an_error_that_names_the_component() {
 }
 
 #[test]
-fn up_does_not_start_a_component_whose_status_hook_says_running() {
+fn up_asks_the_status_hook_whether_a_component_is_running() {
     let fixture = Fixture::new();
     let status = fixture.recorder("status web".to_string());
     let components = [
@@ -520,10 +520,12 @@ fn up_does_not_start_a_component_whose_status_hook_says_running() {
         }),
         fixture.fake("db"),
     ];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
 
     let output = fixture.run(&components, &["up"]).unwrap();
 
-    assert_eq!(output, "web: already running\ndb: started\n");
+    assert_eq!(output, "web: unchanged\ndb: started\n");
     assert_eq!(fixture.calls(), ["configure web", "status web", "start db"]);
     let mut settings = fixture.settings(json!({"with": [], "without": []}));
     // What up adds before the first configure hook.

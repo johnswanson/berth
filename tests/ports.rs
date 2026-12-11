@@ -280,8 +280,62 @@ fn a_running_component_keeps_its_port_and_the_port_is_not_checked() {
     fixture.only_free(&[30000]);
     let output = fixture.run(&components, &["up"]).unwrap();
 
-    assert_eq!(output, "backend: already running\n");
+    assert_eq!(output, "backend: unchanged\n");
     assert_eq!(fixture.reads()["web"], Some(20000));
+    assert_eq!(fixture.starts(), [] as [&str; 0]);
+}
+
+#[test]
+fn a_component_that_up_restarts_keeps_its_port_and_the_port_is_not_checked() {
+    let fixture = Fixture::new();
+    fixture.only_free(&[20000]);
+    let components = [fixture
+        .fake("backend", &["web"])
+        .set("options", json!([{ "name": "edition" }]))
+        .hook("configure", fixture.read("web", "backend", "web"))];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.starts();
+
+    // The backend still listens on its port when up plans the restart.
+    fixture.take(20000);
+    let output = fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+
+    assert_eq!(output, "backend: restarted\n");
+    assert_eq!(fixture.reads()["web"], Some(20000));
+    assert_eq!(fixture.starts(), ["start backend"]);
+}
+
+#[test]
+fn restart_gives_the_hooks_the_ports_of_the_instance() {
+    let fixture = Fixture::new();
+    fixture.only_free(&[20000]);
+    let components = [fixture
+        .fake("backend", &["web"])
+        .hook("configure", fixture.read("web", "backend", "web"))];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.reads();
+
+    fixture.only_free(&[30000]);
+    fixture.run(&components, &["restart", "backend"]).unwrap();
+
+    assert_eq!(fixture.reads()["web"], Some(20000));
+}
+
+#[test]
+fn during_restart_a_bad_lookup_fails_and_lists_the_labels() {
+    let fixture = Fixture::new();
+    let backend = || fixture.fake("backend", &["web"]);
+    fixture.run(&[backend()], &["up"]).unwrap();
+    fixture.starts();
+    let components =
+        [backend().hook("configure", fixture.read("typo", "backend", "wbe"))];
+
+    let error = fixture.error(&components, &["restart", "backend"]);
+
+    assert_eq!(
+        error,
+        "port lookup: the component backend declares no port \"wbe\" (its ports are: web)"
+    );
     assert_eq!(fixture.starts(), [] as [&str; 0]);
 }
 

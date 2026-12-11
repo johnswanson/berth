@@ -230,7 +230,7 @@ fn up_leaves_a_running_component_alone() {
     worktree.run(&["up"]);
     let before = worktree.member_pids();
 
-    assert_eq!(worktree.run(&["up"]), "web: already running\n");
+    assert_eq!(worktree.run(&["up"]), "web: unchanged\n");
     assert_eq!(worktree.member_pids(), before);
 }
 

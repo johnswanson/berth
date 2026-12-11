@@ -303,7 +303,7 @@ fn a_timed_out_component_is_left_running_and_its_state_is_saved() {
         assert!(calls.iter().all(|call| call == "ready db"), "{calls:?}");
         let state_file = fixture.dir.path().join(".berth/state.json");
         let state: Data = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
-        assert_eq!(state["components"]["db"], json!({ "container": "db-1" }));
+        assert_eq!(state["components"]["db"]["state"], json!({ "container": "db-1" }));
         std::fs::remove_file(&state_file).unwrap();
     }
 }
