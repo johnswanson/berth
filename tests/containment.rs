@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use berth::containment::{BestEffort, Containment, MemoryCoverage, Start};
+use berth::containment::{BestEffort, Containment, MemoryCoverage, Start, Systemd};
 use common::{Bystander, alive, pid_from_file, plain_env, sh, wait_for};
 
 /// The implementation that a test runs against.
@@ -23,7 +23,40 @@ macro_rules! for_each_implementation {
                 }
             )*
         }
+
+        mod systemd {
+            $(
+                #[test]
+                fn $test() {
+                    if super::systemd_is_usable() {
+                        super::$test(&berth::containment::Systemd);
+                    }
+                }
+            )*
+        }
     };
+}
+
+/// True when this machine can run the kernel-enforced implementation: the
+/// user's systemd manager answers, and is version 254 or newer. Says so on
+/// standard error when it returns false, because the caller then tests
+/// nothing.
+fn systemd_is_usable() -> bool {
+    let version = std::process::Command::new("systemctl")
+        .args(["--user", "show", "--property=Version", "--value"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u32>().ok()
+        });
+    let usable = version.is_some_and(|version| version >= 254);
+    if !usable {
+        eprintln!("skipped: no systemd user session of version 254 or newer");
+    }
+    usable
 }
 
 for_each_implementation! {
@@ -260,4 +293,65 @@ fn best_effort_containment_does_not_enforce_a_memory_limit() {
     let instance = Instance::new(&BestEffort);
     let coverage = BestEffort.limit_memory(&instance.identity, Some(1 << 30)).unwrap();
     assert_eq!(coverage, MemoryCoverage::NotEnforced);
+}
+
+/// The path of the control group of `pid`, as the kernel reports it.
+fn cgroup_of(pid: u32) -> String {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    text.trim_end().rsplit_once("::").unwrap().1.to_string()
+}
+
+#[test]
+fn under_systemd_a_command_runs_in_a_scope_named_for_its_component_in_the_slice_of_the_identity() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    // Has a `-` from the temporary directory's name, such as `.tmpAbC-1a2b3c4d`.
+    let identity = instance.identity.replace('-', "\\x2d");
+
+    let web = instance.start("web", &sh("exec sleep 30"));
+    let worker = instance.start("worker", &sh("sleep 30 & echo $! > child.pid; wait"));
+    let child = pid_from_file(&instance.path("child.pid"));
+
+    let slice = format!("/berth.slice/berth-{identity}.slice");
+    assert!(
+        cgroup_of(web).ends_with(&format!("{slice}/berth-{identity}-web.scope")),
+        "{}",
+        cgroup_of(web)
+    );
+    let worker_scope = format!("{slice}/berth-{identity}-worker.scope");
+    assert!(cgroup_of(worker).ends_with(&worker_scope), "{}", cgroup_of(worker));
+    assert!(cgroup_of(child).ends_with(&worker_scope), "{}", cgroup_of(child));
+}
+
+#[test]
+fn under_systemd_a_descendant_without_the_identity_variable_is_still_a_member_and_dies_on_stop() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    let bystander = Bystander::in_dir(instance.dir.path());
+    instance.start(
+        "web",
+        &sh("env -u BERTH_IDENTITY -u BERTH_COMPONENT setsid sleep 30 & echo $! > escaped.pid
+             wait"),
+    );
+    let escaped = pid_from_file(&instance.path("escaped.pid"));
+    wait_for("the descendant to lead its own session", || {
+        unsafe { libc::getsid(escaped as libc::pid_t) == escaped as libc::pid_t }
+    });
+    wait_for("the descendant to drop the variable", || {
+        let environ = std::fs::read(format!("/proc/{escaped}/environ")).unwrap_or_default();
+        !environ.is_empty() && !String::from_utf8_lossy(&environ).contains("BERTH_IDENTITY")
+    });
+
+    let members = Systemd.members(&instance.identity).unwrap();
+    let found = members.iter().find(|member| member.pid == escaped);
+    assert_eq!(found.and_then(|member| member.component.as_deref()), Some("web"));
+
+    instance.stop(GRACE);
+
+    wait_for("the escaped descendant to die", || !alive(escaped));
+    assert!(alive(bystander.pid()), "stop killed an unrelated process");
 }

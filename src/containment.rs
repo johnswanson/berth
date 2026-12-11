@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::Error;
 
+mod systemd;
+
+pub use systemd::Systemd;
+
 /// The environment variable that names the identity of the instance that a
 /// process belongs to. Every implementation sets it on every command that it
 /// starts.
@@ -133,7 +137,7 @@ impl Containment for BestEffort {
     }
 
     fn members(&self, identity: &str) -> Result<Vec<Member>, Error> {
-        processes_with_identity(identity)
+        members_of(identity)
     }
 
     fn stop(
@@ -142,60 +146,100 @@ impl Containment for BestEffort {
         component: Option<&str>,
         grace: Duration,
     ) -> Result<(), Error> {
-        let own_pid = std::process::id();
-        let remaining = || -> Result<Vec<u32>, Error> {
-            Ok(processes_with_identity(identity)?
-                .into_iter()
-                .filter(|member| component.is_none() || member.component.as_deref() == component)
-                // A berth that an instance's own process runs must live to
-                // finish the stop.
-                .filter(|member| member.pid != own_pid)
-                .map(|member| member.pid)
-                .collect())
-        };
-
-        let mut asked = Vec::new();
-        let deadline = Instant::now() + grace;
-        loop {
-            let pids = remaining()?;
-            if pids.is_empty() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            // A member that appeared since the last look is asked too.
-            for pid in pids {
-                if !asked.contains(&pid) {
-                    signal(pid, libc::SIGTERM);
-                    asked.push(pid);
-                }
-            }
-            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-        }
-
-        let deadline = Instant::now() + KILL_TIMEOUT;
-        loop {
-            let pids = remaining()?;
-            if pids.is_empty() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-                return Err(Error::new(format!(
-                    "cannot kill these processes of {identity}: {}",
-                    pids.join(", ")
-                )));
-            }
-            for pid in pids {
-                signal(pid, libc::SIGKILL);
-            }
-            std::thread::sleep(POLL);
-        }
+        stop_members(identity, component, grace)
     }
 
     fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
         Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+/// Lists the processes of the instance `identity`, whichever implementation
+/// started them.
+fn members_of(identity: &str) -> Result<Vec<Member>, Error> {
+    members_in(identity, systemd::slice_dir(identity).as_deref())
+}
+
+/// Lists the processes that have the identity variable of `identity`, and
+/// those in the control group at `slice`.
+fn members_in(identity: &str, slice: Option<&Path>) -> Result<Vec<Member>, Error> {
+    let mut members = processes_with_identity(identity)?;
+    // The slice also holds a process that removed the variable from its
+    // environment.
+    for member in slice.map(|slice| systemd::slice_members(identity, slice)).unwrap_or_default() {
+        if !members.iter().any(|known| known.pid == member.pid) {
+            members.push(member);
+        }
+    }
+    Ok(members)
+}
+
+/// Stops the members of the instance `identity` as [`Containment::stop`]
+/// describes, whichever implementation started them.
+fn stop_members(identity: &str, component: Option<&str>, grace: Duration) -> Result<(), Error> {
+    let slice = systemd::slice_dir(identity);
+    kill_members(identity, slice.as_deref(), component, grace)?;
+    if slice.is_some() {
+        systemd::remove_empty_units(identity, component);
+    }
+    Ok(())
+}
+
+fn kill_members(
+    identity: &str,
+    slice: Option<&Path>,
+    component: Option<&str>,
+    grace: Duration,
+) -> Result<(), Error> {
+    let own_pid = std::process::id();
+    let remaining = || -> Result<Vec<u32>, Error> {
+        Ok(members_in(identity, slice)?
+            .into_iter()
+            .filter(|member| component.is_none() || member.component.as_deref() == component)
+            // A berth that an instance's own process runs must live to
+            // finish the stop.
+            .filter(|member| member.pid != own_pid)
+            .map(|member| member.pid)
+            .collect())
+    };
+
+    let mut asked = Vec::new();
+    let deadline = Instant::now() + grace;
+    loop {
+        let pids = remaining()?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        // A member that appeared since the last look is asked too.
+        for pid in pids {
+            if !asked.contains(&pid) {
+                signal(pid, libc::SIGTERM);
+                asked.push(pid);
+            }
+        }
+        std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    loop {
+        let pids = remaining()?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            return Err(Error::new(format!(
+                "cannot kill these processes of {identity}: {}",
+                pids.join(", ")
+            )));
+        }
+        for pid in pids {
+            signal(pid, libc::SIGKILL);
+        }
+        std::thread::sleep(POLL);
     }
 }
 
