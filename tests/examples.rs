@@ -306,6 +306,52 @@ fn the_cache_example_creates_a_redis_container_on_the_port_of_its_slot() {
     assert!(create.ends_with(" redis:7-alpine"), "{create}");
 }
 
+/// The Lua code blocks of the Markdown text `page`, each without the
+/// indentation that its fence has.
+fn lua_blocks(page: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut block: Option<(usize, String)> = None;
+    for line in page.lines() {
+        let indent = line.len() - line.trim_start().len();
+        match &mut block {
+            None if line.trim() == "```lua" => block = Some((indent, String::new())),
+            None => {}
+            Some((_, text)) if line.trim() == "```" => {
+                blocks.push(std::mem::take(text));
+                block = None;
+            }
+            Some((indent, text)) => {
+                *text += line.get(*indent..).unwrap_or_default();
+                *text += "\n";
+            }
+        }
+    }
+    blocks
+}
+
+#[test]
+fn every_lua_block_of_the_guide_is_text_of_an_example_file() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources: Vec<String> = lua_files()
+        .iter()
+        .map(|name| std::fs::read_to_string(examples().join(name)).unwrap())
+        .collect();
+    let mut pages = vec![root.join("README.md")];
+    pages.extend(std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path()));
+    let mut blocks = 0;
+    for page in pages {
+        for block in lua_blocks(&std::fs::read_to_string(&page).unwrap()) {
+            assert!(
+                sources.iter().any(|source| source.contains(&block)),
+                "{}: no file of examples/ holds this block:\n{block}",
+                page.display()
+            );
+            blocks += 1;
+        }
+    }
+    assert!(blocks > 0, "the guide has no Lua block");
+}
+
 /// A component that no example mapper knows, with the port `label`.
 fn unknown(label: &str) -> Description {
     Description::named("unknown")
