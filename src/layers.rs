@@ -1,14 +1,16 @@
 //! The configuration layers of a run: which layers apply to a worktree, and
 //! how they combine into one configuration. From the least to the most
-//! personal, the layers are the repository's and the user's.
+//! personal, the layers are the repository's, the user's, and those of the
+//! user's projects that match the worktree.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::component::Component;
-use crate::layer::{self, ConfigLayer, in_file};
+use crate::layer::{self, ConfigLayer, Unloaded, in_file};
 use crate::mapper::UserMapper;
+use crate::projects;
 
 /// The name of the repository's config file, at the root of the worktree.
 const REPOSITORY_FILE: &str = "berth.toml";
@@ -60,13 +62,20 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 
 /// The config files of the layers that apply to the worktree at `root`, for
 /// the environment `env`, from the least to the most personal: the
-/// repository's file, and then the file of the user directory. A file that
+/// repository's file, then the file of the user directory, and then the file
+/// of each project of the user directory that matches `root`. A file that
 /// does not exist gives no layer.
-fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+fn select(root: Option<&Path>, env: &BTreeMap<String, String>) -> Vec<Unloaded> {
     let repository = root.map(|root| root.join(REPOSITORY_FILE));
-    let user = user_dir(env).map(|dir| dir.join(USER_FILE));
+    let user_dir = user_dir(env);
+    let user = user_dir.as_ref().map(|dir| dir.join(USER_FILE));
     let may_exist = |file: &PathBuf| !matches!(file.try_exists(), Ok(false));
-    repository.into_iter().chain(user).filter(may_exist).collect()
+    let shared = repository.into_iter().chain(user).filter(may_exist);
+    let mut selected: Vec<Unloaded> = shared.map(|file| layer::read(&file, false)).collect();
+    if let Some(dir) = user_dir {
+        selected.extend(projects::select(&dir, root, env));
+    }
+    selected
 }
 
 /// Loads the layers that apply to the worktree at `root`, for the
@@ -77,7 +86,7 @@ pub(crate) fn load(
     env: &BTreeMap<String, String>,
     built_in: Vec<Component>,
 ) -> Configuration {
-    let layers = select(root, env).iter().map(|file| layer::load(file)).collect();
+    let layers = select(root, env).into_iter().map(Unloaded::load).collect();
     combine(built_in, layers)
 }
 

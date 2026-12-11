@@ -36,9 +36,17 @@ pub(crate) struct File {
     pub components: Vec<Component>,
 }
 
+/// A config file that was read, before the files that it names are loaded.
+pub(crate) struct Unloaded {
+    pub config_file: PathBuf,
+    /// The file's record, or the failure to read it. The message of the
+    /// failure does not name the file.
+    pub config: Result<Config, Error>,
+}
+
 /// The config file's record. Every field is optional.
 #[derive(Default)]
-struct Config {
+pub(crate) struct Config {
     /// The component files to load, as paths from the config file's directory.
     components: Vec<String>,
     /// The default options of `up`, one command-line word each.
@@ -49,6 +57,8 @@ struct Config {
     port_mapper: Option<String>,
     /// The container program.
     container_program: Option<String>,
+    /// The path patterns of the worktree roots that a project applies to.
+    pub paths: Vec<String>,
 }
 
 /// Reads `value` as a list of texts.
@@ -72,9 +82,9 @@ fn path_within(value: &toml::Value) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// Reads the config file at `path`. A file that does not exist is an empty
-/// record.
-fn read_config(path: &Path) -> Result<Config, Error> {
+/// Reads the config file at `path`, which is that of a project when
+/// `project` is true. A file that does not exist is an empty record.
+fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
@@ -125,6 +135,10 @@ fn read_config(path: &Path) -> Result<Config, Error> {
                     )
                 })?);
             }
+            "paths" if project => {
+                config.paths = texts(&value)
+                    .ok_or_else(|| Error::new("the field \"paths\" must be a list of path patterns"))?;
+            }
             _ => {
                 return Err(Error::new(format!(
                     "unknown field \"{field}\" (the fields are: components, \
@@ -136,40 +150,49 @@ fn read_config(path: &Path) -> Result<Config, Error> {
     Ok(config)
 }
 
-/// Loads the layer of the config file `config_file`: the file, and the
-/// component files that it lists. A config file that does not exist gives an
-/// empty layer.
-///
-/// A component file is broken when it does not load, when one of its
-/// descriptions fails the check of the contract, or when one of its
-/// components has the name of an earlier component of the layer or adds an
-/// option that an earlier component of the layer adds. No component of a
-/// broken file is returned.
-pub(crate) fn load(config_file: &Path) -> ConfigLayer {
-    let mut error = None;
-    let config = read_config(config_file).unwrap_or_else(|failure| {
-        error = Some(in_file(config_file, failure));
-        Config::default()
-    });
-    let dir = config_file.parent().unwrap_or(Path::new(""));
-    let mut files: Vec<File> = Vec::new();
-    for name in &config.components {
-        let path = dir.join(name);
-        match load_file(&path, &files) {
-            Ok(file) => files.push(file),
-            Err(failure) => {
-                error.get_or_insert(in_file(&path, failure));
+/// Reads the config file `config_file`, which is that of a project when
+/// `project` is true. A config file that does not exist gives an empty
+/// record.
+pub(crate) fn read(config_file: &Path, project: bool) -> Unloaded {
+    Unloaded { config_file: config_file.to_path_buf(), config: read_config(config_file, project) }
+}
+
+impl Unloaded {
+    /// Loads the layer of the config file: the file's record, and the
+    /// component files that it lists.
+    ///
+    /// A component file is broken when it does not load, when one of its
+    /// descriptions fails the check of the contract, or when one of its
+    /// components has the name of an earlier component of the layer or adds
+    /// an option that an earlier component of the layer adds. No component of
+    /// a broken file is returned.
+    pub(crate) fn load(self) -> ConfigLayer {
+        let config_file = self.config_file;
+        let mut error = None;
+        let config = self.config.unwrap_or_else(|failure| {
+            error = Some(in_file(&config_file, failure));
+            Config::default()
+        });
+        let dir = config_file.parent().unwrap_or(Path::new(""));
+        let mut files: Vec<File> = Vec::new();
+        for name in &config.components {
+            let path = dir.join(name);
+            match load_file(&path, &files) {
+                Ok(file) => files.push(file),
+                Err(failure) => {
+                    error.get_or_insert(in_file(&path, failure));
+                }
             }
         }
-    }
-    ConfigLayer {
-        config_file: config_file.to_path_buf(),
-        files,
-        default_options: config.default_options,
-        instance_dir: config.instance_dir,
-        port_mapper: config.port_mapper.map(|name| dir.join(name)),
-        container_program: config.container_program,
-        error,
+        ConfigLayer {
+            port_mapper: config.port_mapper.map(|name| dir.join(name)),
+            config_file,
+            files,
+            default_options: config.default_options,
+            instance_dir: config.instance_dir,
+            container_program: config.container_program,
+            error,
+        }
     }
 }
 
