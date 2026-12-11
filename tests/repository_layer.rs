@@ -562,3 +562,61 @@ fn component_lines(help: &str) -> Vec<&str> {
     let section = section.split("\n\n").next().unwrap_or_default();
     section.lines().filter_map(|line| line.strip_prefix("    ")).collect()
 }
+
+/// Lua fields that add the option `--color`.
+const COLOR: &str = "options = { { name = 'color' } },";
+
+#[test]
+fn when_components_of_two_layers_add_one_option_the_file_of_the_less_personal_layer_is_the_broken_one() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"theirs.lua\", \"good.lua\"]\n");
+    let theirs = fixture.in_repository("theirs.lua", &process("theirs", COLOR));
+    fixture.in_repository("good.lua", &process("good", ""));
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    fixture.in_user_directory("mine.lua", &process("mine", COLOR));
+    let error = format!(
+        "{}: component theirs: the field \"options\": the component mine already adds the option --color",
+        theirs.display()
+    );
+
+    check_the_rules_for_a_broken_file(&fixture, &error, &["good", "mine"]);
+}
+
+#[test]
+fn a_component_that_replaces_another_stays_when_it_adds_an_option_of_a_less_personal_layer() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"web.lua\", \"db.lua\", \"good.lua\"]\n");
+    fixture.in_repository("web.lua", &process("web", ""));
+    let db = fixture.in_repository("db.lua", &process("db", COLOR));
+    fixture.in_repository("good.lua", &process("good", ""));
+    fixture.in_user_directory("config.toml", "components = [\"web.lua\"]\n");
+    fixture.in_user_directory("web.lua", &process("web", COLOR));
+    let error = format!(
+        "{}: component db: the field \"options\": the component web already adds the option --color",
+        db.display()
+    );
+
+    // The user's `web` is in effect, in the place of the repository's.
+    check_the_rules_for_a_broken_file(&fixture, &error, &["good", "web   replaces that of the repository"]);
+}
+
+#[test]
+fn a_component_of_a_file_that_another_layer_breaks_replaces_nothing() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"both.lua\", \"good.lua\"]\n");
+    let both = fixture.in_repository(
+        "both.lua",
+        &format!("return {{ {{ name = 'web' }}, {{ name = 'db', {COLOR} }} }}\n"),
+    );
+    fixture.in_repository("good.lua", &process("good", ""));
+    fixture.in_user_directory("config.toml", "components = [\"web.lua\", \"paint.lua\"]\n");
+    fixture.in_user_directory("web.lua", &process("web", ""));
+    fixture.in_user_directory("paint.lua", &process("paint", COLOR));
+    let error = format!(
+        "{}: component db: the field \"options\": the component paint already adds the option --color",
+        both.display()
+    );
+
+    // No `web` of the repository is in effect, so the user's replaces none.
+    check_the_rules_for_a_broken_file(&fixture, &error, &["good", "web", "paint"]);
+}

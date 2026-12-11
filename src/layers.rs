@@ -185,6 +185,60 @@ pub(crate) fn load(
     Configuration { projects, ..combine(built_in, layers) }
 }
 
+/// What defines each component of `built_in` and of each file of `layers`
+/// that is not in `broken`: the component's name, and the index of its
+/// layer, or `None` for berth itself.
+fn defined<'a>(
+    built_in: &'a [Component],
+    layers: &'a [ConfigLayer],
+    broken: &BTreeMap<(usize, usize), Error>,
+) -> Vec<(&'a str, Option<usize>)> {
+    let of_berth = built_in.iter().map(|component| (component.name.as_str(), None));
+    let mut defined: Vec<(&str, Option<usize>)> = of_berth.collect();
+    for (index, layer) in layers.iter().enumerate() {
+        let files = layer.files.iter().enumerate().filter(|(file, _)| !broken.contains_key(&(index, *file)));
+        let components = files.flat_map(|(_, file)| &file.components);
+        defined.extend(components.map(|component| (component.name.as_str(), Some(index))));
+    }
+    defined
+}
+
+/// The first file of `layers`, from the most personal layer, of which a
+/// component in effect adds an option that a component in effect of a more
+/// personal layer, or of `built_in`, adds: the indexes of its layer and of
+/// the file, and the failure. The files in `broken` do not count. Within
+/// one layer, no two components add one option.
+fn option_clash(
+    built_in: &[Component],
+    layers: &[ConfigLayer],
+    broken: &BTreeMap<(usize, usize), Error>,
+) -> Option<((usize, usize), Error)> {
+    let defined = defined(built_in, layers, broken);
+    let in_effect = |component: &&Component, of: Option<usize>| {
+        !defined.iter().any(|(name, index)| *name == component.name && *index > of)
+    };
+    // The components in effect of berth, and then of the layers above the
+    // one that the search is at.
+    let mut above: Vec<&Component> = built_in.iter().filter(|component| in_effect(component, None)).collect();
+    for (index, layer) in layers.iter().enumerate().rev() {
+        let mut of_layer = Vec::new();
+        for (file_index, file) in layer.files.iter().enumerate() {
+            let at = (index, file_index);
+            if broken.contains_key(&at) {
+                continue;
+            }
+            for component in file.components.iter().filter(|component| in_effect(component, Some(index))) {
+                if let Err(failure) = component.check_options_beside(above.iter().copied()) {
+                    return Some((at, in_file(&file.path, failure)));
+                }
+                of_layer.push(component);
+            }
+        }
+        above.extend(of_layer);
+    }
+    None
+}
+
 /// Combines `layers`, which are in order from the least to the most
 /// personal, over `built_in`, the components of berth itself.
 ///
@@ -194,22 +248,26 @@ pub(crate) fn load(
 /// container program each come from the most personal layer that gives one.
 ///
 /// A component file is broken when a component of it that is in effect adds
-/// an option that an earlier component in effect adds. No component of a
-/// broken file is in effect.
+/// an option that a component in effect of a more personal layer, or of
+/// `built_in`, adds. No component of a broken file is in effect, and none
+/// replaces another.
 ///
 /// A file with an `after` or a `before` field that names no component in
 /// effect is an error too, and its components stay in effect.
 fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration {
     let mut configuration = Configuration::default();
     let error = &mut configuration.error;
-    // The name of a component, and what defines it: the index of a layer,
-    // or berth itself as `None`.
-    let of_berth = built_in.iter().map(|component| (component.name.clone(), None));
-    let of_layers = layers.iter().enumerate().flat_map(|(index, layer)| {
-        let components = layer.files.iter().flat_map(|file| &file.components);
-        components.map(move |component| (component.name.clone(), Some(index)))
-    });
-    let defined: Vec<(String, Option<usize>)> = of_berth.chain(of_layers).collect();
+    // The files that are broken, each by the indexes of its layer and of the
+    // file. Without a file, another component can be in effect, so the
+    // search starts over after each.
+    let mut broken: BTreeMap<(usize, usize), Error> = BTreeMap::new();
+    while let Some((file, failure)) = option_clash(&built_in, &layers, &broken) {
+        broken.insert(file, failure);
+    }
+    let defined: Vec<(String, Option<usize>)> = defined(&built_in, &layers, &broken)
+        .into_iter()
+        .map(|(name, index)| (name.to_string(), index))
+        .collect();
     // Whether a layer above `below` replaces the component `name`.
     let replaced = |name: &str, below: Option<usize>| {
         defined.iter().any(|(other, index)| other == name && *index > below)
@@ -235,25 +293,20 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
         if let Some(failure) = layer.error {
             error.get_or_insert(failure);
         }
-        for file in layer.files {
-            let components: Vec<Component> = file
-                .components
-                .into_iter()
-                .filter(|component| !replaced(&component.name, Some(index)))
-                .collect();
-            let earlier = || placed.iter().map(|(_, component)| component);
-            match components.iter().try_for_each(|component| component.check_options_beside(earlier())) {
-                Ok(()) => placed.extend(components.into_iter().map(|component| {
-                    let origin = Origin {
-                        file: Some((layer.kind.clone(), file.path.clone())),
-                        replaces: replaces(&component.name, index),
-                    };
-                    (origin, component)
-                })),
-                Err(failure) => {
-                    error.get_or_insert(in_file(&file.path, failure));
-                }
+        for (file_index, file) in layer.files.into_iter().enumerate() {
+            if let Some(failure) = broken.remove(&(index, file_index)) {
+                error.get_or_insert(failure);
+                continue;
             }
+            let components =
+                file.components.into_iter().filter(|component| !replaced(&component.name, Some(index)));
+            placed.extend(components.map(|component| {
+                let origin = Origin {
+                    file: Some((layer.kind.clone(), file.path.clone())),
+                    replaces: replaces(&component.name, index),
+                };
+                (origin, component)
+            }));
         }
         if !layer.default_options.is_empty() {
             configuration
