@@ -8,6 +8,7 @@ mod help;
 mod identity;
 mod lua;
 mod options;
+mod ports;
 mod order;
 mod ready;
 mod userdir;
