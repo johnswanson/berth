@@ -80,7 +80,8 @@ Options of logs:
 
 Options:
   --root PATH  Act on the worktree at PATH, not the one that contains the
-               current directory
+               current directory. status, stop, and down also act on the
+               instance of a PATH that was deleted
   -h, --help   Print this help
 ";
 
@@ -127,6 +128,33 @@ impl Subcommand {
     /// file never keeps an instance running.
     fn goes_on_without_broken_files(self) -> bool {
         matches!(self, Subcommand::Stop | Subcommand::Down)
+    }
+
+    /// Whether the command acts on the instance of a root that no longer
+    /// exists: its processes outlive the directory, and these commands show
+    /// and stop them.
+    fn acts_on_a_deleted_root(self) -> bool {
+        matches!(self, Subcommand::Status | Subcommand::Stop | Subcommand::Down)
+    }
+}
+
+/// The canonical path of the worktree's root `root`. Fails when `root` is not
+/// a directory. With `may_be_deleted`, a root that does not exist is not a
+/// failure: its path is the canonical path of the nearest directory above it
+/// that exists, and then the rest of `root` as given.
+fn canonical_root(root: &Path, may_be_deleted: bool) -> Result<PathBuf, Error> {
+    let not_a_directory = || Error::new(format!("{} is not a directory", root.display()));
+    match root.canonicalize() {
+        Ok(canonical) if canonical.is_dir() => Ok(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && may_be_deleted => {
+            let absolute = std::path::absolute(root).map_err(|_| not_a_directory())?;
+            let existing = absolute.ancestors().find_map(|above| {
+                let canonical = above.canonicalize().ok()?;
+                Some(canonical.join(absolute.strip_prefix(above).ok()?))
+            });
+            existing.ok_or_else(not_a_directory)
+        }
+        _ => Err(not_a_directory()),
     }
 }
 
@@ -209,11 +237,7 @@ pub fn run_with_containers(
             ));
         }
     };
-    let root = root
-        .canonicalize()
-        .ok()
-        .filter(|root| root.is_dir())
-        .ok_or_else(|| Error::new(format!("{} is not a directory", root.display())))?;
+    let root = canonical_root(root, subcommand.acts_on_a_deleted_root())?;
     if let Some(error) = &user.error
         && !subcommand.goes_on_without_broken_files()
     {

@@ -57,7 +57,10 @@ impl Worktree {
 
 impl Drop for Worktree {
     fn drop(&mut self) {
-        let _ = BestEffort.stop(&self.identity(), None, Duration::ZERO);
+        // A test can have deleted the directory.
+        if let Ok(root) = self.dir.path().canonicalize() {
+            let _ = BestEffort.stop(&berth::identity_for_root(&root), None, Duration::ZERO);
+        }
     }
 }
 
@@ -327,8 +330,47 @@ fn a_command_outside_any_worktree_fails_unless_it_names_a_root() {
 #[test]
 fn a_root_that_is_not_a_directory_is_an_error_that_names_it() {
     let worktree = Worktree::with_web("exec sleep 30");
-    let error = worktree.try_run(&["--root", "/no/such/worktree", "status"]).unwrap_err();
-    assert!(error.to_string().contains("/no/such/worktree"), "{error}");
+    for command in [&["up"][..], &["logs", "web"], &["restart", "web"]] {
+        let args = [&["--root", "/no/such/worktree"], command].concat();
+        let error = worktree.try_run(&args).unwrap_err();
+        assert_eq!(error.to_string(), "/no/such/worktree is not a directory", "{command:?}");
+    }
+    let file = worktree.path("file");
+    std::fs::write(&file, "").unwrap();
+    for command in ["up", "status", "stop", "down"] {
+        let error = worktree.try_run(&["--root", file.to_str().unwrap(), command]).unwrap_err();
+        assert_eq!(error.to_string(), format!("{} is not a directory", file.display()), "{command}");
+    }
+}
+
+#[test]
+fn status_stop_and_down_act_on_the_instance_of_a_root_that_was_deleted() {
+    let worktree = Worktree::with_web("exec sleep 30");
+    let (root, identity) = (worktree.root(), worktree.identity());
+    worktree.run(&["up"]);
+    let pids = worktree.member_pids();
+    assert_eq!(pids.len(), 1);
+    // Stops the instance when an assertion below fails.
+    struct Stopped(String);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = BestEffort.stop(&self.0, None, Duration::ZERO);
+        }
+    }
+    let _stopped = Stopped(identity.clone());
+    std::fs::remove_dir_all(&root).unwrap();
+    let run = |command: &str| {
+        run_in(None, &worktree.components, &["--root", root.to_str().unwrap(), command]).unwrap()
+    };
+
+    let status = run("status");
+    assert!(status.starts_with(&format!("instance {identity}\n")), "{status}");
+    assert!(status.contains(&format!("\n  {} web\n", pids[0])), "{status}");
+
+    assert_eq!(run("stop"), format!("stopped {identity}\n"));
+    assert!(!alive(pids[0]));
+    assert!(run("down").starts_with(&format!("removed {identity}")));
+    assert!(!root.exists());
 }
 
 #[test]
