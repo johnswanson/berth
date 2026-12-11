@@ -446,7 +446,38 @@ impl Containment for Systemd {
         Ok(MemoryCoverage::WholeInstance)
     }
 
+    fn warning(&self) -> Option<String> {
+        let uid = unsafe { libc::getuid() }.to_string();
+        let lingering = run(Command::new("loginctl").args(["show-user", &uid, "--property=Linger", "--value"]));
+        // No warning when logind cannot be asked.
+        lingering_warning(&lingering.ok()?)
+    }
+
     fn kind(&self) -> Kind {
         Kind::KernelEnforced
+    }
+}
+
+/// The warning for a user whose `Linger` property logind prints as
+/// `lingering`: `None` unless the property says that the user has no
+/// lingering.
+fn lingering_warning(lingering: &str) -> Option<String> {
+    (lingering.trim() == "no").then(|| {
+        "systemd stops the instance when your last login session ends, because your user has no \
+         lingering: run loginctl enable-linger to keep instances running after you log out"
+            .to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_warning_names_the_command_only_for_a_user_without_lingering() {
+        let warning = lingering_warning("no\n").expect("a warning");
+        assert!(warning.contains("run loginctl enable-linger"), "{warning}");
+        assert_eq!(lingering_warning("yes\n"), None);
+        assert_eq!(lingering_warning(""), None);
     }
 }

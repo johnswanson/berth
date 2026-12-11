@@ -84,6 +84,13 @@ pub trait Containment {
     /// covers.
     fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error>;
 
+    /// What the person who starts an instance should know about this
+    /// implementation on this machine, as one sentence, or `None` when there
+    /// is nothing to say. `up` prints it.
+    fn warning(&self) -> Option<String> {
+        None
+    }
+
     /// Which implementation this is. Components read the answer from the
     /// settings. Best effort unless the implementation says otherwise.
     fn kind(&self) -> Kind {

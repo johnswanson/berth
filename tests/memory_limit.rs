@@ -17,6 +17,8 @@ use serde_json::json;
 struct Limits {
     kind: Kind,
     given: RefCell<Vec<Option<u64>>>,
+    /// What the containment warns of.
+    warning: RefCell<Option<String>>,
 }
 
 impl Containment for Limits {
@@ -39,6 +41,9 @@ impl Containment for Limits {
     fn kind(&self) -> Kind {
         self.kind
     }
+    fn warning(&self) -> Option<String> {
+        self.warning.borrow().clone()
+    }
 }
 
 /// A temporary worktree with a containment of one kind.
@@ -54,7 +59,7 @@ impl Fixture {
     fn new(kind: Kind) -> Fixture {
         Fixture {
             dir: tempfile::tempdir().unwrap(),
-            containment: Limits { kind, given: Default::default() },
+            containment: Limits { kind, given: Default::default(), warning: Default::default() },
             calls: Default::default(),
             settings: Default::default(),
         }
@@ -406,4 +411,19 @@ fn an_invalid_size_in_the_saved_options_is_an_error_before_anything_starts() {
 fn each_implementation_says_which_it_is() {
     assert_eq!(berth::containment::BestEffort.kind(), Kind::BestEffort);
     assert_eq!(berth::containment::Systemd.kind(), Kind::KernelEnforced);
+}
+
+#[test]
+fn up_prints_the_warning_of_the_containment_once_and_no_other_command_prints_it() {
+    let fixture = Fixture::kernel_enforced();
+    let components = [fixture.fake("web"), fixture.fake("worker")];
+    *fixture.containment.warning.borrow_mut() = Some("the instance ends at logout".to_string());
+
+    let out = fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(out, "warning: the instance ends at logout\nweb: started\nworker: started\n");
+    for command in [&["status"][..], &["restart", "web"], &["stop"], &["down"]] {
+        let out = fixture.run(&components, command).unwrap();
+        assert!(!out.contains("warning"), "{command:?}: {out}");
+    }
 }

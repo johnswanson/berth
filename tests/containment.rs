@@ -599,3 +599,32 @@ fn under_systemd_starts_on_many_threads_at_once_all_return() {
         }
     }
 }
+
+#[test]
+fn under_systemd_the_warning_says_how_to_enable_lingering_exactly_when_the_user_has_none() {
+    if !systemd_is_usable() {
+        return;
+    }
+    // logind keeps one file for each user that has lingering.
+    let uid = unsafe { libc::getuid() };
+    let name = String::from_utf8(
+        std::process::Command::new("id").args(["-un", &uid.to_string()]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let lingers = Path::new("/var/lib/systemd/linger").join(name.trim()).exists();
+
+    let warning = Systemd.warning();
+
+    match warning {
+        None => assert!(lingers, "no warning, and the user has no lingering"),
+        Some(warning) => {
+            assert!(!lingers, "{warning}");
+            assert!(warning.contains("loginctl enable-linger"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn best_effort_containment_has_no_warning() {
+    assert_eq!(BestEffort.warning(), None);
+}

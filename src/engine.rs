@@ -1002,6 +1002,9 @@ impl Instance<'_> {
                 ),
             )?;
         }
+        if let Some(warning) = self.containment.warning() {
+            print(out, &format!("warning: {warning}\n"))?;
+        }
         if components.is_empty() {
             print(out, "nothing to start: no components are defined\n")?;
         }
