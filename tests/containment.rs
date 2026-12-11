@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use berth::containment::{BestEffort, Containment, MemoryCoverage, Start, Systemd};
+use berth::containment::{BestEffort, Containment, Member, MemoryCoverage, Start, Systemd};
 use common::{Bystander, alive, pid_from_file, plain_env, sh, wait_for};
 
 /// The implementation that a test runs against.
@@ -118,6 +118,7 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         let _ = self.containment.stop(&self.identity, None, Duration::ZERO);
+        let _ = self.containment.limit_memory(&self.identity, None);
     }
 }
 
@@ -354,4 +355,111 @@ fn under_systemd_a_descendant_without_the_identity_variable_is_still_a_member_an
 
     wait_for("the escaped descendant to die", || !alive(escaped));
     assert!(alive(bystander.pid()), "stop killed an unrelated process");
+}
+
+#[test]
+fn a_process_started_under_best_effort_is_listed_and_stopped_under_systemd() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&BestEffort);
+    let web = instance.start("web", &sh("exec sleep 30"));
+
+    let members = Systemd.members(&instance.identity).unwrap();
+    assert_eq!(members, vec![Member { pid: web, component: Some("web".to_string()) }]);
+    Systemd.stop(&instance.identity, None, GRACE).unwrap();
+
+    wait_for("the process to die", || !alive(web));
+}
+
+#[test]
+fn processes_started_under_systemd_are_listed_and_stopped_under_best_effort() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    let web = instance.start(
+        "web",
+        &sh("env -u BERTH_IDENTITY -u BERTH_COMPONENT sleep 30 & echo $! > unmarked.pid; wait"),
+    );
+    // Only the slice shows that this one belongs to the instance.
+    let unmarked = pid_from_file(&instance.path("unmarked.pid"));
+    wait_for("the descendant to drop the variable", || {
+        let environ = std::fs::read(format!("/proc/{unmarked}/environ")).unwrap_or_default();
+        !environ.is_empty() && !String::from_utf8_lossy(&environ).contains("BERTH_IDENTITY")
+    });
+
+    let mut members = BestEffort.members(&instance.identity).unwrap();
+    members.sort_by_key(|member| member.pid);
+    let mut expected = vec![
+        Member { pid: web, component: Some("web".to_string()) },
+        Member { pid: unmarked, component: Some("web".to_string()) },
+    ];
+    expected.sort_by_key(|member| member.pid);
+    assert_eq!(members, expected);
+    BestEffort.stop(&instance.identity, None, GRACE).unwrap();
+
+    wait_for("the process to die", || !alive(web));
+    wait_for("the descendant to die", || !alive(unmarked));
+}
+
+/// The value of the property `property` of the user unit `unit`.
+fn unit_property(unit: &str, property: &str) -> String {
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "show", "--value", "--property", property, unit])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim_end().to_string()
+}
+
+#[test]
+fn stop_leaves_no_unit_of_the_instance_behind() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    let slice = format!("berth-{}.slice", instance.identity.replace('-', "\\x2d"));
+    instance.start("web", &sh("exec sleep 30"));
+    assert_eq!(unit_property(&slice, "ActiveState"), "active");
+
+    instance.stop(GRACE);
+
+    assert_eq!(unit_property(&slice, "ActiveState"), "inactive");
+    assert_eq!(unit_property(&slice, "ControlGroup"), "");
+}
+
+#[test]
+fn under_systemd_a_memory_limit_covers_the_whole_instance_and_can_be_removed() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    let web = instance.start("web", &sh("exec sleep 30"));
+    let slice = format!("/sys/fs/cgroup{}", cgroup_of(web));
+    let slice = Path::new(&slice).parent().unwrap().to_path_buf();
+    let limit = || read(&slice.join("memory.max"));
+    assert_eq!(limit(), "max\n");
+
+    let coverage = Systemd.limit_memory(&instance.identity, Some(256 << 20)).unwrap();
+    assert_eq!(coverage, MemoryCoverage::WholeInstance);
+    assert_eq!(limit(), "268435456\n");
+
+    Systemd.limit_memory(&instance.identity, None).unwrap();
+    assert_eq!(limit(), "max\n");
+}
+
+#[test]
+fn under_systemd_a_memory_limit_set_before_the_first_start_holds_for_what_starts_later() {
+    if !systemd_is_usable() {
+        return;
+    }
+    let instance = Instance::new(&Systemd);
+    Systemd.limit_memory(&instance.identity, Some(256 << 20)).unwrap();
+
+    let web = instance.start("web", &sh("exec sleep 30"));
+
+    let slice = format!("/sys/fs/cgroup{}", cgroup_of(web));
+    let slice = Path::new(&slice).parent().unwrap().to_path_buf();
+    assert_eq!(read(&slice.join("memory.max")), "268435456\n");
+    Systemd.limit_memory(&instance.identity, None).unwrap();
 }

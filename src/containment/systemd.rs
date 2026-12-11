@@ -327,7 +327,26 @@ impl Containment for Systemd {
         super::stop_members(identity, component, grace)
     }
 
-    fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
-        Ok(MemoryCoverage::NotEnforced)
+    fn limit_memory(&self, identity: &str, bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
+        let slice = slice_name(identity);
+        let fail = |e: Error| Error::new(format!("cannot limit the memory of {identity}: {e}"));
+        match bytes {
+            // The setting lasts until the next boot, whether or not the
+            // slice exists yet.
+            Some(bytes) => {
+                let limit = format!("MemoryMax={bytes}");
+                systemctl(&["set-property", "--runtime", &slice, &limit]).map_err(fail)?;
+            }
+            None => {
+                let limit = systemctl(&["show", "--property=MemoryMax", "--value", &slice])
+                    .map_err(fail)?;
+                // Reverting makes systemd read every unit file again, so it
+                // is done only when there is a limit to remove.
+                if limit.trim() != "infinity" {
+                    systemctl(&["revert", &slice]).map_err(fail)?;
+                }
+            }
+        }
+        Ok(MemoryCoverage::WholeInstance)
     }
 }
