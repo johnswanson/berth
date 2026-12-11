@@ -30,6 +30,7 @@ const END: &str = "# <<< berth <<<\n";
 /// the block.
 pub fn component() -> Description {
     Description::named("mise")
+        .built_in()
         .set("on_by_default", json!(false))
         .hook("start", |_, context| {
             let settings = &context["settings"];

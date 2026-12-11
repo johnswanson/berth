@@ -48,7 +48,9 @@ pub struct Invocation<'a> {
     /// The descriptions of the components of the instance. Each is checked
     /// before the command does anything. The components of the
     /// repository's `berth.toml` and of the user directory are added to
-    /// them, and replace those of them that have the same name.
+    /// them, and replace those of them that have the same name. `up` fails
+    /// when each component in effect is one of berth itself, which
+    /// [`Description::built_in`] marks.
     pub components: &'a [Description],
     /// The caller's environment, which the instance's processes inherit. It
     /// also says where the user directory is: `berth` under
@@ -176,6 +178,9 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         return Err(error.clone());
     }
     let components = checked?;
+    if subcommand == Subcommand::Up && components.iter().all(|component| component.built_in) {
+        return Err(layers::nothing_configured(&root, invocation.env, !config.projects.is_empty()));
+    }
     let instance_dir = config.instance_dir.take().unwrap_or_else(|| PathBuf::from(INSTANCE_DIR));
     let instance = Instance {
         identity: identity_for_root(&root),
@@ -868,9 +873,6 @@ impl Instance<'_> {
         }
         if let Some(warning) = self.containment.warning() {
             print(out, &format!("warning: {warning}\n"))?;
-        }
-        if components.is_empty() {
-            print(out, "nothing to start: no components are defined\n")?;
         }
 
         // The time from which the limit of each component's readiness is

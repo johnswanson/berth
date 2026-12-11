@@ -112,6 +112,37 @@ pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// The failure of `up` in the worktree at `root`, for the environment `env`,
+/// when no layer that applies defines a component. Its message names the
+/// places where configuration can go, and, when the user directory
+/// `has_projects`, says where to see whether each applies.
+pub(crate) fn nothing_configured(root: &Path, env: &BTreeMap<String, String>, has_projects: bool) -> Error {
+    let repository = shown(&root.join(REPOSITORY_FILE), env);
+    let (user, project) = match user_dir(env) {
+        Some(dir) => {
+            let project = dir.join(projects::PROJECTS_DIR).join("NAME").join(projects::PROJECT_FILE);
+            (shown(&dir.join(USER_FILE), env), shown(&project, env))
+        }
+        // Neither `XDG_CONFIG_HOME` nor `HOME` says where the directory is.
+        None => (
+            format!("{USER_FILE} of the user directory"),
+            format!("{}/NAME/{} of the user directory", projects::PROJECTS_DIR, projects::PROJECT_FILE),
+        ),
+    };
+    let hint = match has_projects {
+        true => "\nberth --help lists your projects, and says whether each applies to this worktree.",
+        false => "",
+    };
+    Error::new(format!(
+        "nothing is configured for this repository: no configuration that applies to {} defines a \
+         component. Configuration can go in any of three places:\n\
+         \x20 {repository}, for everyone who uses the repository\n\
+         \x20 {user}, for you in every repository\n\
+         \x20 {project}, for you in the repositories that the project names{hint}",
+        shown(root, env)
+    ))
+}
+
 /// The config files of the layers that apply to the worktree at `root`, for
 /// the environment `env`, from the least to the most personal: the
 /// repository's file, then the file of the user directory, and then the file

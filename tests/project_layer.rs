@@ -278,7 +278,8 @@ fn a_path_pattern_can_start_with_the_home_and_hold_a_wildcard_within_one_segment
         );
         fixture.in_project("app", "web.lua", &process("web", ""));
 
-        fixture.run(&["up"]).unwrap();
+        // Without the project, nothing is configured.
+        assert_eq!(fixture.run(&["up"]).is_ok(), applies);
 
         let started = if applies { vec!["start web: web"] } else { vec![] };
         assert_eq!(fixture.calls(), started, "the pattern {pattern}");
@@ -318,7 +319,7 @@ fn a_project_with_only_remotes_is_valid_and_does_not_apply() {
     );
     fixture.in_project("app", "web.lua", &process("web", ""));
 
-    fixture.run(&["up"]).unwrap();
+    assert!(fixture.error(&["up"]).starts_with("nothing is configured"));
 
     assert_eq!(fixture.calls(), [] as [&str; 0]);
 }
@@ -344,13 +345,14 @@ fn a_project_accepts_every_config_field_and_the_users_config_file_takes_no_match
     fixture.project_here(
         "app",
         "remotes = [\"https://example.com/app\"]\n\
-         components = []\n\
+         components = [\"web.lua\"]\n\
          default_options = []\n\
          instance_dir = \"local\"\n\
          port_mapper = \"ports.lua\"\n\
          container_program = \"podman\"\n",
     );
     fixture.in_project("app", "ports.lua", "return { port = function() return 4100 end }\n");
+    fixture.in_project("app", "web.lua", &process("web", ""));
     fixture.run(&["up"]).unwrap();
 
     let config = fixture.in_user_directory("config.toml", "paths = [\"/srv/app\"]\n");
@@ -622,7 +624,7 @@ fn a_project_whose_remotes_entry_names_no_remote_of_the_repository_does_not_appl
     fixture.project_of_remote("longer", "https://example.com/team/app/sub");
     fixture.project_of_remote("shorter", "https://example.com/team");
 
-    fixture.run(&["up"]).unwrap();
+    assert!(fixture.error(&["up"]).starts_with("nothing is configured"));
 
     assert_eq!(fixture.calls(), [] as [&str; 0]);
 }
@@ -680,7 +682,7 @@ fn a_remote_matches_however_its_url_is_written() {
     let fixture = Fixture::in_git_repository();
     git(&fixture.root(), &["remote", "add", "origin", "https://github.com/example/app"]);
     fixture.project_of_remote("app", "https://github.com/Example/app");
-    fixture.run(&["up"]).unwrap();
+    assert!(fixture.error(&["up"]).starts_with("nothing is configured"));
     assert_eq!(fixture.calls(), [] as [&str; 0]);
 }
 
@@ -703,7 +705,8 @@ fn a_project_applies_when_either_a_remote_or_a_path_matches() {
         fixture.in_project("app", "config.toml", &config);
         fixture.in_project("app", "web.lua", &process("web", ""));
 
-        fixture.run(&["up"]).unwrap();
+        // Without the project, nothing is configured.
+        assert_eq!(fixture.run(&["up"]).is_ok(), applies);
 
         let started = if applies { vec!["start web: web"] } else { vec![] };
         assert_eq!(fixture.calls(), started, "the remote {remotes}, the path {paths}");

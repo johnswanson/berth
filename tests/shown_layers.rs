@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use berth::container::{Output, Runner};
 use berth::containment::{Containment, Member, MemoryCoverage, Start};
-use berth::{Clock, Error, Invocation};
+use berth::{Clock, Description, Error, Invocation};
 use serde_json::json;
 
 /// A containment that starts nothing. It records each command that it is
@@ -92,6 +92,8 @@ fn process(name: &str, fields: &str) -> String {
 /// worktree, `work/app`.
 struct Fixture {
     home: tempfile::TempDir,
+    /// The components of berth itself for the fixture's invocations.
+    built_in: Vec<Description>,
     containment: Recording,
     containers: NoContainers,
 }
@@ -100,6 +102,7 @@ impl Fixture {
     fn new() -> Fixture {
         let fixture = Fixture {
             home: tempfile::tempdir().unwrap(),
+            built_in: Vec::new(),
             containment: Recording::default(),
             containers: NoContainers::default(),
         };
@@ -157,7 +160,7 @@ impl Fixture {
         let result = berth::run(Invocation {
             args: &args,
             root: Some(root),
-            components: &[],
+            components: &self.built_in,
             env: &env,
             containment: &self.containment,
             out: &mut out,
@@ -290,4 +293,90 @@ fn up_names_the_config_file_that_gives_each_default_option() {
          from ~/work/app/berth.toml: --token pro\n\
          api: started\n"
     );
+}
+
+/// The message of `up` when nothing is configured for the fixture's worktree.
+const NOTHING_CONFIGURED: &str = "nothing is configured for this repository: no configuration that applies to \
+     ~/work/app defines a component. Configuration can go in any of three places:\n\
+     \x20 ~/work/app/berth.toml, for everyone who uses the repository\n\
+     \x20 ~/.config/berth/config.toml, for you in every repository\n\
+     \x20 ~/.config/berth/projects/NAME/config.toml, for you in the repositories that the project names";
+
+#[test]
+fn up_fails_and_writes_nothing_when_no_layer_applies() {
+    let fixture = Fixture::new();
+
+    assert_eq!(fixture.error(&["up"]), NOTHING_CONFIGURED);
+
+    assert!(!fixture.root().join(".berth").exists(), "up made the instance directory");
+    assert!(!fixture.home().join(".config").exists(), "up made the user directory");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn up_fails_when_the_layers_that_apply_define_no_component_and_those_of_berth_do_not_count() {
+    let mut fixture = Fixture::new();
+    fixture.built_in = vec![berth::mise::component()];
+    assert_eq!(fixture.error(&["up"]), NOTHING_CONFIGURED);
+
+    // Each kind of layer applies, and none lists a component file.
+    fixture.in_repository("berth.toml", "default_options = [\"--with\", \"mise\"]\n");
+    fixture.in_user_directory("config.toml", "container_program = \"podman\"\n");
+    fixture.project_here("mine", "instance_dir = \"instance\"\n");
+    // A project that defines a component, and is for another worktree.
+    fixture.in_project("other", "config.toml", "paths = [\"/srv/other\"]\ncomponents = [\"web.lua\"]\n");
+    fixture.in_project("other", "web.lua", &process("web", ""));
+
+    // With a project in the user directory, the message says where to see
+    // whether it applies.
+    let with_projects = format!(
+        "{NOTHING_CONFIGURED}\nberth --help lists your projects, and says whether each applies to this worktree."
+    );
+    assert_eq!(fixture.error(&["up"]), with_projects);
+    assert_eq!(fixture.error(&["up", "--with", "mise"]), with_projects);
+
+    assert!(!fixture.root().join(".berth").exists(), "up made the default instance directory");
+    assert!(!fixture.root().join("instance").exists(), "up made the instance directory");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+
+    // One component of a layer is enough.
+    fixture.project_here("mine", "components = [\"web.lua\"]\n");
+    fixture.in_project("mine", "web.lua", &process("web", ""));
+    assert_eq!(fixture.run(&["up"]).unwrap(), "from ~/work/app/berth.toml: --with mise\nmise: started\nweb: started\n");
+}
+
+#[test]
+fn stop_down_and_status_never_say_that_nothing_is_configured() {
+    let mut fixture = Fixture::new();
+    fixture.built_in = vec![berth::mise::component()];
+
+    let status = fixture.run(&["status"]).unwrap();
+    assert!(status.ends_with("layers: none\nevery component is off\nprocesses: none\n"), "{status}");
+    assert!(fixture.run(&["status", "--json"]).is_ok());
+    assert!(fixture.run(&["stop"]).unwrap().starts_with("stopped app-"));
+    assert!(fixture.run(&["down"]).unwrap().starts_with("removed app-"));
+    assert_eq!(fixture.calls(), ["kill every process", "kill every process"]);
+
+    // The same with a layer that applies and defines no component.
+    fixture.in_repository("berth.toml", "");
+    for command in ["status", "stop", "down"] {
+        assert!(fixture.run(&[command]).is_ok(), "{command}");
+    }
+}
+
+#[test]
+fn stop_kills_the_processes_of_an_instance_whose_configuration_is_gone() {
+    let fixture = with_every_kind_of_layer();
+    fixture.run(&["up"]).unwrap();
+    for file in [fixture.root().join("berth.toml"), fixture.home().join(".config/berth")] {
+        match file.is_dir() {
+            true => std::fs::remove_dir_all(file).unwrap(),
+            false => std::fs::remove_file(file).unwrap(),
+        }
+    }
+    fixture.containment.calls.borrow_mut().clear();
+
+    assert!(fixture.run(&["stop"]).unwrap().starts_with("stopped app-"));
+    assert_eq!(fixture.calls(), ["kill every process"]);
+    assert_eq!(fixture.error(&["up"]), NOTHING_CONFIGURED);
 }

@@ -550,12 +550,36 @@ fn without_a_user_directory_berth_behaves_as_it_does_with_an_empty_one() {
     empty_config.write("config.toml", "");
     let no_variables = Fixture::new();
 
-    let expected = "nothing to start: no components are defined\n";
-    assert_eq!(absent.run(&["up"]).unwrap(), expected);
-    assert_eq!(empty.run(&["up"]).unwrap(), expected);
-    assert_eq!(empty_config.run(&["up"]).unwrap(), expected);
+    for fixture in [&absent, &empty, &empty_config] {
+        let root = fixture.worktree.path().canonicalize().unwrap();
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "nothing is configured for this repository: no configuration that applies to {root} \
+                 defines a component. Configuration can go in any of three places:\n\
+                 \x20 {root}/berth.toml, for everyone who uses the repository\n\
+                 \x20 {user}/config.toml, for you in every repository\n\
+                 \x20 {user}/projects/NAME/config.toml, for you in the repositories that the project names",
+                root = root.display(),
+                user = fixture.user_dir().display(),
+            )
+        );
+        assert!(fixture.run(&["stop"]).is_ok());
+    }
+    // Nothing says where the user directory is.
     let (out, result) = no_variables.run_with(&[], &BTreeMap::new(), &["up"]);
-    assert_eq!((out.as_str(), result), (expected, Ok(())));
+    let root = no_variables.worktree.path().canonicalize().unwrap();
+    let expected = format!(
+        "nothing is configured for this repository: no configuration that applies to {root} defines \
+         a component. Configuration can go in any of three places:\n\
+         \x20 {root}/berth.toml, for everyone who uses the repository\n\
+         \x20 config.toml of the user directory, for you in every repository\n\
+         \x20 projects/NAME/config.toml of the user directory, for you in the repositories that the \
+         project names",
+        root = root.display(),
+    );
+    assert_eq!((out.as_str(), result.map_err(|error| error.to_string())), ("", Err(expected)));
+    assert!(no_variables.run_with(&[], &BTreeMap::new(), &["stop"]).1.is_ok());
     assert!(!absent.user_dir().exists(), "berth created the user directory");
 }
 

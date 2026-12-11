@@ -10,7 +10,7 @@ use crate::layer::{self, Config, Kind, Unloaded};
 use crate::remotes;
 
 /// The name of a project's config file, within the project's directory.
-const PROJECT_FILE: &str = "config.toml";
+pub(crate) const PROJECT_FILE: &str = "config.toml";
 
 /// The name of the directory of the projects, within the user directory.
 pub(crate) const PROJECTS_DIR: &str = "projects";

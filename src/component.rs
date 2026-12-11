@@ -162,6 +162,8 @@ impl From<Hook> for Field {
 #[derive(Clone, Default)]
 pub struct Description {
     fields: Vec<(String, Field)>,
+    /// Whether the component is one of berth itself.
+    built_in: bool,
 }
 
 impl Description {
@@ -173,6 +175,14 @@ impl Description {
     /// A description with only the field `name`.
     pub fn named(name: &str) -> Description {
         Description::new().set("name", json!(name))
+    }
+
+    /// Marks the description as that of a component of berth itself. Such a
+    /// component is not configuration: `up` fails when every component is
+    /// one of berth itself.
+    pub fn built_in(mut self) -> Description {
+        self.built_in = true;
+        self
     }
 
     /// Sets the field `field` to `value`, in place of any earlier value.
@@ -333,6 +343,8 @@ fn noun(value: &Field) -> String {
 /// A description that passed its check.
 pub(crate) struct Component {
     pub name: String,
+    /// Whether the component is one of berth itself.
+    pub built_in: bool,
     pub after: Vec<String>,
     pub before: Vec<String>,
     pub on_by_default: bool,
@@ -391,6 +403,7 @@ impl Component {
         }
         Ok(Component {
             name,
+            built_in: description.built_in,
             options,
             ports,
             after: description.names_field("after"),
