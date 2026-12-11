@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults};
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
@@ -34,57 +35,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a component may take to become ready, unless `--timeout` says.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub const USAGE: &str = "\
-Usage: berth [--root PATH] COMMAND [OPTIONS]
-
-Commands:
-  up      Start the instance of the worktree in the background
-  status  Show the instance: each component's state, readiness, ports, and
-          log, and every process that stop would kill
-  stop    Stop every process of the instance, and keep its files
-  down    Stop the instance and delete its directory: its saved options,
-          its ports, its logs, and its data
-  logs NAME
-          Print the end of the log of the component NAME
-  restart NAME
-          Stop and start the component NAME, with the options that the
-          instance saved, and leave the other components as they are
-
-Options of up, which the instance saves for the next up:
-  --with NAME[:VERSION]  Turn on the component NAME
-  --without NAME         Turn off the component NAME
-  --memory-limit SIZE    Limit the memory of the whole instance to SIZE: a
-                         number of bytes, or a number with K, M, G, or T, such
-                         as 4G. Where berth cannot limit the whole instance,
-                         up says so. none removes the limit
-
-Options of up, for one run:
-  --wait                 Return only when every component is ready
-  --timeout SECONDS      Fail when a component is not ready SECONDS after it
-                         started (default 300); the component is left running
-
-Options of status:
-  --json                 Print one JSON object with the fields identity,
-                         root, instance_dir, components (by name, each with
-                         state, ready, ports, log, and extra, which holds the
-                         other fields of its status hook), ports (by
-                         component and label, each with port, source, and
-                         in_use), and processes (each with pid and
-                         component). The number of a port is at
-                         .ports.COMPONENT.LABEL.port
-
-Options of logs:
-  --tail LINES           Print the last LINES lines (default 200)
-  --follow               Go on printing what the log gains, until the
-                         component stops
-
-Options:
-  --root PATH  Act on the worktree at PATH, not the one that contains the
-               current directory. status, stop, and down also act on the
-               instance of a PATH that was deleted
-  -h, --help   Print this help
-";
-
 /// One run of berth.
 pub struct Invocation<'a> {
     /// The command-line arguments, without the program's name.
@@ -107,35 +57,6 @@ pub struct Invocation<'a> {
     pub containment: &'a dyn Containment,
     /// Receives everything that the command prints.
     pub out: &'a mut dyn Write,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Subcommand {
-    Up,
-    Status,
-    Stop,
-    Down,
-    Logs,
-    Restart,
-    Help,
-}
-
-impl Subcommand {
-    /// Whether the command acts on the components that loaded when a file of
-    /// the user directory is broken, and reports the failure afterward. Every
-    /// other command fails with the failure before it does anything. A
-    /// command that stops or removes an instance goes on, so that a broken
-    /// file never keeps an instance running.
-    fn goes_on_without_broken_files(self) -> bool {
-        matches!(self, Subcommand::Stop | Subcommand::Down)
-    }
-
-    /// Whether the command acts on the instance of a root that no longer
-    /// exists: its processes outlive the directory, and these commands show
-    /// and stop them.
-    fn acts_on_a_deleted_root(self) -> bool {
-        matches!(self, Subcommand::Status | Subcommand::Stop | Subcommand::Down)
-    }
 }
 
 /// The canonical path of the worktree's root `root`. Fails when `root` is not
@@ -282,159 +203,6 @@ pub fn run_with_containers(
     let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
     // The command went on without the broken file, and now reports it.
     result.and(user.error.map_or(Ok(()), Err))
-}
-
-/// The options of `up` and the argument of `restart`, as the command line
-/// gave them.
-#[derive(Default)]
-struct Options {
-    /// The options that `up` saves. An option for one run is a field beside
-    /// this one, and so is never saved.
-    layer: Layer,
-    /// Whether `--wait` was given.
-    wait: bool,
-    /// The value of `--timeout`, when it was given.
-    timeout: Option<Duration>,
-    /// The component that `restart` or `logs` names.
-    component: Option<String>,
-    /// The value of `--tail`, when `logs` got it.
-    tail: Option<usize>,
-    /// Whether `logs` got `--follow`.
-    follow: bool,
-    /// Whether `status` got `--json`.
-    json: bool,
-}
-
-impl Options {
-    /// Fails when an option names a component that is not in `components`.
-    fn check_names(&self, components: &[Component]) -> Result<(), Error> {
-        let with = self.layer.with.iter().map(|(name, _)| ("--with", name));
-        let without = self.layer.without.iter().map(|name| ("--without", name));
-        for (option, name) in with.chain(without) {
-            if !components.iter().any(|component| &component.name == name) {
-                return Err(Error::new(if components.is_empty() {
-                    format!("{option}: no component has the name \"{name}\": no components are defined")
-                } else {
-                    format!(
-                        "{option}: no component has the name \"{name}\" (the components are: {})",
-                        names_of(components)
-                    )
-                }));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcommand, Options), Error> {
-    use lexopt::prelude::*;
-
-    let usage_error = |message: String| Error::new(format!("{message} (see berth --help)"));
-    let mut parser = lexopt::Parser::from_args(args);
-    let mut root = None;
-    let mut subcommand = None;
-    let mut options = Options::default();
-    while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
-        match arg {
-            Long("root") if subcommand.is_none() => {
-                let path = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                root = Some(PathBuf::from(path));
-            }
-            Short('h') | Long("help") => return Ok((root, Subcommand::Help, options)),
-            Long("with") if subcommand == Some(Subcommand::Up) => {
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.layer.add_with(&value.to_string_lossy())?;
-            }
-            Long("without") if subcommand == Some(Subcommand::Up) => {
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.layer.add_without(&value.to_string_lossy());
-            }
-            Long(memory::OPTION) if subcommand == Some(Subcommand::Up) => {
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                let value = value.to_string_lossy().into_owned();
-                memory::parse(&value)?;
-                options.layer.values.insert(memory::OPTION.to_string(), value);
-            }
-            Long("wait") if subcommand == Some(Subcommand::Up) => options.wait = true,
-            Long("timeout") if subcommand == Some(Subcommand::Up) => {
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                let value = value.to_string_lossy();
-                let seconds: u64 = value.parse().map_err(|_| {
-                    Error::new(format!(
-                        "--timeout {value}: the value must be a whole number of seconds"
-                    ))
-                })?;
-                options.timeout = Some(Duration::from_secs(seconds));
-            }
-            Long("json") if subcommand == Some(Subcommand::Status) => options.json = true,
-            Long("tail") if subcommand == Some(Subcommand::Logs) => {
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                let value = value.to_string_lossy();
-                options.tail = Some(value.parse().map_err(|_| {
-                    Error::new(format!("--tail {value}: the value must be a whole number of lines"))
-                })?);
-            }
-            Long("follow") if subcommand == Some(Subcommand::Logs) => options.follow = true,
-            Long(name)
-                if subcommand == Some(Subcommand::Up)
-                    && specs.iter().any(|spec| spec.name == name) =>
-            {
-                let name = name.to_string();
-                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
-                options.layer.values.insert(name, value.to_string_lossy().into_owned());
-            }
-            Value(word) if subcommand.is_none() => {
-                subcommand = Some(match word.to_str() {
-                    Some("up") => Subcommand::Up,
-                    Some("status") => Subcommand::Status,
-                    Some("stop") => Subcommand::Stop,
-                    Some("down") => Subcommand::Down,
-                    Some("logs") => Subcommand::Logs,
-                    Some("restart") => Subcommand::Restart,
-                    _ => return Err(usage_error(format!("unknown command {word:?}"))),
-                });
-            }
-            Value(name)
-                if matches!(subcommand, Some(Subcommand::Restart | Subcommand::Logs))
-                    && options.component.is_none() =>
-            {
-                options.component = Some(name.to_string_lossy().into_owned());
-            }
-            other => return Err(usage_error(other.unexpected().to_string())),
-        }
-    }
-    let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
-    if subcommand == Subcommand::Restart && options.component.is_none() {
-        return Err(usage_error("restart: name the component to restart".to_string()));
-    }
-    if subcommand == Subcommand::Logs && options.component.is_none() {
-        return Err(usage_error("logs: name the component whose log to print".to_string()));
-    }
-    Ok((root, subcommand, options))
-}
-
-/// Reads the user's default options of `up` from `words`, the command-line
-/// words that the config file lists, with the parser of the command line.
-/// Fails for an option that is not a saved option of `up`.
-fn parse_defaults(
-    words: &[String],
-    specs: &[&Spec],
-    components: &[Component],
-) -> Result<Layer, Error> {
-    let args = [&["up".to_string()], words].concat();
-    let (_, subcommand, options) = parse(&args, specs)?;
-    let one_run = [
-        ("--help", subcommand == Subcommand::Help),
-        ("--wait", options.wait),
-        ("--timeout", options.timeout.is_some()),
-    ];
-    if let Some((option, _)) = one_run.iter().find(|(_, given)| *given) {
-        return Err(Error::new(format!(
-            "{option} is an option for one run, and cannot be a default"
-        )));
-    }
-    options.check_names(components)?;
-    Ok(options.layer)
 }
 
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {

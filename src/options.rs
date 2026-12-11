@@ -169,12 +169,6 @@ impl Layer {
     }
 }
 
-/// The names of the options that berth itself has, or will have. A component
-/// cannot add an option with one of these names.
-const CORE: &[&str] = &[
-    "root", "help", "with", "without", "wait", "timeout", "memory-limit", "json", "tail", "follow",
-];
-
 /// An option that a component adds to the command line of `up`, given as
 /// `--NAME VALUE` and saved with the instance's other options.
 ///
@@ -234,7 +228,7 @@ impl Spec {
                      and start with a letter"
                 ));
             }
-            if CORE.contains(&name.as_str()) {
+            if crate::cli::is_core_option(name) {
                 return fail(format!("berth has an option --{name} of its own"));
             }
             if specs.iter().any(|earlier| &earlier.name == name) {
