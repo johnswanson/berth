@@ -449,3 +449,76 @@ fn down_goes_on_with_the_components_that_loaded_when_a_file_is_broken_and_then_r
     assert_eq!(fixture.calls(), ["stop web", "kill every process", "limit memory to None"]);
     assert!(!fixture.instance_dir().exists());
 }
+
+/// A component that is one real process, which writes its process id to the
+/// file `NAME.pid` in the worktree and then sleeps. Its stop and status hooks
+/// record their calls, and its stop hook stops nothing, so that only the
+/// engine's own kill ends the process.
+fn sleeper(fixture: &Fixture, name: &str) -> Description {
+    let script = format!("echo $$ > {name}.pid; exec sleep 30");
+    Description::process(name, common::sh(&script))
+        .hook("stop", fixture.recorder(&format!("stop {name}")))
+        .hook("status", fixture.running(name))
+}
+
+#[test]
+fn with_the_instance_directory_deleted_stop_and_down_still_stop_every_process_and_hooks_get_a_bare_context() {
+    for command in ["stop", "down"] {
+        let fixture = Fixture::new();
+        let components = [
+            Description::named("tweak").hook("configure", fixture.configure("tweak")),
+            sleeper(&fixture, "web"),
+            sleeper(&fixture, "worker"),
+        ];
+        fixture.run_real(&components, &["up"]);
+        let pids = ["web", "worker"].map(|name| common::pid_from_file(&fixture.root().join(format!("{name}.pid"))));
+        std::fs::remove_dir_all(fixture.instance_dir()).unwrap();
+        fixture.calls();
+
+        let status: Data =
+            serde_json::from_str(&fixture.run_real(&components, &["status", "--json"])).unwrap();
+
+        let listed: Vec<u64> =
+            status["processes"].as_array().unwrap().iter().map(|p| p["pid"].as_u64().unwrap()).collect();
+        for pid in pids {
+            assert!(listed.contains(&u64::from(pid)), "{status}");
+        }
+        assert_eq!(fixture.calls(), ["status web", "status worker"]);
+        assert_eq!(
+            fixture.argument("status web"),
+            json!({ "settings": fixture.bare_settings(), "state": null })
+        );
+
+        fixture.run_real(&components, &[command]);
+
+        assert_eq!(fixture.calls(), ["stop worker", "stop web"], "{command}");
+        assert_eq!(
+            fixture.argument("stop web"),
+            json!({ "settings": fixture.bare_settings(), "state": null, "down": command == "down" }),
+            "{command}"
+        );
+        for pid in pids {
+            assert!(!common::alive(pid), "{command} left the process {pid}");
+        }
+    }
+}
+
+#[test]
+fn down_finds_the_processes_of_the_instance_after_the_instance_directory_changes() {
+    let fixture = Fixture::new();
+    fixture.write_config("instance_dir = \"first\"\n");
+    let components = [sleeper(&fixture, "web")];
+    fixture.run_real(&components, &["up"]);
+    let pid = common::pid_from_file(&fixture.root().join("web.pid"));
+    assert!(fixture.root().join("first/settings.json").is_file());
+
+    fixture.write_config("instance_dir = \"second\"\n");
+    let output = fixture.run_real(&components, &["down"]);
+
+    assert!(!common::alive(pid), "down left the process {pid}");
+    assert_eq!(
+        output,
+        format!("removed {}: deleted {}\n", fixture.identity(), fixture.root().join("second").display())
+    );
+    assert_eq!(fixture.argument("stop web")["settings"]["instance_dir"], json!(fixture.root().join("second")));
+}
