@@ -184,6 +184,32 @@ impl Instance<'_> {
         hook.call(&Helpers { instance: self }, argument)
     }
 
+    /// The settings as they are before the first configure hook.
+    fn settings(&self, options: Data) -> Data {
+        json!({
+            "root": self.root.to_string_lossy(),
+            "instance_dir": self.dir.to_string_lossy(),
+            "identity": self.identity,
+            "options": options,
+        })
+    }
+
+    /// Runs the configure hooks of `ordered`, in order, over `settings`.
+    fn configure(&self, ordered: &[&Component], mut settings: Data) -> Result<Data, Error> {
+        for component in ordered {
+            let Some(configure) = &component.configure else { continue };
+            settings = self.call(configure, &settings)?;
+            if !settings.is_object() {
+                return Err(Error::new(format!(
+                    "component {}: the configure hook must return the settings, and it returned \
+                     {settings}",
+                    component.name
+                )));
+            }
+        }
+        Ok(settings)
+    }
+
     /// The names of the components that have a running process.
     fn with_processes(&self) -> Result<Vec<String>, Error> {
         let members = self.containment.members(&self.identity)?;
@@ -192,11 +218,16 @@ impl Instance<'_> {
 
     /// Whether `component` is running: what its status hook says, or, for a
     /// component without one, whether it has a process.
-    fn is_running(&self, component: &Component, with_processes: &[String]) -> Result<bool, Error> {
+    fn is_running(
+        &self,
+        component: &Component,
+        context: &Data,
+        with_processes: &[String],
+    ) -> Result<bool, Error> {
         let Some(hook) = &component.status else {
             return Ok(with_processes.contains(&component.name));
         };
-        let record = self.call(hook, &json!({}))?;
+        let record = self.call(hook, context)?;
         match record.get("state").and_then(Data::as_str) {
             Some("running") => Ok(true),
             Some("stopped") => Ok(false),
@@ -211,6 +242,9 @@ impl Instance<'_> {
     fn up(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         let on: Vec<&Component> = components.iter().collect();
         let ordered = order(&on, OnCycle::Fail)?;
+        let options = json!({ "with": [], "without": [] });
+        let settings = self.configure(&ordered, self.settings(options))?;
+        let context = json!({ "settings": settings, "state": null });
 
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
@@ -223,11 +257,11 @@ impl Instance<'_> {
         let mut started = serde_json::Map::new();
         for component in ordered {
             let Some(start) = &component.start else { continue };
-            if self.is_running(component, &with_processes)? {
+            if self.is_running(component, &context, &with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
-            let state = self.call(start, &json!({}))?;
+            let state = self.call(start, &context)?;
             started.insert(component.name.clone(), state);
             print(out, &format!("{}: started\n", component.name))?;
         }
@@ -240,9 +274,10 @@ impl Instance<'_> {
 
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         let with_processes = self.with_processes()?;
+        let context = json!({ "settings": self.settings(json!({})), "state": null });
         print(out, &format!("instance {}\n", self.identity))?;
         for component in every(components)? {
-            let running = self.is_running(component, &with_processes)?;
+            let running = self.is_running(component, &context, &with_processes)?;
             let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
         }
@@ -250,9 +285,11 @@ impl Instance<'_> {
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let context =
+            json!({ "settings": self.settings(json!({})), "state": null, "down": false });
         for component in every(components)?.into_iter().rev() {
             if let Some(stop) = &component.stop {
-                self.call(stop, &json!({}))?;
+                self.call(stop, &context)?;
             }
         }
         self.containment.stop(&self.identity, None, STOP_GRACE)?;

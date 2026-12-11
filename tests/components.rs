@@ -39,24 +39,63 @@ impl Containment for NoProcesses {
 struct Fixture {
     dir: tempfile::TempDir,
     calls: Calls,
+    /// The argument of the latest call of each recording hook, by the text
+    /// that the hook records.
+    arguments: Rc<RefCell<BTreeMap<String, Data>>>,
 }
 
 impl Fixture {
     fn new() -> Fixture {
-        Fixture { dir: tempfile::tempdir().unwrap(), calls: Calls::default() }
+        Fixture {
+            dir: tempfile::tempdir().unwrap(),
+            calls: Calls::default(),
+            arguments: Default::default(),
+        }
     }
 
     fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
 
-    /// A hook that records `call` and returns nothing.
+    /// A hook that records `call` and its argument, and returns nothing.
     fn recorder(&self, call: String) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static {
-        let calls = self.calls.clone();
-        move |_, _| {
+        let (calls, arguments) = (self.calls.clone(), self.arguments.clone());
+        move |_, argument| {
             calls.borrow_mut().push(call.clone());
+            arguments.borrow_mut().insert(call.clone(), argument.clone());
             Ok(Data::Null)
         }
+    }
+
+    /// A configure hook that records `configure NAME` and its argument, and
+    /// returns the settings with `name` added to the list `trail`.
+    fn configure(&self, name: &str) -> impl Fn(&Helpers, &Data) -> Result<Data, Error> + 'static {
+        let record = self.recorder(format!("configure {name}"));
+        let name = name.to_string();
+        move |helpers, settings| {
+            record(helpers, settings)?;
+            let mut settings = settings.clone();
+            let mut trail = settings.get("trail").cloned().unwrap_or(json!([]));
+            trail.as_array_mut().unwrap().push(json!(name));
+            settings["trail"] = trail;
+            Ok(settings)
+        }
+    }
+
+    /// The argument of the latest call that recorded `call`.
+    fn argument(&self, call: &str) -> Data {
+        self.arguments.borrow().get(call).unwrap_or_else(|| panic!("no call {call:?}")).clone()
+    }
+
+    /// The settings that the engine makes before the first configure hook,
+    /// apart from the options.
+    fn settings(&self, options: Data) -> Data {
+        json!({
+            "root": self.root(),
+            "instance_dir": self.root().join(".berth"),
+            "identity": berth::identity_for_root(&self.root()),
+            "options": options,
+        })
     }
 
     /// A component whose start and stop hooks record `start NAME` and
@@ -186,4 +225,95 @@ fn after_and_before_order_the_starts_and_stops_run_in_the_reverse_order() {
         fixture.calls(),
         ["stop web", "stop db", "stop proxy", "stop secrets", "kill every process"]
     );
+}
+
+#[test]
+fn a_cycle_is_an_error_for_up_and_does_not_keep_stop_from_stopping() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web").set("after", json!(["db"])),
+        fixture.fake("other"),
+        fixture.fake("db").set("after", json!(["cache"])),
+        fixture.fake("cache").set("before", json!(["web"])).set("after", json!(["web"])),
+    ];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+    assert!(error.contains("cycle") && error.contains("web, db, cache"), "{error}");
+    assert!(!error.contains("other"), "{error}");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
+
+    fixture.run(&components, &["stop"]).unwrap();
+    let mut calls = fixture.calls();
+    assert_eq!(calls.pop().unwrap(), "kill every process");
+    calls.sort();
+    assert_eq!(calls, ["stop cache", "stop db", "stop other", "stop web"]);
+}
+
+#[test]
+fn a_name_in_after_or_before_that_no_component_has_is_an_error() {
+    let fixture = Fixture::new();
+    for field in ["after", "before"] {
+        let components = [fixture.fake("db"), fixture.fake("web").set(field, json!(["db", "datbase"]))];
+
+        let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+        assert!(
+            error.contains("component web") && error.contains(field) && error.contains("\"datbase\""),
+            "{error}"
+        );
+        assert!(error.contains("db, web"), "the valid names are missing: {error}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn configure_hooks_run_in_order_before_any_start_and_each_returns_the_settings_changed() {
+    let fixture = Fixture::new();
+    let components = [
+        fixture.fake("web").set("after", json!(["tweak"])).hook("configure", fixture.configure("web")),
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+    ];
+
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["configure tweak", "configure web", "start web"]);
+    let mut settings = fixture.settings(json!({"with": [], "without": []}));
+    assert_eq!(fixture.argument("configure tweak"), settings);
+    settings["trail"] = json!(["tweak"]);
+    assert_eq!(fixture.argument("configure web"), settings);
+    // A field that the components added reaches the start hook.
+    settings["trail"] = json!(["tweak", "web"]);
+    assert_eq!(fixture.argument("start web"), json!({"settings": settings, "state": null}));
+}
+
+#[test]
+fn stop_and_status_run_no_configure_hook() {
+    let fixture = Fixture::new();
+    let components = [fixture
+        .fake("web")
+        .hook("configure", fixture.configure("web"))
+        .hook("status", |_, _| Ok(json!({"state": "stopped"})))];
+
+    fixture.run(&components, &["status"]).unwrap();
+    fixture.run(&components, &["stop"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["stop web", "kill every process"]);
+    assert_eq!(
+        fixture.argument("stop web"),
+        json!({"settings": fixture.settings(json!({})), "state": null, "down": false})
+    );
+}
+
+#[test]
+fn a_configure_hook_that_does_not_return_settings_is_an_error_and_nothing_starts() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("web").hook("configure", |_, _| Ok(Data::Null))];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+    assert!(error.contains("component web") && error.contains("configure"), "{error}");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
 }

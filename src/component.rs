@@ -247,7 +247,8 @@ impl Component {
         })
     }
 
-    /// Checks each description, and that no two have one name.
+    /// Checks each description, that no two have one name, and that every
+    /// name in an `after` or a `before` field is the name of a component.
     pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
         let mut components: Vec<Component> = Vec::new();
         for description in descriptions {
@@ -260,6 +261,26 @@ impl Component {
             }
             components.push(component);
         }
+        for component in &components {
+            for (field, names) in [("after", &component.after), ("before", &component.before)] {
+                for name in names {
+                    if !components.iter().any(|other| &other.name == name) {
+                        return Err(Error::new(format!(
+                            "component {}: the field \"{field}\" names \"{name}\", and no \
+                             component has that name (the components are: {})",
+                            component.name,
+                            names_of(&components)
+                        )));
+                    }
+                }
+            }
+        }
         Ok(components)
     }
+}
+
+/// The names of `components`, for a message.
+pub(crate) fn names_of(components: &[Component]) -> String {
+    let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
+    names.join(", ")
 }
