@@ -1,0 +1,179 @@
+//! The user's defaults: the default options and the instance directory that
+//! the config file of the user directory gives, through the engine's entry
+//! point. Every test here has its own temporary configuration home. One test
+//! starts a real process, and stops it by the identity of its own temporary
+//! worktree.
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use berth::containment::{Containment, Member, MemoryCoverage, Start};
+use berth::{Data, Description, Error, Invocation};
+use serde_json::json;
+
+/// A containment with no processes.
+struct NoProcesses;
+
+impl Containment for NoProcesses {
+    fn start(&self, start: &Start) -> Result<u32, Error> {
+        panic!("a fake component started the process {:?}", start.command)
+    }
+    fn members(&self, _identity: &str) -> Result<Vec<Member>, Error> {
+        Ok(Vec::new())
+    }
+    fn stop(&self, _identity: &str, _component: Option<&str>, _grace: Duration) -> Result<(), Error> {
+        Ok(())
+    }
+    fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
+        Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+/// A temporary worktree, a temporary configuration home, and a record of the
+/// calls made during the worktree's commands.
+struct Fixture {
+    worktree: tempfile::TempDir,
+    config_home: tempfile::TempDir,
+    calls: Rc<RefCell<Vec<String>>>,
+    /// The settings that the latest configure hook received.
+    settings: Rc<RefCell<Data>>,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        Fixture {
+            worktree: tempfile::tempdir().unwrap(),
+            config_home: tempfile::tempdir().unwrap(),
+            calls: Default::default(),
+            settings: Default::default(),
+        }
+    }
+
+    /// A fixture whose config file holds `config`.
+    fn with_config(config: &str) -> Fixture {
+        let fixture = Fixture::new();
+        fixture.write_config(config);
+        fixture
+    }
+
+    fn root(&self) -> PathBuf {
+        self.worktree.path().canonicalize().unwrap()
+    }
+
+    fn config_file(&self) -> PathBuf {
+        self.config_home.path().join("berth").join("config.toml")
+    }
+
+    /// Makes `config` the content of the config file of the user directory.
+    fn write_config(&self, config: &str) {
+        std::fs::create_dir_all(self.config_home.path().join("berth")).unwrap();
+        std::fs::write(self.config_file(), config).unwrap();
+    }
+
+    /// A component whose start hook records `start NAME`.
+    fn fake(&self, name: &str) -> Description {
+        let (calls, call) = (self.calls.clone(), format!("start {name}"));
+        Description::named(name).hook("start", move |_, _| {
+            calls.borrow_mut().push(call.clone());
+            Ok(Data::Null)
+        })
+    }
+
+    /// A component with no hook but a configure hook, which records the
+    /// settings of the run. It adds the options `--edition`, whose declared
+    /// default is `oss`, and `--token`, which has none.
+    fn reader(&self) -> Description {
+        let settings = self.settings.clone();
+        Description::named("reader")
+            .set(
+                "options",
+                json!([{ "name": "edition", "default": "oss" }, { "name": "token" }]),
+            )
+            .hook("configure", move |_, received| {
+                *settings.borrow_mut() = received.clone();
+                Ok(received.clone())
+            })
+    }
+
+    /// An environment that names the fixture's configuration home and
+    /// nothing else.
+    fn env(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            "XDG_CONFIG_HOME".to_string(),
+            self.config_home.path().to_str().unwrap().to_string(),
+        )])
+    }
+
+    /// Runs berth in the worktree with the fixture's configuration home, and
+    /// returns what it printed.
+    fn run(&self, components: &[Description], args: &[&str]) -> Result<String, Error> {
+        let mut out = Vec::new();
+        berth::run(Invocation {
+            args: &common::argv(args),
+            root: Some(self.worktree.path()),
+            components,
+            env: &self.env(),
+            containment: &NoProcesses,
+            out: &mut out,
+        })?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// The message of the error that the command fails with.
+    fn error(&self, components: &[Description], args: &[&str]) -> String {
+        self.run(components, args).expect_err("the command succeeded").to_string()
+    }
+
+    /// The calls made since the last call of this function.
+    fn calls(&self) -> Vec<String> {
+        self.calls.take()
+    }
+
+    /// The options that the latest run handed to the reader component.
+    fn options(&self) -> Data {
+        self.settings.borrow()["options"].clone()
+    }
+
+    /// The saved options of the instance, as the file in the default
+    /// instance directory holds them.
+    fn saved(&self) -> Data {
+        let text = std::fs::read_to_string(self.root().join(".berth/options.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+fn opt_in(description: Description) -> Description {
+    description.set("on_by_default", json!(false))
+}
+
+#[test]
+fn an_option_resolves_as_the_command_line_over_the_saved_value_over_the_users_default_over_the_declared_default()
+ {
+    let fixture = Fixture::new();
+    let components = [fixture.reader()];
+
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "oss", "the declared default");
+
+    fixture.write_config("default_options = [\"--edition\", \"ee\", \"--token\", \"pro\"]\n");
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "ee", "the user's default over the declared one");
+    assert_eq!(fixture.options()["token"], "pro");
+    assert_eq!(fixture.saved(), json!({ "with": [], "without": [] }), "a default is not saved");
+
+    fixture.run(&components, &["up", "--edition", "starter"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "starter", "the command line over the user's default");
+
+    fixture.write_config("default_options = [\"--edition\", \"ee\"]\n");
+    fixture.run(&components, &["up"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "starter", "the saved value over the user's default");
+    assert_eq!(fixture.options().get("token"), None, "a default that the config file lost");
+
+    fixture.run(&components, &["up", "--edition", "oss"]).unwrap();
+    assert_eq!(fixture.options()["edition"], "oss", "the command line over the saved value");
+}

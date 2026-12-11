@@ -94,7 +94,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
 /// Does what [`run`] does, and measures and spends the time of a readiness
 /// wait on `clock`.
 pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
-    let user = crate::userdir::load(invocation.env, invocation.components);
+    let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
     let checked = Component::check_all(&descriptions);
     let specs: Vec<&Spec> = match &checked {
@@ -106,6 +106,16 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
         Err(error) => return Err(checked.err().or(user.error).unwrap_or(error)),
+    };
+    let defaults = match (&checked, &user.config_file) {
+        (Ok(_), Some(config_file)) => {
+            parse_defaults(&user.default_options, &specs).unwrap_or_else(|error| {
+                let error = Error::new(format!("the field \"default_options\": {error}"));
+                user.error.get_or_insert(crate::userdir::in_file(config_file, error));
+                Layer::default()
+            })
+        }
+        _ => Layer::default(),
     };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
@@ -137,6 +147,7 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         identity: identity_for_root(&root),
         dir: root.join(INSTANCE_DIR),
         root,
+        defaults,
         env: invocation.env,
         containment: invocation.containment,
         clock,
@@ -241,6 +252,14 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
     Ok((root, subcommand, options))
 }
 
+/// Reads the user's default options of `up` from `words`, the command-line
+/// words that the config file lists.
+fn parse_defaults(words: &[String], specs: &[&Spec]) -> Result<Layer, Error> {
+    let args = [&["up".to_string()], words].concat();
+    let (_, _, options) = parse(&args, specs)?;
+    Ok(options.layer)
+}
+
 fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
     out.write_all(text.as_bytes())
         .map_err(|e| Error::new(format!("cannot write output: {e}")))
@@ -290,6 +309,8 @@ struct Instance<'a> {
     root: PathBuf,
     identity: String,
     dir: PathBuf,
+    /// The user's default options of `up`.
+    defaults: Layer,
     env: &'a BTreeMap<String, String>,
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
@@ -396,7 +417,7 @@ impl Instance<'_> {
         let saved = last.under(&options.layer);
         let specs: Vec<&Spec> =
             components.iter().flat_map(|component| &component.options).collect();
-        let resolved = declared(&specs).under(&saved);
+        let resolved = declared(&specs).under(&self.defaults).under(&saved);
         let mut on: Vec<&Component> = Vec::new();
         for component in components {
             if self.is_on(component, &resolved)? {
