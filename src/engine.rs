@@ -147,8 +147,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // of a component that was replaced is read, so that its value is not
     // taken for a word of its own, and then left out. A later layer's value
     // for an option wins.
-    let mut defaults = Layer::default();
-    let mut default_sources: Vec<DefaultSource> = Vec::new();
+    let mut defaults = Defaults::default();
     let components_or_none = checked.as_deref().unwrap_or_default();
     // The port mapper can add an option that a replaced component added.
     let replaced = config.replaced_options.iter().filter(|spec| !specs.iter().any(|other| other.name == spec.name));
@@ -162,9 +161,9 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
                     Some((spec.name.clone(), value))
                 });
                 let skipped = skipped.collect();
-                defaults = defaults.under(&layer);
+                defaults.merged = defaults.merged.under(&layer);
                 let file = layers::shown(&given.config_file, invocation.env);
-                default_sources.push(DefaultSource { file, layer, skipped });
+                defaults.sources.push(DefaultSource { file, layer, skipped });
             }
             Err(error) => {
                 let error = Error::new(format!("the field \"default_options\": {error}"));
@@ -209,7 +208,6 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         relative_dir: instance_dir,
         root,
         defaults,
-        default_sources,
         env: invocation.env,
         environment: RefCell::default(),
         containment: invocation.containment,
@@ -368,6 +366,32 @@ impl Helpers<'_> {
     }
 }
 
+/// The default options of `up` that the layers give.
+#[derive(Default)]
+struct Defaults {
+    /// The options of every source as one: a later source's value for an
+    /// option holds.
+    merged: Layer,
+    /// The options of each config file that gives some, from the least to
+    /// the most personal layer.
+    sources: Vec<DefaultSource>,
+}
+
+impl Defaults {
+    /// The defaults that still hold under `higher`, each as the text of its
+    /// command-line option, with the config file that gives it: the most
+    /// personal one that does.
+    fn kept_under(&self, higher: &Layer) -> Vec<(&str, String)> {
+        let arguments = self.merged.kept_under(higher).arguments().into_iter();
+        let with_file = arguments.filter_map(|argument| {
+            let gives = |source: &&DefaultSource| source.layer.arguments().contains(&argument);
+            let source = self.sources.iter().rev().find(gives)?;
+            Some((source.file.as_str(), argument))
+        });
+        with_file.collect()
+    }
+}
+
 /// The default options of `up` that one config file gives.
 struct DefaultSource {
     /// The config file, as a person reads it.
@@ -491,11 +515,8 @@ struct Instance<'a> {
     dir: PathBuf,
     /// The instance directory, as a path from the root.
     relative_dir: PathBuf,
-    /// The default options of `up` that the layers give, as one.
-    defaults: Layer,
-    /// The default options of each config file that gives some, from the
-    /// least to the most personal layer.
-    default_sources: Vec<DefaultSource>,
+    /// The default options of `up` that the layers give.
+    defaults: Defaults,
     env: &'a BTreeMap<String, String>,
     /// What the settings of the run say about the environment. Empty until a
     /// configure hook has run.
@@ -643,7 +664,7 @@ impl Instance<'_> {
     /// options are `saved`.
     fn select<'c>(&self, components: &'c [Component], saved: &Layer) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
-        let mut options = declared_defaults(&specs).under(&self.defaults).under(saved);
+        let mut options = declared_defaults(&specs).under(&self.defaults.merged).under(saved);
         // Hooks read the limit from the containment settings.
         let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,
@@ -881,11 +902,11 @@ impl Instance<'_> {
         let mut saved = last.under(&options.layer);
         // A default limit comes back unless the saved options say `none`.
         if saved.values.get(memory::OPTION).is_some_and(|value| value == memory::NONE)
-            && !self.defaults.values.contains_key(memory::OPTION)
+            && !self.defaults.merged.values.contains_key(memory::OPTION)
         {
             saved.values.remove(memory::OPTION);
         }
-        for DefaultSource { file, skipped, .. } in &self.default_sources {
+        for DefaultSource { file, skipped, .. } in &self.defaults.sources {
             for (name, value) in skipped {
                 print(
                     out,
@@ -896,12 +917,8 @@ impl Instance<'_> {
                 )?;
             }
         }
-        for argument in self.defaults.kept_under(&saved).arguments() {
-            // The most personal layer that gives the option is the one whose
-            // value holds.
-            let gives = |source: &&DefaultSource| source.layer.arguments().contains(&argument);
-            let file = self.default_sources.iter().rev().find(gives).map(|source| source.file.as_str());
-            print(out, &format!("from {}: {argument}\n", file.unwrap_or("the config file")))?;
+        for (file, argument) in self.defaults.kept_under(&saved) {
+            print(out, &format!("from {file}: {argument}\n"))?;
         }
         for argument in last.kept_under(&options.layer).arguments() {
             print(out, &format!("from the last up: {argument}\n"))?;
