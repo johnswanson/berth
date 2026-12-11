@@ -41,10 +41,14 @@ pub fn component() -> Description {
             let (_, has_block) = without_block(&file, &read(&file)?)?;
             Ok(json!({ "state": if has_block { "running" } else { "stopped" } }))
         })
-        .hook("stop", |_, context| {
-            remove_block(&file_of(&context["settings"]))?;
-            Ok(Data::Null)
-        })
+        .hook("stop", |_, context| stop(context))
+}
+
+/// The stop hook. It removes the block whether or not `down` is removing
+/// the instance.
+fn stop(context: &Data) -> Result<Data, Error> {
+    remove_block(&file_of(&context["settings"]))?;
+    Ok(Data::Null)
 }
 
 fn file_of(settings: &Data) -> PathBuf {
@@ -253,15 +257,36 @@ fn write_block(file: &Path, variables: &BTreeMap<String, String>) -> Result<(), 
 }
 
 /// Removes the block from `file`, when the file exists and has one. A file
-/// that then holds nothing is removed: to mise, it means what no file means.
+/// that then holds nothing is removed, unless it is a link: to mise, an empty
+/// file means what no file means.
 fn remove_block(file: &Path) -> Result<(), Error> {
     let (theirs, had_block) = without_block(file, &read(file)?)?;
     if !had_block {
         return Ok(());
     }
-    if theirs.is_empty() {
+    // A link is kept, so that the file that it names loses the block.
+    if theirs.is_empty() && !file.is_symlink() {
         return std::fs::remove_file(file)
             .map_err(|e| Error::new(format!("mise: cannot remove {}: {e}", file.display())));
     }
     replace(file, &theirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stop_hook_removes_the_block_when_down_removes_the_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE);
+        let theirs = "[tools]\nnode = \"22\"\n";
+        std::fs::write(&file, theirs).unwrap();
+        write_block(&file, &BTreeMap::from([("A".to_string(), "1".to_string())])).unwrap();
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), theirs);
+
+        stop(&json!({ "settings": { "root": root.path() }, "state": null, "down": true })).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    }
 }

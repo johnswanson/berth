@@ -389,3 +389,92 @@ fn status_says_whether_the_file_has_the_block() {
 
     assert!(fixture.run(&["status"]).unwrap().ends_with("\nmise: running\n"));
 }
+
+#[test]
+fn a_block_whose_closing_line_is_gone_is_an_error_and_the_file_stays() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    let broken = format!("{THEIRS}{BEGIN}[env]\nA = \"1\"\n");
+    fixture.write(&broken);
+
+    let error = fixture.run(&["stop"]).unwrap_err();
+
+    assert_eq!(
+        error,
+        format!(
+            "mise: {} has the line that opens berth's block and not the line that closes it \
+             (\"# <<< berth <<<\"), so berth does not change the file: remove the block by hand",
+            fixture.canonical_file().display()
+        )
+    );
+    assert_eq!(fixture.content().unwrap(), broken);
+}
+
+#[test]
+fn a_new_file_is_readable_only_by_its_owner_and_an_existing_file_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |fixture: &Fixture| {
+        std::fs::metadata(fixture.file()).unwrap().permissions().mode() & 0o777
+    };
+    let new = Fixture::new(json!({ "A": "1" }), json!({}));
+    let existing = Fixture::new(json!({ "A": "1" }), json!({}));
+    existing.write(THEIRS);
+    std::fs::set_permissions(existing.file(), std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    new.run(&["up", "--with", "mise"]).unwrap();
+    existing.run(&["up", "--with", "mise"]).unwrap();
+
+    assert_eq!(mode(&new), 0o600);
+    assert_eq!(mode(&existing), 0o640);
+    existing.run(&["stop"]).unwrap();
+    assert_eq!(mode(&existing), 0o640);
+}
+
+#[test]
+fn nothing_but_the_file_and_the_instance_directory_is_left_in_the_worktree() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    fixture.write(THEIRS);
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    let mut names: Vec<String> = std::fs::read_dir(fixture.worktree.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".berth", "mise.local.toml"]);
+}
+
+#[test]
+fn a_file_that_is_a_link_stays_a_link_and_the_file_that_it_names_gets_the_block() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("shared.toml");
+    std::fs::write(&target, THEIRS).unwrap();
+    std::os::unix::fs::symlink(&target, fixture.file()).unwrap();
+
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+
+    assert!(fixture.file().symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        format!("{THEIRS}{BEGIN}[env]\nA = \"1\"\n{END}")
+    );
+    fixture.run(&["stop"]).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), THEIRS);
+}
+
+#[test]
+fn stop_empties_the_file_that_a_link_names_and_keeps_the_link() {
+    let fixture = Fixture::new(json!({ "A": "1" }), json!({ "TOKEN": SECRET }));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("shared.toml");
+    std::fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, fixture.file()).unwrap();
+    fixture.run(&["up", "--with", "mise"]).unwrap();
+    assert!(std::fs::read_to_string(&target).unwrap().contains(SECRET));
+
+    fixture.run(&["stop"]).unwrap();
+
+    assert!(fixture.file().symlink_metadata().unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+}
