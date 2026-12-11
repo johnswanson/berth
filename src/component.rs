@@ -386,23 +386,32 @@ impl Component {
         })
     }
 
-    /// Fails when the component adds an option that one of `earlier` adds.
-    pub(crate) fn check_options_against<'a>(
-        &self,
+    /// Checks `description`, and that its component can stand beside the
+    /// components of `earlier`: that none of them has its name, and that none
+    /// adds an option that it adds. `same_name` words the failure for the
+    /// name, which it is given.
+    pub(crate) fn check_beside<'a>(
+        description: &Description,
         earlier: impl IntoIterator<Item = &'a Component>,
-    ) -> Result<(), Error> {
+        same_name: impl FnOnce(&str) -> Error,
+    ) -> Result<Component, Error> {
+        let component = Component::check(description)?;
+        let earlier: Vec<&Component> = earlier.into_iter().collect();
+        if earlier.iter().any(|other| other.name == component.name) {
+            return Err(same_name(&component.name));
+        }
         for other in earlier {
-            for spec in &self.options {
+            for spec in &component.options {
                 if other.options.iter().any(|option| option.name == spec.name) {
                     return Err(Error::new(format!(
                         "component {}: the field \"options\": the component {} already adds the \
                          option --{}",
-                        self.name, other.name, spec.name
+                        component.name, other.name, spec.name
                     )));
                 }
             }
         }
-        Ok(())
+        Ok(component)
     }
 
     /// Checks each description, that no two have one name, and that no two
@@ -410,37 +419,42 @@ impl Component {
     pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
         let mut components: Vec<Component> = Vec::new();
         for description in descriptions {
-            let component = Component::check(description)?;
-            if components.iter().any(|earlier| earlier.name == component.name) {
-                return Err(Error::new(format!(
-                    "two components have the name \"{}\"",
-                    component.name
-                )));
-            }
-            component.check_options_against(&components)?;
-            components.push(component);
+            let same_name =
+                |name: &str| Error::new(format!("two components have the name \"{name}\""));
+            components.push(Component::check_beside(description, &components, same_name)?);
         }
         Ok(components)
+    }
+
+    /// Finds the first of `components` with an `after` or a `before` field
+    /// that names none of them. Returns the component, the field, and the
+    /// name.
+    pub(crate) fn unknown_order_name<'a>(
+        components: &[&'a Component],
+    ) -> Option<(&'a Component, &'static str, &'a str)> {
+        components.iter().find_map(|component| {
+            let fields = [("after", &component.after), ("before", &component.before)];
+            fields.into_iter().find_map(|(field, names)| {
+                let unknown = |name: &&String| !components.iter().any(|other| &other.name == *name);
+                names.iter().find(unknown).map(|name| (*component, field, name.as_str()))
+            })
+        })
     }
 
     /// Fails when an `after` or a `before` field of one of `components`
     /// names no component of them.
     pub(crate) fn check_order_names(components: &[Component]) -> Result<(), Error> {
-        for component in components {
-            for (field, names) in [("after", &component.after), ("before", &component.before)] {
-                for name in names {
-                    if !components.iter().any(|other| &other.name == name) {
-                        return Err(Error::new(format!(
-                            "component {}: the field \"{field}\" names \"{name}\", and no \
-                             component has that name (the components are: {})",
-                            component.name,
-                            names_of(components)
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        let Some((component, field, name)) =
+            Component::unknown_order_name(&components.iter().collect::<Vec<_>>())
+        else {
+            return Ok(());
+        };
+        Err(Error::new(format!(
+            "component {}: the field \"{field}\" names \"{name}\", and no component has that name \
+             (the components are: {})",
+            component.name,
+            names_of(components)
+        )))
     }
 }
 

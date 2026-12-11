@@ -191,8 +191,9 @@ pub fn run_with_containers(
     containers: &dyn Runner,
 ) -> Result<(), Error> {
     let mut user = crate::userdir::load(invocation.env, invocation.components);
-    let descriptions = [invocation.components, &user.components].concat();
-    let checked = Component::check_all(&descriptions).and_then(|components| {
+    let checked = Component::check_all(invocation.components).and_then(|mut components| {
+        // The user directory checked its components beside the caller's.
+        components.append(&mut user.components);
         // With a broken file, a name can be that of a component of the
         // file. The order ignores such a name.
         if user.error.is_none() {

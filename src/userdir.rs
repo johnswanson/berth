@@ -18,7 +18,7 @@ pub(crate) struct UserDirectory {
     /// The components of every listed file that loaded, checked, except
     /// that an `after` or a `before` field can name no component when
     /// `error` is set.
-    pub components: Vec<Description>,
+    pub components: Vec<Component>,
     /// The default options of `up`, as the command-line words that the
     /// config file lists. They are not parsed.
     pub default_options: Vec<String>,
@@ -151,7 +151,6 @@ fn read_config(path: &Path) -> Result<Config, Error> {
 /// The components that one file defined.
 struct Loaded {
     file: PathBuf,
-    descriptions: Vec<Description>,
     components: Vec<Component>,
 }
 
@@ -222,7 +221,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
             }
         }
     }
-    directory.components = loaded.into_iter().flat_map(|file| file.descriptions).collect();
+    directory.components = loaded.into_iter().flat_map(|file| file.components).collect();
     directory
 }
 
@@ -231,58 +230,40 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
     Error::new(format!("{}: {error}", file.display()))
 }
 
-/// Loads one component file and checks its descriptions.
+/// Loads one component file and checks its descriptions beside the
+/// components of `existing` and of `loaded`.
 fn load_file(file: &Path, existing: &[Component], loaded: &[Loaded]) -> Result<Loaded, Error> {
-    let descriptions = lua::load(file)?;
     let mut components: Vec<Component> = Vec::new();
-    for description in &descriptions {
-        let component = Component::check(description)?;
-        let name = &component.name;
-        let owner = if existing.iter().any(|earlier| &earlier.name == name) {
-            Some("a component that berth already has".to_string())
-        } else if components.iter().any(|earlier| &earlier.name == name) {
-            Some("another component of this file".to_string())
-        } else {
-            loaded
-                .iter()
-                .find(|other| other.components.iter().any(|earlier| &earlier.name == name))
-                .map(|other| format!("a component of {}", other.file.display()))
+    for description in &lua::load(file)? {
+        let of_files = loaded.iter().flat_map(|other| &other.components);
+        let same_name = |name: &str| {
+            let owner = if existing.iter().any(|earlier| earlier.name == name) {
+                "a component that berth already has".to_string()
+            } else if let Some(other) =
+                loaded.iter().find(|other| other.components.iter().any(|earlier| earlier.name == name))
+            {
+                format!("a component of {}", other.file.display())
+            } else {
+                "another component of this file".to_string()
+            };
+            Error::new(format!("the component \"{name}\" has the same name as {owner}"))
         };
-        if let Some(owner) = owner {
-            return Err(Error::new(format!(
-                "the component \"{name}\" has the same name as {owner}"
-            )));
-        }
-        let earlier = existing
-            .iter()
-            .chain(loaded.iter().flat_map(|other| &other.components))
-            .chain(&components);
-        component.check_options_against(earlier)?;
-        components.push(component);
+        let earlier = existing.iter().chain(of_files).chain(&components);
+        components.push(Component::check_beside(description, earlier, same_name)?);
     }
-    Ok(Loaded { file: file.to_path_buf(), descriptions, components })
+    Ok(Loaded { file: file.to_path_buf(), components })
 }
 
 /// Finds the first file with an `after` or a `before` field that names no
 /// component. Returns the file's index in `loaded` and the error.
 fn unknown_name(existing: &[Component], loaded: &[Loaded]) -> Option<(usize, Error)> {
-    let known = |name: &String| {
-        existing.iter().any(|other| &other.name == name)
-            || loaded.iter().any(|file| file.components.iter().any(|other| &other.name == name))
-    };
-    for (index, file) in loaded.iter().enumerate() {
-        for component in &file.components {
-            for (field, names) in [("after", &component.after), ("before", &component.before)] {
-                if let Some(name) = names.iter().find(|name| !known(name)) {
-                    let error = Error::new(format!(
-                        "component {}: the field \"{field}\" names \"{name}\", and no component \
-                         has that name",
-                        component.name
-                    ));
-                    return Some((index, error));
-                }
-            }
-        }
-    }
-    None
+    let of_files = loaded.iter().flat_map(|file| &file.components);
+    let components: Vec<&Component> = existing.iter().chain(of_files).collect();
+    let (component, field, name) = Component::unknown_order_name(&components)?;
+    let has = |file: &Loaded| file.components.iter().any(|other| std::ptr::eq(other, component));
+    let error = Error::new(format!(
+        "component {}: the field \"{field}\" names \"{name}\", and no component has that name",
+        component.name
+    ));
+    Some((loaded.iter().position(has)?, error))
 }
