@@ -385,3 +385,204 @@ fn a_file_that_does_not_load_is_one_error_that_names_the_file() {
         format!("{}: No such file or directory (os error 2)", broken.display())
     );
 }
+
+/// A fixture whose user directory lists a file that loads, `good.lua`, with
+/// the component `good`, and a file that does not, `broken.lua`. Returns the
+/// fixture and the error that names the broken file.
+fn with_a_broken_file() -> (Fixture, String) {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"broken.lua\", \"good.lua\"]\n");
+    let broken = fixture.write("broken.lua", "error('the proxy is not installed')\n");
+    fixture.write(
+        "good.lua",
+        &format!(
+            "{}\
+             return {{\n\
+               name = 'good',\n\
+               start = function() trace('start good') end,\n\
+               stop = function() trace('stop good') end,\n\
+             }}\n",
+            fixture.trace_function()
+        ),
+    );
+    let error = format!("{}: the proxy is not installed", broken.display());
+    (fixture, error)
+}
+
+#[test]
+fn a_broken_file_stops_up_and_status_with_its_error_before_they_do_anything() {
+    let (fixture, error) = with_a_broken_file();
+
+    for command in ["up", "status"] {
+        let (out, result) = fixture.run_with(&[], &fixture.env(), &[command]);
+
+        assert_eq!(result.unwrap_err().to_string(), error, "berth {command}");
+        assert_eq!(out, "", "berth {command}");
+    }
+    assert_eq!(fixture.trace(), [] as [&str; 0]);
+    assert!(!fixture.worktree.path().join(".berth").exists());
+}
+
+#[test]
+fn stop_goes_on_with_the_components_that_loaded_and_then_reports_the_broken_file() {
+    let (fixture, error) = with_a_broken_file();
+
+    let (out, result) = fixture.run_with(&[], &fixture.env(), &["stop"]);
+
+    assert_eq!(fixture.trace(), ["stop good"]);
+    assert_eq!(fixture.calls(), ["kill every process"]);
+    let identity = berth::identity_for_root(&fixture.worktree.path().canonicalize().unwrap());
+    assert_eq!(out, format!("stopped {identity}\n"));
+    assert_eq!(result.unwrap_err().to_string(), error);
+}
+
+#[test]
+fn stop_goes_on_when_the_config_file_is_broken() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.toml", "files = []\n");
+
+    let (_, result) = fixture.run_with(&[], &fixture.env(), &["stop"]);
+
+    assert_eq!(fixture.calls(), ["kill every process"]);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("{}: unknown field \"files\" (the fields are: components)", config.display())
+    );
+}
+
+#[test]
+fn help_still_prints_with_a_broken_file_and_the_error_follows_it() {
+    let (fixture, error) = with_a_broken_file();
+
+    let (out, result) = fixture.run_with(&[], &fixture.env(), &["--help"]);
+
+    assert_eq!(out, berth::USAGE);
+    assert_eq!(result.unwrap_err().to_string(), error);
+}
+
+#[test]
+fn an_error_that_a_lua_hook_raises_with_a_message_is_shown_as_that_message() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"token.lua\"]\n");
+    fixture.write(
+        "token.lua",
+        "return {\n\
+           name = 'token',\n\
+           configure = function(settings) error('set TOKEN before you run berth up') end,\n\
+         }\n",
+    );
+
+    assert_eq!(fixture.error(&["up"]), "set TOKEN before you run berth up");
+}
+
+#[test]
+fn a_mistake_in_a_lua_hook_is_an_error_with_its_position_in_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"slip.lua\"]\n");
+    fixture.write(
+        "slip.lua",
+        "return {\n\
+           name = 'slip',\n\
+           start = function(context) return context.nothing.here end,\n\
+         }\n",
+    );
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        "slip.lua:3: attempt to index a nil value (field 'nothing')"
+    );
+}
+
+#[test]
+fn without_a_user_directory_berth_behaves_as_it_does_with_an_empty_one() {
+    let absent = Fixture::new();
+    let empty = Fixture::new();
+    std::fs::create_dir_all(empty.user_dir()).unwrap();
+    let empty_config = Fixture::new();
+    empty_config.write("config.toml", "");
+    let no_variables = Fixture::new();
+
+    let expected = "nothing to start: no components are defined\n";
+    assert_eq!(absent.run(&["up"]).unwrap(), expected);
+    assert_eq!(empty.run(&["up"]).unwrap(), expected);
+    assert_eq!(empty_config.run(&["up"]).unwrap(), expected);
+    let (out, result) = no_variables.run_with(&[], &BTreeMap::new(), &["up"]);
+    assert_eq!((out.as_str(), result), (expected, Ok(())));
+    assert!(!absent.user_dir().exists(), "berth created the user directory");
+}
+
+#[test]
+fn the_user_directory_is_under_dot_config_in_home_unless_xdg_config_home_is_absolute() {
+    let fixture = Fixture::new();
+    let home = fixture.config_home.path();
+    let dir = home.join(".config/berth");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "components = [\"home.lua\"]\n").unwrap();
+    std::fs::write(dir.join("home.lua"), "return { name = 'from-home', start = function() end }\n")
+        .unwrap();
+    fixture.write("config.toml", "components = [\"xdg.lua\"]\n");
+    fixture.write("xdg.lua", "return { name = 'from-xdg', start = function() end }\n");
+    let home = home.to_str().unwrap().to_string();
+    let env = |xdg: Option<&str>| {
+        let mut env = BTreeMap::from([("HOME".to_string(), home.clone())]);
+        if let Some(xdg) = xdg {
+            env.insert("XDG_CONFIG_HOME".to_string(), xdg.to_string());
+        }
+        env
+    };
+
+    let (out, _) = fixture.run_with(&[], &env(None), &["status"]);
+    assert!(out.ends_with("\nfrom-home: stopped\n"), "{out}");
+    // A relative path, which from the test's working directory names nothing.
+    let (out, _) = fixture.run_with(&[], &env(Some("relative/config")), &["status"]);
+    assert!(out.ends_with("\nfrom-home: stopped\n"), "{out}");
+    let (out, _) = fixture.run_with(&[], &env(Some(&home)), &["status"]);
+    assert!(out.ends_with("\nfrom-xdg: stopped\n"), "{out}");
+}
+
+#[test]
+fn a_lua_hook_starts_and_stops_processes_through_the_helpers() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write(
+        "server.lua",
+        "return {\n\
+           name = 'server',\n\
+           start = function(context)\n\
+             return { pid = berth.start_process('server', { 'serve', '--port', '8080' }) }\n\
+           end,\n\
+           stop = function(context) berth.stop_processes('server') end,\n\
+         }\n",
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start server: serve --port 8080"]);
+    let state = std::fs::read_to_string(fixture.worktree.path().join(".berth/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["components"]["server"], serde_json::json!({ "pid": 4242 }));
+
+    fixture.run(&["stop"]).unwrap();
+    assert_eq!(fixture.calls()[1..], ["kill server", "kill every process"]);
+}
+
+#[test]
+fn a_helper_called_wrongly_or_outside_a_hook_is_an_error_that_says_so() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write(
+        "server.lua",
+        "return { name = 'server', start = function() berth.start_process('serve --port 8080') end }\n",
+    );
+    assert_eq!(
+        fixture.error(&["up"]),
+        "berth.start_process takes a component's name and a command, which is a list of the \
+         program and its arguments"
+    );
+
+    let server = fixture.write("server.lua", "berth.stop_processes('server')\nreturn { name = 'server' }\n");
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: berth.stop_processes can be called only from a hook", server.display())
+    );
+}
