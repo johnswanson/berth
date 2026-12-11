@@ -119,7 +119,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // their components add. So the root is resolved here, before the command
     // is known, as for a command that acts on a deleted root.
     let given_root = root_of(invocation.args).or_else(|| invocation.root.map(Path::to_path_buf));
-    let root = given_root.as_deref().map(|root| canonical_root(root));
+    let root = given_root.as_deref().map(canonical_root);
     let root_of_layers = root.as_ref().and_then(|root| root.as_deref().ok());
     let mut config = Configuration::default();
     let checked = Component::check_all(invocation.components).and_then(|built_in| {
