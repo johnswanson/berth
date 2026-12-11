@@ -507,9 +507,9 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
             "  --edition KIND             The edition to run (default: oss) [backend]",
             "  --token VALUE              [backend]",
             "  --app-db ENGINE[:VERSION]  The application database [db]",
-            "  backend",
-            "  mail     off unless --with mail turns it on",
-            "  db       on or off as its own rule decides",
+            "    backend",
+            "    mail     off unless --with mail turns it on",
+            "    db       on or off as its own rule decides",
         ] {
             assert!(help.lines().any(|found| found == line), "{line:?} is missing from:\n{help}");
         }
@@ -531,6 +531,6 @@ fn help_says_which_options_up_saves_and_which_components_are_loaded() {
     let saved = "up says so. none removes the limit\n\n\
                  Options of up, for one run:\n  --wait ";
     assert!(help.contains(saved), "{help}");
-    assert!(help.contains("Components:\n  none are loaded\n"), "{help}");
+    assert!(help.contains("Components, each under the file that defines it:\n  none are loaded\n"), "{help}");
     assert!(!help.contains("Options that components add"), "{help}");
 }

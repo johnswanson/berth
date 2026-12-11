@@ -98,6 +98,12 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     Some(config_home.join("berth"))
 }
 
+/// The directory of the projects of the user directory, for the environment
+/// `env`. `None` when `env` does not say where the user directory is.
+pub(crate) fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    Some(user_dir(env)?.join(projects::PROJECTS_DIR))
+}
+
 /// `path` as a person reads it: with `~` in place of the home directory of
 /// the environment `env`, when `path` is in that directory.
 pub(crate) fn shown(path: &Path, env: &BTreeMap<String, String>) -> String {

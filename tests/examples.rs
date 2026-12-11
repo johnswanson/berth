@@ -235,8 +235,9 @@ fn the_examples_load_with_each_mapper_and_help_lists_their_components_and_option
 
         let help = fixture.run(&["--help"]);
 
-        assert!(
-            help.ends_with("\nComponents:\n  ticker\n  web\n  app-env\n  cache    off unless --with cache turns it on\n"),
+        assert_eq!(
+            component_lines(&help),
+            ["ticker", "web", "app-env", "cache    off unless --with cache turns it on"],
             "{mapper}: {help}"
         );
         assert!(help.contains("\n  --web-dir DIR  Serve the directory DIR of the worktree (default: .) [web]\n"), "{help}");
@@ -475,4 +476,12 @@ fn the_ticker_example_runs_as_a_real_process_that_writes_its_log_until_stop() {
     assert!(stop.status.success(), "{}", text(&stop.stderr));
     let status = berth(&["status"]);
     assert!(text(&status.stdout).ends_with("\nprocesses: none\n"), "{}", text(&status.stdout));
+}
+
+/// The lines of the components in `help`, without the lines of their files.
+fn component_lines(help: &str) -> Vec<&str> {
+    let heading = "\nComponents, each under the file that defines it:\n";
+    let section = &help[help.find(heading).expect("the help has no components") + heading.len()..];
+    let section = section.split("\n\n").next().unwrap_or_default();
+    section.lines().filter_map(|line| line.strip_prefix("    ")).collect()
 }

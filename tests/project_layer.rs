@@ -305,7 +305,7 @@ fn a_project_with_neither_remotes_nor_paths_is_an_error_that_names_its_config_fi
         );
         // The project applies to no worktree, so none of its files load.
         let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-        assert!(help.ends_with("\nComponents:\n  none are loaded\n"), "{help}");
+        assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
     }
 }
 
@@ -795,7 +795,7 @@ fn git_is_run_from_the_path_of_the_invocation_and_only_when_a_project_names_a_re
     // The broken project fails `up`, and `--help` goes on without it.
     fixture.error(&["up"]);
     let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-    assert!(help.contains("\n  api\n"), "{help}");
+    assert!(help.contains("\n    api\n"), "{help}");
 
     assert!(!asked.exists(), "berth ran git, and no project names a remote");
 
@@ -827,6 +827,6 @@ fn a_remotes_entry_that_is_not_a_url_is_an_error_that_names_the_projects_config_
         );
         // None of the project's files load, as for any broken config file.
         let (help, _) = fixture.run_in(&fixture.root(), &["--help"]);
-        assert!(help.ends_with("\nComponents:\n  none are loaded\n"), "{help}");
+        assert!(help.contains("\nComponents, each under the file that defines it:\n  none are loaded\n"), "{help}");
     }
 }

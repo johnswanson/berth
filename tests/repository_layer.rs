@@ -242,7 +242,7 @@ fn berth_reads_the_berth_toml_of_the_root_that_the_command_line_names() {
     assert_eq!(fixture.calls(), ["start there: there"]);
 
     let (out, result) = fixture.run_in(None, &["--root", other_root, "--help"]);
-    assert!(out.ends_with("\nComponents:\n  there\n"), "{out}");
+    assert_eq!(component_lines(&out), ["there"], "{out}");
     result.unwrap();
 }
 
@@ -289,7 +289,7 @@ fn a_component_of_the_user_replaces_the_component_of_the_repository_that_has_its
 
     assert_eq!(fixture.calls(), ["start api: api", "start web: my-web"]);
     let help = fixture.run(&["--help"]).unwrap();
-    assert!(help.ends_with("\nComponents:\n  api\n  web\n  tools\n"), "{help}");
+    assert_eq!(component_lines(&help), ["api", "web    replaces that of the repository", "tools"], "{help}");
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn the_users_instance_directory_mapper_and_container_program_win_over_the_reposi
 /// What each command does in `fixture`, whose repository has a broken file:
 /// `error` is the error that names the file, and `components` is what
 /// `--help` lists.
-fn check_the_rules_for_a_broken_file(fixture: &Fixture, error: &str, components: &str) {
+fn check_the_rules_for_a_broken_file(fixture: &Fixture, error: &str, components: &[&str]) {
     for args in [&["up"][..], &["status"], &["logs", "good"], &["restart", "good"]] {
         let (out, result) = fixture.run_in(Some(fixture.root()), args);
 
@@ -468,7 +468,7 @@ fn check_the_rules_for_a_broken_file(fixture: &Fixture, error: &str, components:
 
     let (out, result) = fixture.run_in(Some(fixture.root()), &["--help"]);
     assert!(out.starts_with(berth::USAGE), "{out}");
-    assert!(out.ends_with(&format!("\nComponents:\n{components}")), "{out}");
+    assert_eq!(component_lines(&out), components, "{out}");
     assert_eq!(result.unwrap_err().to_string(), error);
 }
 
@@ -480,7 +480,7 @@ fn a_broken_component_file_of_the_repository_follows_the_rules_for_a_broken_file
     fixture.in_repository("good.lua", &process("good", ""));
     let error = format!("{}: the proxy is not installed", broken.display());
 
-    check_the_rules_for_a_broken_file(&fixture, &error, "  good\n");
+    check_the_rules_for_a_broken_file(&fixture, &error, &["good"]);
 
     // `stop` went on with the component that loaded.
     fixture.containment.calls.borrow_mut().clear();
@@ -502,7 +502,7 @@ fn a_broken_berth_toml_follows_the_rules_for_a_broken_file() {
     );
 
     // The user's layer still loads.
-    check_the_rules_for_a_broken_file(&fixture, &error, "  mine\n");
+    check_the_rules_for_a_broken_file(&fixture, &error, &["mine"]);
 }
 
 #[test]
@@ -514,4 +514,12 @@ fn without_a_berth_toml_the_user_directory_alone_configures_the_worktree() {
     assert_eq!(fixture.run(&["up"]).unwrap(), "mine: started\n");
 
     assert_eq!(fixture.calls(), ["start mine: mine"]);
+}
+
+/// The lines of the components in `help`, without the lines of their files.
+fn component_lines(help: &str) -> Vec<&str> {
+    let heading = "\nComponents, each under the file that defines it:\n";
+    let section = &help[help.find(heading).expect("the help has no components") + heading.len()..];
+    let section = section.split("\n\n").next().unwrap_or_default();
+    section.lines().filter_map(|line| line.strip_prefix("    ")).collect()
 }

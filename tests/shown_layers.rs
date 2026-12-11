@@ -183,12 +183,6 @@ impl Fixture {
     fn error(&self, args: &[&str]) -> String {
         self.run(args).expect_err("the command succeeded").to_string()
     }
-
-    /// The file `name` of the instance directory `.berth`, as JSON.
-    fn saved(&self, name: &str) -> serde_json::Value {
-        let text = std::fs::read_to_string(self.root().join(".berth").join(name)).unwrap();
-        serde_json::from_str(&text).unwrap()
-    }
 }
 
 fn write(path: &Path, content: &str) -> PathBuf {
@@ -379,4 +373,144 @@ fn stop_kills_the_processes_of_an_instance_whose_configuration_is_gone() {
     assert!(fixture.run(&["stop"]).unwrap().starts_with("stopped app-"));
     assert_eq!(fixture.calls(), ["kill every process"]);
     assert_eq!(fixture.error(&["up"]), NOTHING_CONFIGURED);
+}
+
+/// The part of `--help` from the heading of the components on.
+fn components_of_help(help: &str) -> &str {
+    &help[help.find("\nComponents").expect("the help has no components")..]
+}
+
+#[test]
+fn help_puts_each_component_under_its_layer_and_file_and_lists_every_project() {
+    let mut fixture = with_every_kind_of_layer();
+    fixture.built_in = vec![berth::mise::component()];
+    // A component file that fails when it is loaded.
+    fixture.in_project("other", "elsewhere.lua", "error('berth loaded a file of a project that does not apply')\n");
+
+    let help = fixture.run(&["--help"]).unwrap();
+
+    assert_eq!(
+        components_of_help(&help),
+        "\nComponents, each under the file that defines it:\n\
+         \x20 built into berth:\n\
+         \x20   mise   off unless --with mise turns it on\n\
+         \x20 repository, ~/work/app/api.lua:\n\
+         \x20   api\n\
+         \x20 user, ~/.config/berth/tools.lua:\n\
+         \x20   tools\n\
+         \x20 project mine, ~/.config/berth/projects/mine/web.lua:\n\
+         \x20   web\n\
+         \n\
+         Projects in ~/.config/berth/projects:\n\
+         \x20 mine   applies to this worktree\n\
+         \x20 other  does not apply to this worktree\n"
+    );
+}
+
+#[test]
+fn help_notes_each_replacement_with_the_layer_of_what_is_replaced() {
+    let mut fixture = Fixture::new();
+    fixture.built_in = vec![berth::mise::component()];
+    fixture.in_repository("berth.toml", "components = [\"app.lua\"]\n");
+    fixture.in_repository("app.lua", "return { { name = 'web' }, { name = 'api' }, { name = 'db' } }\n");
+    fixture.in_user_directory("config.toml", "components = [\"mine.lua\"]\n");
+    fixture.in_user_directory("mine.lua", "return { { name = 'web' }, { name = 'mise' } }\n");
+    fixture.project_here("a", "components = [\"a.lua\"]\n");
+    fixture.in_project("a", "a.lua", "return { { name = 'web', on_by_default = false }, { name = 'api' } }\n");
+    fixture.project_here("b", "components = [\"b.lua\"]\n");
+    fixture.in_project("b", "b.lua", "return { name = 'api' }\n");
+
+    let help = fixture.run(&["--help"]).unwrap();
+
+    assert_eq!(
+        components_of_help(&help),
+        "\nComponents, each under the file that defines it:\n\
+         \x20 repository, ~/work/app/app.lua:\n\
+         \x20   db\n\
+         \x20 user, ~/.config/berth/mine.lua:\n\
+         \x20   mise  replaces the one built into berth\n\
+         \x20 project a, ~/.config/berth/projects/a/a.lua:\n\
+         \x20   web   off unless --with web turns it on; replaces that of the repository and that of the user\n\
+         \x20 project b, ~/.config/berth/projects/b/b.lua:\n\
+         \x20   api   replaces that of the repository and that of the project a\n\
+         \n\
+         Projects in ~/.config/berth/projects:\n\
+         \x20 a  applies to this worktree\n\
+         \x20 b  applies to this worktree\n"
+    );
+}
+
+#[test]
+fn help_lists_a_project_with_a_broken_config_file_and_fails_with_its_error() {
+    let fixture = with_every_kind_of_layer();
+    let broken = fixture.in_project("broken", "config.toml", "components = [\"web.lua\"]\n");
+    // Not projects: a file, and a directory without a config file.
+    fixture.in_user_directory("projects/notes.txt", "");
+    fixture.in_project("empty", "web.lua", "");
+
+    let (help, result) = fixture.run_in(&fixture.root(), &["--help"]);
+
+    assert!(
+        help.ends_with(
+            "\nProjects in ~/.config/berth/projects:\n\
+             \x20 broken  has a broken config file\n\
+             \x20 mine    applies to this worktree\n\
+             \x20 other   does not apply to this worktree\n"
+        ),
+        "{help}"
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!(
+            "{}: a project needs at least one entry in the field \"remotes\" or in the field \"paths\", \
+             to say which worktrees it applies to",
+            broken.display()
+        )
+    );
+}
+
+#[test]
+fn help_has_no_section_for_projects_when_the_user_directory_has_none() {
+    let fixture = Fixture::new();
+    fixture.in_user_directory("config.toml", "components = [\"web.lua\"]\n");
+    fixture.in_user_directory("web.lua", &process("web", ""));
+
+    let help = fixture.run(&["--help"]).unwrap();
+
+    assert_eq!(
+        components_of_help(&help),
+        "\nComponents, each under the file that defines it:\n\
+         \x20 user, ~/.config/berth/web.lua:\n\
+         \x20   web\n"
+    );
+}
+
+#[test]
+fn help_names_a_file_once_for_all_of_its_components() {
+    let fixture = Fixture::new();
+    fixture.project_here("app", "components = [\"services.lua\", \"tools.lua\"]\n");
+    let names = ["backend", "frontend", "app-db", "search", "mail", "proxy", "storybook"];
+    let descriptions: Vec<String> = names.iter().map(|name| format!("{{ name = '{name}' }}")).collect();
+    fixture.in_project("app", "services.lua", &format!("return {{ {} }}\n", descriptions.join(", ")));
+    fixture.in_project("app", "tools.lua", "return { name = 'repl', on_by_default = false }\n");
+
+    let help = fixture.run(&["--help"]).unwrap();
+
+    assert_eq!(
+        components_of_help(&help),
+        "\nComponents, each under the file that defines it:\n\
+         \x20 project app, ~/.config/berth/projects/app/services.lua:\n\
+         \x20   backend\n\
+         \x20   frontend\n\
+         \x20   app-db\n\
+         \x20   search\n\
+         \x20   mail\n\
+         \x20   proxy\n\
+         \x20   storybook\n\
+         \x20 project app, ~/.config/berth/projects/app/tools.lua:\n\
+         \x20   repl       off unless --with repl turns it on\n\
+         \n\
+         Projects in ~/.config/berth/projects:\n\
+         \x20 app  applies to this worktree\n"
+    );
 }

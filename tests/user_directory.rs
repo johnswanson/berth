@@ -466,7 +466,7 @@ fn help_still_prints_with_a_broken_file_and_the_error_follows_it() {
     let (out, result) = fixture.run_with(&[], &fixture.env(), &["--help"]);
 
     assert!(out.starts_with(berth::USAGE), "{out}");
-    assert!(out.ends_with("\nComponents:\n  good\n"), "{out}");
+    assert_eq!(component_lines(&out), ["good"], "{out}");
     assert_eq!(result.unwrap_err().to_string(), error);
 }
 
@@ -707,7 +707,7 @@ fn help_lists_the_components_that_loaded_when_two_files_add_one_option() {
 
     let (out, result) = fixture.run_with(&[], &fixture.env(), &["--help"]);
 
-    assert!(out.contains("\nComponents:\n  first\n"), "{out}");
+    assert_eq!(component_lines(&out), ["first"], "{out}");
     assert_eq!(result.unwrap_err().to_string(), error);
 }
 
@@ -743,4 +743,12 @@ fn stop_and_down_call_the_stop_hook_of_a_file_that_names_a_component_of_a_broken
             "berth {command}"
         );
     }
+}
+
+/// The lines of the components in `help`, without the lines of their files.
+fn component_lines(help: &str) -> Vec<&str> {
+    let heading = "\nComponents, each under the file that defines it:\n";
+    let section = &help[help.find(heading).expect("the help has no components") + heading.len()..];
+    let section = section.split("\n\n").next().unwrap_or_default();
+    section.lines().filter_map(|line| line.strip_prefix("    ")).collect()
 }

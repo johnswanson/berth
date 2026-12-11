@@ -158,7 +158,8 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
         let of_mapper = mapper.as_ref().map(|mapper| mapper.options.as_slice());
-        print(invocation.out, &help::of_components(&checked?, of_mapper.unwrap_or_default()))?;
+        let setup = help::of_setup(&checked?, &config, of_mapper.unwrap_or_default(), invocation.env);
+        print(invocation.out, &setup)?;
         return config.error.map_or(Ok(()), Err);
     }
     let root = match (&root_option, invocation.root) {
