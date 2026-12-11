@@ -90,8 +90,9 @@ Usage: berth [--root PATH] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
-  status  Show the instance: each component's state, readiness, ports, and
-          log, and every process that stop would kill
+  status  Show the instance: the state, readiness, ports, and log of each
+          component that is on or still runs, and every process that stop
+          would kill
   stop    Stop every process of the instance, and keep its files
   down    Stop the instance and delete its directory: its saved options,
           its ports, its logs, and its data

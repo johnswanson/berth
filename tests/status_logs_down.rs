@@ -316,9 +316,6 @@ fn status_shows_a_person_each_components_state_readiness_ports_log_and_extra_fie
              \x20 log: {dir}/logs/web.log\n\
              \x20 url: http://localhost/\n\
              \x20 workers: 3\n\
-             mail: off\n\
-             \x20 port smtp: {smtp} (assigned, not in use)\n\
-             \x20 log: {dir}/logs/mail.log\n\
              queue: running, ready\n\
              \x20 log: {dir}/logs/queue.log\n\
              processes:\n\
@@ -327,7 +324,6 @@ fn status_shows_a_person_each_components_state_readiness_ports_log_and_extra_fie
             identity = fixture.identity(),
             dir = dir.display(),
             http = ports["web"]["http"]["port"],
-            smtp = ports["mail"]["smtp"]["port"],
         )
     );
 }
@@ -686,7 +682,31 @@ fn logs_names_what_is_wrong_with_its_arguments_or_the_component() {
 }
 
 #[test]
-fn status_tells_a_component_that_is_off_from_one_that_is_on_and_stopped() {
+fn status_text_says_in_one_line_that_every_component_is_off() {
+    let fixture = Fixture::new();
+    let components = [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        fixture.fake("mail").set("ports", json!(["smtp"])).set("on_by_default", json!(false)),
+        fixture.fake("search").set("on_by_default", json!(false)),
+    ];
+
+    let status = fixture.run(&components, &["status"]);
+
+    assert_eq!(
+        status,
+        format!(
+            "instance {}\ndirectory {}\nevery component is off\nprocesses: none\n",
+            fixture.identity(),
+            fixture.instance_dir().display()
+        )
+    );
+    let json = fixture.status_json(&components);
+    assert_eq!(json["components"]["mail"]["on"], false);
+    assert_eq!(json["components"]["search"]["on"], false);
+}
+
+#[test]
+fn status_text_lists_a_component_that_is_off_only_while_it_still_runs() {
     let mut fixture = Fixture::new();
     let components = [
         fixture.fake("web"),
@@ -720,10 +740,10 @@ fn status_tells_a_component_that_is_off_from_one_that_is_on_and_stopped() {
             "web: stopped",
             "mail: stopped",
             "queue: running, ready (off: the next up stops it)",
-            "search: off",
             "processes:"
         ]
     );
+    assert!(!text.contains("search"), "{text}");
 }
 
 #[test]
