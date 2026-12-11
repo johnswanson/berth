@@ -6,10 +6,12 @@ mod engine;
 mod error;
 mod identity;
 mod order;
+mod ready;
 mod worktree;
 
 pub use component::{Data, Description, Field, Hook};
-pub use engine::{Helpers, Invocation, USAGE, run};
+pub use engine::{Helpers, Invocation, USAGE, run, run_with_clock};
 pub use error::Error;
 pub use identity::identity_for_root;
+pub use ready::Clock;
 pub use worktree::find_worktree_root;

@@ -10,11 +10,15 @@ use serde_json::json;
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
 use crate::order::{OnCycle, order};
+use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
 
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// How long a component may take to become ready, unless `--timeout` says.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const USAGE: &str = "\
 Usage: berth [--root PATH] COMMAND [OPTIONS]
@@ -63,6 +67,12 @@ enum Subcommand {
 /// Runs one berth command. Never reads standard input. On failure, returns
 /// one error whose message is written for the person who ran the command.
 pub fn run(invocation: Invocation) -> Result<(), Error> {
+    run_with_clock(invocation, &SystemClock::new())
+}
+
+/// Does what [`run`] does, and measures and spends the time of a readiness
+/// wait on `clock`.
+pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), Error> {
     let (root_option, subcommand, options) = parse(invocation.args)?;
     if let Subcommand::Help = subcommand {
         return print(invocation.out, USAGE);
@@ -89,6 +99,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         root,
         env: invocation.env,
         containment: invocation.containment,
+        clock,
     };
     match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -104,6 +115,8 @@ struct Options {
     /// Each name with its version, when the option gave one.
     with: Vec<(String, Option<String>)>,
     without: Vec<String>,
+    /// Whether `--wait` was given.
+    wait: bool,
 }
 
 impl Options {
@@ -186,6 +199,7 @@ fn parse(args: &[String]) -> Result<(Option<PathBuf>, Subcommand, Options), Erro
                 let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
                 options.add_without(&value.to_string_lossy());
             }
+            Long("wait") if subcommand == Some(Subcommand::Up) => options.wait = true,
             Value(word) if subcommand.is_none() => {
                 subcommand = Some(match word.to_str() {
                     Some("up") => Subcommand::Up,
@@ -252,6 +266,7 @@ struct Instance<'a> {
     dir: PathBuf,
     env: &'a BTreeMap<String, String>,
     containment: &'a dyn Containment,
+    clock: &'a dyn Clock,
 }
 
 impl Instance<'_> {
@@ -361,22 +376,70 @@ impl Instance<'_> {
             print(out, "nothing to start: no components are defined\n")?;
         }
 
+        // The time from which the limit of each component's readiness is
+        // measured: the start of the component, or, for a component that this
+        // run does not start, the time at which the starts begin.
+        let begun = self.clock.now();
+        let mut since: BTreeMap<&str, Duration> =
+            ordered.iter().map(|component| (component.name.as_str(), begun)).collect();
         let mut started = serde_json::Map::new();
-        for component in ordered {
+        for component in &ordered {
             let Some(start) = &component.start else { continue };
             if self.is_running(component, &context, &with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
                 continue;
             }
+            let earlier: Vec<&Component> = ordered
+                .iter()
+                .copied()
+                .filter(|other| component.comes_after(other))
+                .collect();
+            self.wait_until_ready(&earlier, &settings, &started, &since)?;
             let state = self.call(start, &context)?;
             started.insert(component.name.clone(), state);
+            since.insert(&component.name, self.clock.now());
             print(out, &format!("{}: started\n", component.name))?;
         }
 
         let state = json!({ "components": started });
         let state_file = self.state_file();
         std::fs::write(&state_file, format!("{state:#}\n"))
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))
+            .map_err(|e| Error::new(format!("cannot write {}: {e}", state_file.display())))?;
+
+        if options.wait {
+            self.wait_until_ready(&ordered, &settings, &started, &since)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until each of `components` is ready. A component without a
+    /// ready hook is ready. The limit of each component is measured from its
+    /// time in `since`.
+    fn wait_until_ready(
+        &self,
+        components: &[&Component],
+        settings: &Data,
+        started: &serde_json::Map<String, Data>,
+        since: &BTreeMap<&str, Duration>,
+    ) -> Result<(), Error> {
+        let awaited = components
+            .iter()
+            .filter(|component| component.ready.is_some())
+            .map(|component| Awaited { name: &component.name, since: since[component.name.as_str()] })
+            .collect();
+        wait_until_ready(self.clock, DEFAULT_TIMEOUT, awaited, |name| {
+            let component = components.iter().find(|component| component.name == name);
+            let ready = component.and_then(|component| component.ready.as_ref());
+            let ready = ready.expect("an awaited component has a ready hook");
+            let state = started.get(name).cloned().unwrap_or(Data::Null);
+            match self.call(ready, &json!({ "settings": settings, "state": state }))? {
+                Data::Bool(ready) => Ok(ready),
+                other => Err(Error::new(format!(
+                    "component {name}: the ready hook must return true or false, and it \
+                     returned {other}"
+                ))),
+            }
+        })
     }
 
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
