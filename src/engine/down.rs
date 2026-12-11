@@ -2,9 +2,10 @@
 
 use serde_json::json;
 
-use super::Instance;
+use super::{Instance, STOP_GRACE, every};
 use crate::Error;
-use crate::component::Data;
+use crate::component::{Component, Data};
+use crate::state::State;
 
 impl Instance<'_> {
     /// The settings for the hooks of a command that runs no configure hook:
@@ -13,5 +14,33 @@ impl Instance<'_> {
     /// identity, and empty options.
     pub(super) fn saved_settings(&self) -> Result<Data, Error> {
         Ok(self.prior_settings()?.unwrap_or_else(|| self.settings(json!({}))))
+    }
+
+    /// Stops the instance: calls the stop hook of each of `components`, in
+    /// reverse order, and then stops every process of the instance. `down`
+    /// is what each context says about whether `down` is removing the
+    /// instance. A hook gets the saved settings and the saved state of its
+    /// component; a saved file that cannot be read counts as absent, so that
+    /// it keeps nothing from stopping. A hook that fails does not keep the
+    /// rest from stopping: the first failure is returned at the end.
+    pub(super) fn stop_all(&self, components: &[Component], down: bool) -> Result<(), Error> {
+        self.read_saved_ports();
+        let settings = self.saved_settings().unwrap_or_else(|_| self.settings(json!({})));
+        let state = State::load(&self.state_file()).unwrap_or_default();
+        let mut failure = None;
+        for component in every(components)?.into_iter().rev() {
+            let context = json!({
+                "settings": settings,
+                "state": state.of(&component.name),
+                "down": down,
+            });
+            if let Some(stop) = &component.stop
+                && let Err(error) = self.call(stop, &context)
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        self.containment.stop(&self.identity, None, STOP_GRACE)?;
+        failure.map_or(Ok(()), Err)
     }
 }

@@ -344,3 +344,42 @@ fn status_says_that_there_are_no_processes_and_shows_why_a_component_cannot_beco
     let web = &fixture.status_json(&components)["components"]["web"];
     assert_eq!((&web["ready"], &web["ready_error"]), (&json!(false), &json!("the server exited")));
 }
+
+/// The components of the tests of what the hooks receive: `tweak` only
+/// configures, and `web` has every hook that takes a context.
+fn configured(fixture: &Fixture) -> [Description; 2] {
+    [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        fixture
+            .fake("web")
+            .hook("status", fixture.running("web"))
+            .hook("logs", fixture.recorder("logs web")),
+    ]
+}
+
+#[test]
+fn status_and_stop_run_no_configure_hook_and_give_the_hooks_the_settings_that_the_last_up_saved() {
+    let fixture = Fixture::new();
+    let components = configured(&fixture);
+    fixture.run(&components, &["up"]);
+    fixture.calls();
+
+    fixture.run(&components, &["status"]);
+
+    assert_eq!(fixture.calls(), ["status web"]);
+    let mut saved = fixture.bare_settings();
+    saved["options"] = json!({ "with": [], "without": [] });
+    saved["configured_by"] = json!("tweak");
+    let context = fixture.argument("status web");
+    for (field, value) in saved.as_object().unwrap() {
+        assert_eq!(&context["settings"][field], value, "the field {field}");
+    }
+    assert_eq!(context["state"], json!({ "started": "web" }));
+
+    fixture.run(&components, &["stop"]);
+
+    assert_eq!(fixture.calls(), ["stop web", "kill every process"]);
+    let context = fixture.argument("stop web");
+    assert_eq!(context["settings"]["configured_by"], "tweak");
+    assert_eq!(context["down"], false);
+}

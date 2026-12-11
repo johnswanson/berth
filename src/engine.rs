@@ -961,29 +961,7 @@ impl Instance<'_> {
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
-        self.read_saved_ports();
-        let settings = self.settings(json!({}));
-        // A state file that cannot be read does not keep anything from
-        // stopping.
-        let state = State::load(&self.state_file()).unwrap_or_default();
-        // A stop hook that fails does not keep the rest from stopping.
-        let mut failure = None;
-        for component in every(components)?.into_iter().rev() {
-            let context = json!({
-                "settings": settings,
-                "state": state.of(&component.name),
-                "down": false,
-            });
-            if let Some(stop) = &component.stop
-                && let Err(error) = self.call(stop, &context)
-            {
-                failure.get_or_insert(error);
-            }
-        }
-        self.containment.stop(&self.identity, None, STOP_GRACE)?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        self.stop_all(components, false)?;
         let state_file = self.state_file();
         match std::fs::remove_file(&state_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
