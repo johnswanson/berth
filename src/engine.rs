@@ -1,5 +1,6 @@
 //! The engine: parses a command line and carries the command out.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook, names_of};
 use crate::containment::{Containment, Start};
+use crate::environment::{ENV, Environment, SECRET_ENV};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -138,6 +140,7 @@ pub fn run_with_clock(invocation: Invocation, clock: &dyn Clock) -> Result<(), E
         dir: root.join(INSTANCE_DIR),
         root,
         env: invocation.env,
+        environment: RefCell::default(),
         containment: invocation.containment,
         clock,
     };
@@ -254,19 +257,21 @@ pub struct Helpers<'a> {
 impl Helpers<'_> {
     /// Starts `command`, a program and its arguments, in the background as a
     /// process of the instance, in the group of the component `component`.
-    /// The process runs in the worktree's root with the caller's environment,
-    /// and its output replaces the component's log file. Returns the process
-    /// id.
+    /// The process runs in the worktree's root, and its output replaces the
+    /// component's log file. Its environment is the caller's, without the
+    /// variables that the settings declare for removal, then the settings'
+    /// environment, then their secret environment. Returns the process id.
     pub fn start_process(&self, component: &str, command: &[String]) -> Result<u32, Error> {
         let instance = self.instance;
         let logs = instance.dir.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
+        let env = instance.environment.borrow().for_process(instance.env);
         instance.containment.start(&Start {
             identity: &instance.identity,
             component,
             command,
-            env: instance.env,
+            env: &env,
             cwd: &instance.root,
             log: &logs.join(format!("{component}.log")),
         })
@@ -291,6 +296,9 @@ struct Instance<'a> {
     identity: String,
     dir: PathBuf,
     env: &'a BTreeMap<String, String>,
+    /// What the settings of the run say about the environment. Empty until a
+    /// configure hook has run.
+    environment: RefCell<Environment>,
     containment: &'a dyn Containment,
     clock: &'a dyn Clock,
 }
@@ -348,6 +356,9 @@ impl Instance<'_> {
                     component.name
                 )));
             }
+            let environment = Environment::of(&settings)
+                .map_err(|e| Error::new(format!("component {}: {e}", component.name)))?;
+            self.environment.replace(environment);
         }
         Ok(settings)
     }
@@ -404,7 +415,10 @@ impl Instance<'_> {
             }
         }
         let ordered = order(&on, OnCycle::Fail)?;
-        let settings = self.configure(&ordered, self.settings(resolved.to_data()))?;
+        let mut settings = self.settings(resolved.to_data());
+        settings[ENV] = json!({});
+        settings[SECRET_ENV] = json!({});
+        let settings = self.configure(&ordered, settings)?;
         let context = json!({ "settings": settings, "state": null });
 
         let with_processes = self.with_processes()?;

@@ -1,0 +1,172 @@
+//! The instance's environment, its secrets, and the helpers that start
+//! processes, through the engine's entry point. Every test but the last has
+//! a containment that starts nothing, and no test reads a user directory.
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use berth::containment::{BestEffort, Containment, Member, MemoryCoverage, Start};
+use berth::{Data, Description, Error, Invocation};
+use serde_json::json;
+
+/// A value that no other text of a test contains.
+const SECRET: &str = "s3cr3t-9f1c7e-token";
+
+/// One call of `start` that a [`Recording`] received.
+#[derive(Clone)]
+struct Started {
+    component: String,
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: PathBuf,
+    log: PathBuf,
+}
+
+/// A containment that starts nothing. It records each start, answers with
+/// the process id 4242, and lists the processes in `members`.
+#[derive(Default)]
+struct Recording {
+    started: Rc<RefCell<Vec<Started>>>,
+    members: Rc<RefCell<Vec<Member>>>,
+    /// The error that `start` fails with, when there is one.
+    start_error: Option<String>,
+}
+
+impl Containment for Recording {
+    fn start(&self, start: &Start) -> Result<u32, Error> {
+        self.started.borrow_mut().push(Started {
+            component: start.component.to_string(),
+            command: start.command.to_vec(),
+            env: start.env.clone(),
+            cwd: start.cwd.to_path_buf(),
+            log: start.log.to_path_buf(),
+        });
+        match &self.start_error {
+            Some(message) => Err(Error::new(message.clone())),
+            None => Ok(4242),
+        }
+    }
+    fn members(&self, _identity: &str) -> Result<Vec<Member>, Error> {
+        Ok(self.members.borrow().clone())
+    }
+    fn stop(&self, _identity: &str, _component: Option<&str>, _grace: Duration) -> Result<(), Error> {
+        Ok(())
+    }
+    fn limit_memory(&self, _identity: &str, _bytes: Option<u64>) -> Result<MemoryCoverage, Error> {
+        Ok(MemoryCoverage::NotEnforced)
+    }
+}
+
+/// A temporary worktree, and the environment of the caller of berth.
+struct Fixture {
+    worktree: tempfile::TempDir,
+    config_home: tempfile::TempDir,
+    containment: Recording,
+    env: BTreeMap<String, String>,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        Fixture {
+            worktree: tempfile::tempdir().unwrap(),
+            config_home: tempfile::tempdir().unwrap(),
+            containment: Recording::default(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a variable to the caller's environment.
+    fn inherit(mut self, name: &str, value: &str) -> Fixture {
+        self.env.insert(name.to_string(), value.to_string());
+        self
+    }
+
+    /// Makes the fixture's temporary configuration home the caller's, and
+    /// writes `source` there as the one Lua component file.
+    fn lua(mut self, source: &str) -> Fixture {
+        let dir = self.config_home.path().join("berth");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "components = [\"components.lua\"]\n").unwrap();
+        std::fs::write(dir.join("components.lua"), source).unwrap();
+        let home = self.config_home.path().to_str().unwrap().to_string();
+        self.env.insert("XDG_CONFIG_HOME".to_string(), home);
+        self
+    }
+
+    fn root(&self) -> PathBuf {
+        self.worktree.path().canonicalize().unwrap()
+    }
+
+    fn instance_dir(&self) -> PathBuf {
+        self.root().join(".berth")
+    }
+
+    fn run(&self, components: &[Description], args: &[&str]) -> Result<String, Error> {
+        let mut out = Vec::new();
+        berth::run(Invocation {
+            args: &common::argv(args),
+            root: Some(self.worktree.path()),
+            components,
+            env: &self.env,
+            containment: &self.containment,
+            out: &mut out,
+        })?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// The one start that the containment received.
+    fn started(&self) -> Started {
+        let started = self.containment.started.borrow();
+        assert_eq!(started.len(), 1, "the containment received one start");
+        started[0].clone()
+    }
+}
+
+/// A component that only configures: its configure hook is `change`.
+fn configures(name: &str, change: impl Fn(&mut Data) + 'static) -> Description {
+    Description::named(name).hook("configure", move |_, settings| {
+        let mut settings = settings.clone();
+        change(&mut settings);
+        Ok(settings)
+    })
+}
+
+/// A component that is the one process `serve`.
+fn server() -> Description {
+    Description::process("server", common::argv(&["serve"])).set("after", json!(["settings"]))
+}
+
+fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+}
+
+#[test]
+fn a_process_of_the_instance_gets_the_environment_and_the_secret_environment_that_configure_hooks_set() {
+    let fixture = Fixture::new().inherit("PATH", "/bin").inherit("PORT", "1");
+    let seen = Rc::new(RefCell::new(Data::Null));
+    let seen_by_hook = seen.clone();
+    let components = [
+        configures("settings", |settings| {
+            settings["env"]["PORT"] = json!("3000");
+            settings["secret_env"]["TOKEN"] = json!(SECRET);
+        }),
+        configures("reader", move |settings| *seen_by_hook.borrow_mut() = settings.clone())
+            .set("after", json!(["settings"])),
+        server(),
+    ];
+
+    fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(seen.borrow()["env"], json!({ "PORT": "3000" }));
+    assert_eq!(seen.borrow()["secret_env"], json!({ "TOKEN": SECRET }));
+    let started = fixture.started();
+    assert_eq!(started.env, map(&[("PATH", "/bin"), ("PORT", "3000"), ("TOKEN", SECRET)]));
+    assert_eq!(started.cwd, fixture.root());
+    assert_eq!(started.log, fixture.instance_dir().join("logs/server.log"));
+}
