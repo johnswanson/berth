@@ -163,3 +163,27 @@ fn a_description_must_have_a_name_that_no_other_component_has() {
     assert!(error.contains("web") && error.contains("two components"), "{error}");
     assert_eq!(fixture.calls(), Vec::<String>::new());
 }
+
+#[test]
+fn after_and_before_order_the_starts_and_stops_run_in_the_reverse_order() {
+    let fixture = Fixture::new();
+    // Without the two fields, the order would be the order of the list.
+    let components = [
+        fixture.fake("web").set("after", json!(["db"])),
+        fixture.fake("proxy"),
+        fixture.fake("db"),
+        fixture.fake("secrets").set("before", json!(["proxy", "db"])),
+    ];
+
+    let output = fixture.run(&components, &["up"]).unwrap();
+
+    assert_eq!(output, "secrets: started\nproxy: started\ndb: started\nweb: started\n");
+    assert_eq!(fixture.calls(), ["start secrets", "start proxy", "start db", "start web"]);
+
+    fixture.run(&components, &["stop"]).unwrap();
+
+    assert_eq!(
+        fixture.calls(),
+        ["stop web", "stop db", "stop proxy", "stop secrets", "kill every process"]
+    );
+}

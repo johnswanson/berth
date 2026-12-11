@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::component::{Component, Data, Description, Hook};
 use crate::containment::{Containment, Start};
+use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
 use crate::{Error, identity_for_root};
 
@@ -160,6 +161,12 @@ impl Helpers<'_> {
     }
 }
 
+/// Every component, in order. Never fails for a cycle, so that `stop` and
+/// `status` work on components that `up` refuses.
+fn every(components: &[Component]) -> Result<Vec<&Component>, Error> {
+    order(&components.iter().collect::<Vec<_>>(), OnCycle::Break)
+}
+
 struct Instance<'a> {
     root: PathBuf,
     identity: String,
@@ -202,6 +209,9 @@ impl Instance<'_> {
     }
 
     fn up(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
+        let on: Vec<&Component> = components.iter().collect();
+        let ordered = order(&on, OnCycle::Fail)?;
+
         let with_processes = self.with_processes()?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", self.dir.display())))?;
@@ -211,7 +221,7 @@ impl Instance<'_> {
         }
 
         let mut started = serde_json::Map::new();
-        for component in components {
+        for component in ordered {
             let Some(start) = &component.start else { continue };
             if self.is_running(component, &with_processes)? {
                 print(out, &format!("{}: already running\n", component.name))?;
@@ -231,7 +241,7 @@ impl Instance<'_> {
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         let with_processes = self.with_processes()?;
         print(out, &format!("instance {}\n", self.identity))?;
-        for component in components {
+        for component in every(components)? {
             let running = self.is_running(component, &with_processes)?;
             let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
@@ -240,7 +250,7 @@ impl Instance<'_> {
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
-        for component in components {
+        for component in every(components)?.into_iter().rev() {
             if let Some(stop) = &component.stop {
                 self.call(stop, &json!({}))?;
             }
