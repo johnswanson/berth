@@ -141,7 +141,8 @@ pub fn run_with_ports(
     };
     if let Subcommand::Help = subcommand {
         print(invocation.out, USAGE)?;
-        print(invocation.out, &help::of_components(&checked?))?;
+        let of_mapper = mapper.as_ref().map(|mapper| mapper.options.as_slice());
+        print(invocation.out, &help::of_components(&checked?, of_mapper.unwrap_or_default()))?;
         return user.error.map_or(Ok(()), Err);
     }
     let root = match (&root_option, invocation.root) {

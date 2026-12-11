@@ -195,3 +195,141 @@ fn the_mapper_that_the_config_file_names_chooses_a_port_and_is_recorded_as_its_s
     assert_eq!(repl["source"], "assigned");
     assert!((10000..=32767).contains(&repl["port"].as_u64().unwrap()), "{repl}");
 }
+
+#[test]
+fn the_mapper_is_asked_about_each_declared_port_of_each_component_that_is_on() {
+    let fixture = Fixture::new();
+    fixture.mapper(&format!(
+        "{}\
+         return {{\n\
+           port = function(settings, component, label)\n\
+             trace(component .. ' ' .. label)\n\
+           end,\n\
+         }}\n",
+        fixture.trace_function()
+    ));
+    let components = [
+        fixture.fake("backend", &["web", "repl"]),
+        fixture.fake("frontend", &["dev"]),
+        fixture.fake("db", &["sql"]).set("on_by_default", json!(false)),
+        fixture.fake("proxy", &[]),
+    ];
+
+    fixture.up(&components, &[]);
+
+    assert_eq!(fixture.trace(), ["backend web", "backend repl", "frontend dev"]);
+}
+
+#[test]
+fn the_mapper_sees_the_settings_as_they_are_before_the_configure_hooks() {
+    let fixture = Fixture::new();
+    fixture.mapper(&format!(
+        "{}\
+         return {{\n\
+           port = function(settings, component, label)\n\
+             trace(settings.identity .. ' ' .. settings.options.edition .. ' ' .. tostring(settings.configured))\n\
+           end,\n\
+         }}\n",
+        fixture.trace_function()
+    ));
+    let backend = fixture
+        .fake("backend", &["web"])
+        .set("options", json!([{ "name": "edition", "default": "oss" }]))
+        .hook("configure", |_, settings| {
+            let mut settings = settings.clone();
+            settings["configured"] = json!(true);
+            Ok(settings)
+        });
+
+    fixture.up(&[backend], &["--edition", "ee"]);
+
+    let identity = berth::identity_for_root(&fixture.worktree.path().canonicalize().unwrap());
+    assert_eq!(fixture.trace(), [format!("{identity} ee nil")]);
+    assert_eq!(fixture.saved("settings.json").unwrap()["configured"], true);
+}
+
+#[test]
+fn the_answer_of_the_mapper_wins_over_the_port_that_the_instance_saved() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("backend", &["web", "repl"])];
+    fixture.up(&components, &[]);
+    let (web, repl) = (fixture.port("backend", "web"), fixture.port("backend", "repl"));
+    assert_ne!(web["port"], 3000);
+
+    let file = fixture.mapper(
+        "return {\n\
+           port = function(settings, component, label)\n\
+             if label == 'web' then return 3000 end\n\
+             return nil\n\
+           end,\n\
+         }\n",
+    );
+    fixture.up(&components, &[]);
+
+    assert_eq!(
+        fixture.port("backend", "web"),
+        json!({ "port": 3000, "source": Fixture::by_mapper(&file), "in_use": true })
+    );
+    // No opinion: the saved port stays, with its source.
+    assert_eq!(fixture.port("backend", "repl"), repl);
+}
+
+#[test]
+fn a_port_that_the_mapper_chose_stays_after_the_mapper_is_removed() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("backend", &["web"])];
+    let file = fixture.mapper("return { port = function() return 3000 end }\n");
+    fixture.up(&components, &[]);
+    let chosen = fixture.port("backend", "web");
+    assert_eq!(chosen["source"], Fixture::by_mapper(&file));
+
+    fixture.write("config.toml", "");
+    fixture.up(&components, &[]);
+
+    assert_eq!(fixture.port("backend", "web"), chosen);
+}
+
+/// A mapper with the option `--slot N`, which gives the port "web" the number
+/// 3000 plus the slot.
+const SLOTS: &str = "return {\n\
+       options = {\n\
+         { name = 'slot', value = 'N', default = '0', help = 'Which block of ports to use' },\n\
+       },\n\
+       port = function(settings, component, label)\n\
+         if label == 'web' then return 3000 + tonumber(settings.options.slot) end\n\
+       end,\n\
+     }\n";
+
+#[test]
+fn an_option_of_the_mapper_is_an_option_of_up_that_the_instance_saves() {
+    let fixture = Fixture::new();
+    fixture.mapper(SLOTS);
+    let components = [fixture.fake("backend", &["web"])];
+
+    fixture.up(&components, &[]);
+    assert_eq!(fixture.port("backend", "web")["port"], 3000);
+
+    fixture.up(&components, &["--slot", "2"]);
+    assert_eq!(fixture.port("backend", "web")["port"], 3002);
+    assert_eq!(fixture.saved("options.json").unwrap()["slot"], "2");
+
+    // The next up reads the saved option.
+    let (out, result) = fixture.run(&components, &["up"]);
+    result.unwrap();
+    assert!(out.contains("from the last up: --slot 2\n"), "{out}");
+    assert_eq!(fixture.port("backend", "web")["port"], 3002);
+}
+
+#[test]
+fn help_lists_an_option_of_the_mapper() {
+    let fixture = Fixture::new();
+    fixture.mapper(SLOTS);
+
+    let (help, result) = fixture.run(&[], &["--help"]);
+
+    result.unwrap();
+    assert!(
+        help.contains("  --slot N  Which block of ports to use (default: 0) [port mapper]\n"),
+        "{help}"
+    );
+}
