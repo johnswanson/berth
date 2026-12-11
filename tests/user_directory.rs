@@ -695,3 +695,37 @@ fn help_lists_the_components_that_loaded_when_two_files_add_one_option() {
     assert!(out.contains("\nComponents:\n  first\n"), "{out}");
     assert_eq!(result.unwrap_err().to_string(), error);
 }
+
+#[test]
+fn stop_and_down_call_the_stop_hook_of_a_file_that_names_a_component_of_a_broken_file() {
+    for command in ["stop", "down"] {
+        let fixture = Fixture::new();
+        fixture.write("config.toml", "components = [\"a.lua\", \"b.lua\", \"c.lua\"]\n");
+        let broken = fixture.write("a.lua", "error('a is not installed')\n");
+        for (name, order) in [("b", "after = { 'a' }"), ("c", "before = { 'b' }")] {
+            fixture.write(
+                &format!("{name}.lua"),
+                &format!(
+                    "{}\
+                     return {{\n\
+                       name = '{name}',\n\
+                       {order},\n\
+                       stop = function() trace('stop {name}') end,\n\
+                     }}\n",
+                    fixture.trace_function()
+                ),
+            );
+        }
+
+        let (_, result) = fixture.run_with(&[], &fixture.env(), &[command]);
+
+        // The name that no component has orders nothing; c is before b.
+        assert_eq!(fixture.trace(), ["stop b", "stop c"], "berth {command}");
+        assert_eq!(fixture.calls(), ["kill every process"], "berth {command}");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("{}: a is not installed", broken.display()),
+            "berth {command}"
+        );
+    }
+}

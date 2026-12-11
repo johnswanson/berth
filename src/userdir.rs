@@ -15,7 +15,9 @@ const CONFIG_FILE: &str = "config.toml";
 
 /// What the user directory gave.
 pub(crate) struct UserDirectory {
-    /// The components of every listed file that loaded, checked.
+    /// The components of every listed file that loaded, checked, except
+    /// that an `after` or a `before` field can name no component when
+    /// `error` is set.
     pub components: Vec<Description>,
     /// The default options of `up`, as the command-line words that the
     /// config file lists. They are not parsed.
@@ -159,7 +161,11 @@ struct Loaded {
 ///
 /// A file is broken when it does not load, when one of its descriptions fails
 /// the check of the contract, or when one of its components has the name of
-/// an earlier component or adds an option that an earlier component adds. No component of a broken file is returned.
+/// an earlier component or adds an option that an earlier component adds.
+/// No component of a broken file is returned.
+///
+/// A file with an `after` or a `before` field that names no component is an
+/// error too, and its components are returned all the same.
 pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> UserDirectory {
     let mut directory = UserDirectory {
         components: Vec::new(),
@@ -197,11 +203,10 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
             }
         }
     }
-    // Taking one file out can leave another with a name that no component
-    // has, so look again after each.
-    while let Some((index, error)) = unknown_name(&given, &loaded) {
-        let file = loaded.remove(index).file;
-        directory.error.get_or_insert(in_file(&file, error));
+    // The file stays: the name can be that of a component of a broken file,
+    // and `stop` and `down` need the file's stop hooks.
+    if let Some((index, error)) = unknown_name(&given, &loaded) {
+        directory.error.get_or_insert(in_file(&loaded[index].file, error));
     }
     if let Some(name) = &config.port_mapper {
         let file = dir.join(name);

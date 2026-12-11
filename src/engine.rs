@@ -164,7 +164,14 @@ pub fn run_with_containers(
 ) -> Result<(), Error> {
     let mut user = crate::userdir::load(invocation.env, invocation.components);
     let descriptions = [invocation.components, &user.components].concat();
-    let checked = Component::check_all(&descriptions);
+    let checked = Component::check_all(&descriptions).and_then(|components| {
+        // With a broken file, a name can be that of a component of the
+        // file. The order ignores such a name.
+        if user.error.is_none() {
+            Component::check_order_names(&components)?;
+        }
+        Ok(components)
+    });
     let mapper = user.mapper.take();
     let specs: Vec<&Spec> = match &checked {
         Ok(components) => specs_of(components, mapper.as_ref()),

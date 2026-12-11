@@ -402,8 +402,8 @@ impl Component {
         Ok(())
     }
 
-    /// Checks each description, that no two have one name, and that every
-    /// name in an `after` or a `before` field is the name of a component.
+    /// Checks each description, that no two have one name, and that no two
+    /// add one option.
     pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
         let mut components: Vec<Component> = Vec::new();
         for description in descriptions {
@@ -417,7 +417,13 @@ impl Component {
             component.check_options_against(&components)?;
             components.push(component);
         }
-        for component in &components {
+        Ok(components)
+    }
+
+    /// Fails when an `after` or a `before` field of one of `components`
+    /// names no component of them.
+    pub(crate) fn check_order_names(components: &[Component]) -> Result<(), Error> {
+        for component in components {
             for (field, names) in [("after", &component.after), ("before", &component.before)] {
                 for name in names {
                     if !components.iter().any(|other| &other.name == name) {
@@ -425,13 +431,13 @@ impl Component {
                             "component {}: the field \"{field}\" names \"{name}\", and no \
                              component has that name (the components are: {})",
                             component.name,
-                            names_of(&components)
+                            names_of(components)
                         )));
                     }
                 }
             }
         }
-        Ok(components)
+        Ok(())
     }
 }
 
