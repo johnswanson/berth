@@ -474,3 +474,143 @@ fn the_default_mapper_gives_no_port_that_the_mapper_chose_for_a_later_label() {
     assert_eq!(fixture.port("backend", "repl")["port"], web);
     assert_ne!(fixture.port("backend", "web")["port"], web);
 }
+
+#[test]
+fn the_description_of_a_mapper_is_checked_against_the_fields_of_a_mapper() {
+    for (lua, problem) in [
+        (
+            "return { prot = function() end }",
+            "the port mapper: unknown field \"prot\" (the fields are: port, options)",
+        ),
+        // A field of a component is not a field of a mapper.
+        (
+            "return { name = 'ports', port = function() end }",
+            "the port mapper: unknown field \"name\" (the fields are: port, options)",
+        ),
+        ("return { options = {} }", "the port mapper has no \"port\" field"),
+        (
+            "return { port = 3000 }",
+            "the port mapper: the field \"port\" must be a function, and it is a number",
+        ),
+        (
+            "return { port = function() end, options = 'slot' }",
+            "the port mapper: the field \"options\" must be a list of option specifications, and \
+             it is text",
+        ),
+        (
+            "return { port = function() end, options = { { name = 'with' } } }",
+            "the port mapper: the field \"options\": berth has an option --with of its own",
+        ),
+        ("return 3000", "the file must return a port mapper, and it returned a number"),
+        (
+            "return { { port = function() end } }",
+            "a port mapper's fields have names, and one has the key a number",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let file = fixture.mapper(lua);
+
+        let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+
+        assert_eq!(error, format!("{}: {problem}", file.display()));
+        assert_nothing_happened(&fixture);
+    }
+}
+
+#[test]
+fn an_option_of_the_mapper_that_a_component_already_adds_is_an_error_that_names_the_file() {
+    let fixture = Fixture::new();
+    let file = fixture.mapper(
+        "return { port = function() end, options = { { name = 'edition' } } }\n",
+    );
+    let backend = fixture.fake("backend", &["web"]).set("options", json!([{ "name": "edition" }]));
+
+    let error = fixture.error(&[backend], &["up"]);
+
+    assert_eq!(
+        error,
+        format!(
+            "{}: the port mapper: the field \"options\": the component backend already adds the \
+             option --edition",
+            file.display()
+        )
+    );
+    assert_nothing_happened(&fixture);
+}
+
+#[test]
+fn a_mapper_file_that_does_not_load_is_one_error_that_names_the_file() {
+    let fixture = Fixture::new();
+    let file = fixture.mapper("return { port = function() end\n");
+    let components = [fixture.fake("backend", &["web"])];
+
+    let error = fixture.error(&components, &["up"]);
+
+    assert!(error.starts_with(&format!("{}: ports.lua:2:", file.display())), "{error}");
+    assert_nothing_happened(&fixture);
+
+    // A file that the config file names and that does not exist.
+    std::fs::remove_file(&file).unwrap();
+    let error = fixture.error(&components, &["up"]);
+    assert!(error.starts_with(&format!("{}: No such file", file.display())), "{error}");
+    assert_nothing_happened(&fixture);
+}
+
+#[test]
+fn a_broken_mapper_file_stops_status_and_does_not_keep_stop_from_stopping() {
+    let fixture = Fixture::new();
+    let file = fixture.mapper("return { prot = function() end }\n");
+    let components = [fixture.fake("backend", &["web"])];
+    let message = format!(
+        "{}: the port mapper: unknown field \"prot\" (the fields are: port, options)",
+        file.display()
+    );
+
+    let (out, result) = fixture.run(&components, &["status"]);
+    assert_eq!((out.as_str(), result.unwrap_err().to_string()), ("", message.clone()));
+    assert_eq!(*fixture.containment.calls.borrow(), [] as [&str; 0]);
+
+    // stop goes on, and reports the file afterward.
+    let (_, result) = fixture.run(&components, &["stop"]);
+    assert_eq!(*fixture.containment.calls.borrow(), ["kill every process"]);
+    assert_eq!(result.unwrap_err().to_string(), message);
+}
+
+#[test]
+fn the_config_file_names_at_most_one_mapper_file() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.toml", "port_mapper = [\"ports.lua\", \"more.lua\"]\n");
+
+    let error = fixture.error(&[], &["up"]);
+
+    assert_eq!(
+        error,
+        format!("{}: the field \"port_mapper\" must be the name of one file", config.display())
+    );
+}
+
+#[test]
+fn an_error_that_the_function_of_the_mapper_raises_fails_up_before_it_starts_anything() {
+    let fixture = Fixture::new();
+    fixture.mapper(
+        "return { port = function(settings, component, label)\n\
+           error('no slot is set for ' .. component .. ' ' .. label)\n\
+         end }\n",
+    );
+
+    let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+
+    assert_eq!(error, "no slot is set for backend web");
+    assert_nothing_happened(&fixture);
+}
+
+#[test]
+fn the_function_of_the_mapper_cannot_call_a_helper() {
+    let fixture = Fixture::new();
+    fixture.mapper("return { port = function() return berth.port('backend', 'web') end }\n");
+
+    let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+
+    assert!(error.ends_with("berth.port can be called only from a hook"), "{error}");
+    assert_nothing_happened(&fixture);
+}

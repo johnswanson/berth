@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::component::{Data, Description, Field, Hook, Kind};
+use crate::component::{Component, Data, Description, Field, Hook, Kind};
 use crate::options::Spec;
 use crate::{Error, lua};
 
@@ -46,6 +46,23 @@ impl UserMapper {
             _ => Vec::new(),
         };
         Ok(UserMapper { file: file.to_path_buf(), port, options })
+    }
+
+    /// Fails when the mapper adds an option that one of `components` adds.
+    pub fn check_options<'a>(
+        &self,
+        components: impl Iterator<Item = &'a Component>,
+    ) -> Result<(), Error> {
+        for component in components {
+            let same = |spec: &&Spec| component.options.iter().any(|other| other.name == spec.name);
+            if let Some(spec) = self.options.iter().find(same) {
+                return Err(Error::new(format!(
+                    "{OWNER}: the field \"options\": the component {} already adds the option --{}",
+                    component.name, spec.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// What the saved ports record as the source of a port that this mapper

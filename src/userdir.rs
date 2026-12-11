@@ -168,11 +168,12 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     directory.instance_dir = config.instance_dir;
     directory.config_file = Some(config_file);
 
-    let existing: Vec<String> = existing
+    let existing: Vec<Component> = existing
         .iter()
         .filter_map(|description| Component::check(description).ok())
-        .map(|component| component.name)
         .collect();
+    let given = existing;
+    let existing: Vec<String> = given.iter().map(|component| component.name.clone()).collect();
     let mut loaded: Vec<Loaded> = Vec::new();
     for name in &config.components {
         let file = dir.join(name);
@@ -191,7 +192,12 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     }
     if let Some(name) = &config.port_mapper {
         let file = dir.join(name);
-        match UserMapper::load(&file) {
+        let components = || given.iter().chain(loaded.iter().flat_map(|file| &file.components));
+        let mapper = UserMapper::load(&file).and_then(|mapper| {
+            mapper.check_options(components())?;
+            Ok(mapper)
+        });
+        match mapper {
             Ok(mapper) => directory.mapper = Some(mapper),
             Err(error) => {
                 directory.error.get_or_insert(in_file(&file, error));
