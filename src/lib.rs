@@ -8,6 +8,7 @@ mod error;
 mod help;
 mod identity;
 mod lua;
+pub mod mise;
 mod options;
 mod order;
 mod ready;
