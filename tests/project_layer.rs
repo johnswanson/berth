@@ -208,3 +208,28 @@ fn a_project_whose_path_is_the_worktree_root_applies_and_its_files_are_relative_
     assert_eq!(fixture.calls(), ["start web: web"]);
     assert_eq!(fixture.saved("ports.json")["web"]["http"]["port"], 4100);
 }
+
+#[test]
+fn a_path_pattern_can_start_with_the_home_and_hold_a_wildcard_within_one_segment() {
+    for (pattern, applies) in [
+        ("~/work/app", true),
+        ("~/work/*", true),
+        ("~/*/a*p", true),
+        ("~/work", false),
+        ("~/*", false),
+        ("~/work/*/app", false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.in_project(
+            "app",
+            "config.toml",
+            &format!("paths = [\"/srv/elsewhere\", \"{pattern}\"]\ncomponents = [\"web.lua\"]\n"),
+        );
+        fixture.in_project("app", "web.lua", &process("web", ""));
+
+        fixture.run(&["up"]).unwrap();
+
+        let started = if applies { vec!["start web: web"] } else { vec![] };
+        assert_eq!(fixture.calls(), started, "the pattern {pattern}");
+    }
+}
