@@ -12,7 +12,7 @@ use crate::containment::{Containment, Start};
 use crate::options::{Layer, Spec, declared};
 use crate::order::{OnCycle, order};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
-use crate::{Error, identity_for_root};
+use crate::{Error, help, identity_for_root};
 
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -25,8 +25,8 @@ Commands:
   status  Show which components are running
   stop    Stop every process of the instance, and keep its files
 
-Options of up, for one run:
-  --with NAME[:VERSION]  Turn on the component NAME, which is off by default
+Options of up, which the instance saves for the next up:
+  --with NAME[:VERSION]  Turn on the component NAME
   --without NAME         Turn off the component NAME
 
 Options:
@@ -75,7 +75,8 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         Err(error) => return Err(checked.err().unwrap_or(error)),
     };
     if let Subcommand::Help = subcommand {
-        return print(invocation.out, USAGE);
+        print(invocation.out, USAGE)?;
+        return print(invocation.out, &help::of_components(&checked?));
     }
     let root = match (&root_option, invocation.root) {
         (Some(path), _) => path.as_path(),

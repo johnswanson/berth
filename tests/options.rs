@@ -456,3 +456,51 @@ fn the_saved_options_and_the_saved_state_are_both_json() {
         assert!(data.is_object(), "{file}: {text}");
     }
 }
+
+#[test]
+fn help_lists_every_subcommand_every_component_and_every_option() {
+    let fixture = Fixture::new();
+    let components = [
+        with_options(fixture.reader("backend")),
+        opt_in(fixture.fake("mail")),
+        fixture.fake("db").hook("on", |_, _| Ok(json!(true))).set(
+            "options",
+            json!([{"name": "app-db", "value": "ENGINE[:VERSION]", "help": "The application database"}]),
+        ),
+    ];
+
+    for args in [vec!["--help"], vec!["-h"], vec!["up", "--help"]] {
+        let help = fixture.run(&components, &args).unwrap();
+
+        for line in [
+            "  up      Start the instance of the worktree in the background",
+            "  status  Show which components are running",
+            "  stop    Stop every process of the instance, and keep its files",
+            "  --with NAME[:VERSION]  Turn on the component NAME",
+            "  --without NAME         Turn off the component NAME",
+            "  --root PATH  Act on the worktree at PATH, not the one that contains the",
+            "  -h, --help   Print this help",
+            "  --edition KIND             The edition to run (default: oss) [backend]",
+            "  --token VALUE              [backend]",
+            "  --app-db ENGINE[:VERSION]  The application database [db]",
+            "  backend",
+            "  mail     off unless --with mail turns it on",
+            "  db       on or off as its own rule decides",
+        ] {
+            assert!(help.lines().any(|found| found == line), "{line:?} is missing from:\n{help}");
+        }
+    }
+    assert!(!fixture.root().join(".berth").exists());
+}
+
+#[test]
+fn help_says_that_up_saves_its_options() {
+    let fixture = Fixture::new();
+
+    let help = fixture.run(&[], &["--help"]).unwrap();
+
+    assert!(help.contains("Options of up, which the instance saves for the next up:\n  --with"), "{help}");
+    assert!(!help.contains("for one run"), "{help}");
+    assert!(help.contains("Components:\n  none are loaded\n"), "{help}");
+    assert!(!help.contains("Options that components add"), "{help}");
+}

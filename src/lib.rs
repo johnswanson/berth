@@ -4,6 +4,7 @@ mod component;
 pub mod containment;
 mod engine;
 mod error;
+mod help;
 mod identity;
 mod options;
 mod order;
