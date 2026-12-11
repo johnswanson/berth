@@ -4,8 +4,9 @@ A port mapper is a Lua function of yours that chooses port numbers in place of b
 free port from 10000 to 32767 for each port. Write a mapper when you want numbers that you can predict: bookmarks, a
 proxy configuration, or a firewall rule that names a port.
 
-The mapper is one file of the user directory, named by `port_mapper` in
-[`config.toml`](usage.md#the-user-directory-and-configtoml). The config file names at most one.
+The mapper is one Lua file, named by `port_mapper` in a [config file](configuration.md#the-fields-of-a-config-file)
+as a path from that file's directory. An instance has at most one mapper: when several config files that apply
+name one, berth uses the mapper of the most personal layer and does not load the others.
 
 ## The contract
 
@@ -37,19 +38,21 @@ number after the mapper is removed.
 
 ```console
 $ berth status
-instance app-2284d540
-directory /home/you/app/.berth
+instance app-5156402c
+directory /home/you/work/app/.berth
+layer repository: ~/work/app/berth.toml
 layer user: ~/.config/berth/config.toml
-ticker: running, ready
-  log: /home/you/app/.berth/logs/ticker.log
+layer project app: ~/.config/berth/projects/app/config.toml
 web: running, ready
   port http: 20300 (mapper /home/you/.config/berth/ports-slots.lua)
-  log: /home/you/app/.berth/logs/web.log
+  log: /home/you/work/app/.berth/logs/web.log
   url: http://127.0.0.1:20300/
+ticker: running, ready
+  log: /home/you/work/app/.berth/logs/ticker.log
 processes:
-  4134790 ticker
-  4134795 ticker
-  4134797 web
+  195585 web
+  195606 ticker
+  195611 ticker
 ```
 
 ### What berth checks
@@ -66,7 +69,8 @@ fails and names the port:
 
 ```console
 $ berth up
-from ~/.config/berth/config.toml: --memory-limit 2G
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
 berth: cannot start: something already listens on a port that the instance needs:
   port 8080 (web http)
 The instance keeps its port numbers: stop what listens there, then run up again
@@ -83,8 +87,8 @@ To find such a mistake, read `berth status`: a port that your mapper should have
 
 ## Sample: a fixed block of ports for each instance
 
-[`ports-slots.lua`](../examples/ports-slots.lua) gives each instance a block of 100 consecutive ports, chosen with
-the saved option `--slot N`. Slot 3 is the ports 20300 to 20399. Within a block, each known port has a fixed
+[`ports-slots.lua`](../examples/user/ports-slots.lua) gives each instance a block of 100 consecutive ports, chosen
+with the saved option `--slot N`. Slot 3 is the ports 20300 to 20399. Within a block, each known port has a fixed
 offset, so the web server of slot 3 is always at 20300 and its cache at 20310.
 
 ```lua
@@ -136,15 +140,16 @@ How it behaves:
 
   ```console
   $ berth up --slot x
-  from ~/.config/berth/config.toml: --memory-limit 2G
+  from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+  from ~/work/app/berth.toml: --web-dir public
   berth: --slot x: the slot must be a whole number from 0 to 49
   ```
 
 - **You choose the slots.** Nothing keeps two worktrees from the same slot: the second `up` then fails because the
   port is taken.
 
-To use the sample, copy it to the user directory, name it in the config file, and edit `OFFSETS` to hold your own
-components and labels:
+To use the sample in every repository, copy it to the user directory, name it in the global config file, and edit
+`OFFSETS` to hold your own components and labels:
 
 ```toml
 port_mapper = "ports-slots.lua"
@@ -152,7 +157,7 @@ port_mapper = "ports-slots.lua"
 
 ## Sample: the same port in every worktree
 
-[`ports-fixed.lua`](../examples/ports-fixed.lua) is the smallest useful mapper: one table of numbers, the same in
+[`ports-fixed.lua`](../examples/user/ports-fixed.lua) is the smallest useful mapper: one table of numbers, the same in
 every worktree, and no option.
 
 ```lua

@@ -4,7 +4,11 @@ An instance belongs to one git worktree: the nearest directory, from the current
 entry. Every command acts on the instance of that worktree. `--root PATH`, given before the command, names another
 worktree.
 
-The examples on this page use the files of [`examples/`](../examples), copied to `~/.config/berth`.
+berth takes the components and the defaults of a worktree from config files in three places: the repository, your
+user directory, and your projects. [Configuring berth](configuration.md) describes them.
+
+The examples on this page use [the setup of `examples/`](configuration.md#the-examples): a clone of the example
+repository at `~/work/app`, and the example user directory, whose project `app` matches that repository.
 
 ## Commands
 
@@ -17,18 +21,22 @@ The examples on this page use the files of [`examples/`](../examples), copied to
 | `berth stop` | Stops every process of the instance, and keeps its files. |
 | `berth down` | Stops the instance and deletes its directory: saved options, ports, logs, and data. |
 
-`berth --help` prints the commands and their options, then the options and components that your files add. A
-command that fails prints `berth: MESSAGE` to its errors and exits with the status 1. berth never reads its input,
+`berth --help` prints the commands and their options, then the options that the components add, the components
+under the files that define them, and your projects with whether each applies to the worktree. A command that fails prints `berth: MESSAGE` to its errors and exits with the status 1. berth never reads its input,
 so it never prompts.
 
 ### up
 
 ```console
-$ berth up --web-dir public --wait
-from ~/.config/berth/config.toml: --memory-limit 2G
-ticker: started
+$ berth up --wait
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
 web: started
+ticker: started
 ```
+
+Each `from FILE` line is a default option that takes effect, with the config file that gives it. `up` fails when
+[nothing is configured](configuration.md#when-nothing-is-configured) for the worktree.
 
 `up` returns once every component is started. With `--wait`, it returns once every component is also ready.
 `--timeout SECONDS` (default 300) is how long a component may take to become ready after its start: when the time
@@ -43,10 +51,10 @@ passes, `up` fails and leaves the component running.
 
 ```console
 $ berth up
-from ~/.config/berth/config.toml: --memory-limit 2G
-from the last up: --web-dir public
-ticker: unchanged
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
 web: unchanged
+ticker: unchanged
 ```
 
 Before `up` stops or starts anything, it checks that nothing listens on a port of a component that it is about to
@@ -56,28 +64,34 @@ start. When something does, `up` fails and names each such port.
 
 ```console
 $ berth status
-instance app-2284d540
-directory /home/you/app/.berth
+instance app-5156402c
+directory /home/you/work/app/.berth
+layer repository: ~/work/app/berth.toml
 layer user: ~/.config/berth/config.toml
-ticker: running, ready
-  log: /home/you/app/.berth/logs/ticker.log
+layer project app: ~/.config/berth/projects/app/config.toml
 web: running, ready
-  port http: 16497 (assigned)
-  log: /home/you/app/.berth/logs/web.log
-  url: http://127.0.0.1:16497/
+  port http: 17109 (assigned)
+  log: /home/you/work/app/.berth/logs/web.log
+  url: http://127.0.0.1:17109/
+ticker: running, ready
+  log: /home/you/work/app/.berth/logs/ticker.log
 processes:
-  4134674 ticker
-  4134679 ticker
-  4134681 web
+  195402 web
+  195423 ticker
+  195428 ticker
 ```
 
 The first line is the instance's identity: the name of the worktree's directory and eight hex digits from a hash of
-its path. Each `layer` line is a config file that applies to the worktree. Each component is `running` (then `ready` or `not ready`) or `stopped`. A component that is off is listed
-only while it still runs, marked `(off: the next up stops it)`. A component that only configures is never listed. The lines under a component are its
-ports, its log, and whatever else the component reports, such as a URL. `processes` lists what `stop` would kill.
+its path. Each `layer` line is a config file that applies to the worktree, from the least to the most personal:
+[Seeing what applies](configuration.md#seeing-what-applies) explains them. Each component is `running` (then
+`ready` or `not ready`) or `stopped`. A component that is off is listed only while it still runs, marked
+`(off: the next up stops it)`. A component that only configures is never listed. The lines under a component are
+its ports, its log, and whatever else the component reports, such as a URL. `processes` lists what `stop` would
+kill.
 
 `status --json` prints one JSON object for scripts and agents. It lists every component that does more than
-configure, also one that is off, with `on` for whether the saved options turn it on. The number of a port is at `.ports.COMPONENT.LABEL.port`:
+configure, also one that is off, with `on` for whether the saved options turn it on. It lists the config files that
+apply under `layers`. The number of a port is at `.ports.COMPONENT.LABEL.port`:
 
 ```sh
 berth status --json | jq '.ports.web.http.port'
@@ -119,20 +133,27 @@ uses the saved value, and prints it:
 
 ```console
 $ berth up --slot 3 --wait
-from ~/.config/berth/config.toml: --memory-limit 2G
-from the last up: --web-dir public
-ticker: restarted
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
 web: restarted
+ticker: restarted
+$ berth up
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
+from the last up: --slot 3
+web: unchanged
+ticker: unchanged
 ```
 
 The value of an option is the first of these that gives one:
 
 1. the command line of this `up`;
 2. the options that the instance saved from earlier runs;
-3. `default_options` in the config file;
+3. `default_options` in the config files that apply, where
+   [the most personal layer wins](configuration.md#how-the-layers-combine);
 4. the default that the component declares for its option.
 
-Only the first two are saved. A changed default in the config file therefore applies to every instance that has no
+Only the first two are saved. A changed default in a config file therefore applies to every instance that has no
 saved value of its own. `down` deletes the saved options.
 
 ### --with and --without
@@ -149,64 +170,18 @@ A component is on or off for a run. `--help` lists each component and says which
 
 ```console
 $ berth up --without ticker
-from ~/.config/berth/config.toml: --memory-limit 2G
+from ~/.config/berth/projects/app/config.toml: --memory-limit 4G
+from ~/work/app/berth.toml: --web-dir public
 from the last up: --slot 3
-from the last up: --web-dir public
 ticker: stopped
 web: unchanged
 ```
 
 A name that no component has is an error that lists the components.
 
-## The user directory and config.toml
-
-The user directory is `berth` under `XDG_CONFIG_HOME` when that variable holds an absolute path, and otherwise
-`~/.config/berth`. It holds the config file, `config.toml`, and the Lua files that the config file names. Without a
-config file, the user directory adds nothing.
-
-A file `berth.toml` at the root of the worktree has the same fields, and the files that it names are paths from the
-worktree's root. berth reads both files. Their components load together, and a component of the user directory
-replaces a component of `berth.toml`, or of berth itself, that has the same name. The default options of `berth.toml`
-come first, so the user directory's value for an option wins. For `instance_dir`, `port_mapper`, and
-`container_program`, the user directory's value wins when it gives one.
-
-Every field of the config file is optional. An unknown field is an error.
-
-| Field | Value | Meaning |
-|---|---|---|
-| `components` | list of file names | The component files to load, in this order, as paths from the user directory. |
-| `port_mapper` | one file name | The [port mapper](port-mappers.md) file, as a path from the user directory. |
-| `default_options` | list of texts | Options of `up` for every worktree, one text for each command-line word. |
-| `instance_dir` | path | The instance directory, as a path from the worktree's root. The default is `.berth`. |
-| `container_program` | program name | The program that runs containers. The default is `docker`. |
-
-[`examples/config.toml`](../examples/config.toml) sets every field:
-
-```toml
-components = ["ticker.lua", "web.lua", "app-env.lua", "cache.lua"]
-port_mapper = "ports-slots.lua"
-default_options = ["--memory-limit", "2G"]
-instance_dir = ".berth"
-container_program = "docker"
-```
-
-Three notes on the fields:
-
-- `default_options` takes only the options that `up` saves: `--wait` and `--timeout` are errors there.
-- `instance_dir` must stay within the worktree. A change of the field does not move an existing instance directory:
-  run `berth down` before you change it.
-- `container_program` must accept the command lines of `docker`, as `podman` does.
-
-### A broken file
-
-When the config file, a component file, or the mapper file is broken, `up`, `status`, `logs`, and `restart` fail
-with the first error, which names the file, and do nothing. `stop` and `down` go on with the components that did
-load, kill every process of the instance, and then report the error and exit with the status 1. So a broken file
-never keeps an instance running. `--help` prints what loaded, then the error.
-
 ## The instance directory
 
-The instance directory, `.berth` in the worktree unless the config file says otherwise, holds everything that the
+The instance directory, `.berth` in the worktree unless a config file sets `instance_dir`, holds everything that the
 instance keeps:
 
 | File | Content |

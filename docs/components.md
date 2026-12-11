@@ -1,11 +1,13 @@
 # Writing a component
 
 A component is one part of an instance: a process, a container, or a piece of configuration. You describe it in a
-Lua file of the user directory, and list the file under `components` in [`config.toml`](usage.md#the-user-directory-and-configtoml).
+Lua file, and list the file under `components` in a config file: the repository's `berth.toml`, your global config
+file, or a project of yours. [Configuring berth](configuration.md) says which to choose.
 
 A component file returns one component, or a list of components. A component is a table: some fields are data, and
-some are functions, called hooks, that berth calls at set moments. The files of [`examples/`](../examples) are four
-small components; real ones can be much larger.
+some are functions, called hooks, that berth calls at set moments. The files of
+[`examples/repository/berth`](../examples/repository/berth) are four small components; real ones can be much
+larger.
 
 berth runs Lua 5.4 with its standard library, and loads each file into an interpreter of its own, so two files share
 no globals and cannot `require` each other.
@@ -14,8 +16,8 @@ no globals and cannot `require` each other.
 
 ### A process
 
-[`ticker.lua`](../examples/ticker.lua) is one process. `berth.process_component(name, command)` builds the whole
-component: a start hook that starts the command, a stop hook, and a status hook.
+[`ticker.lua`](../examples/repository/berth/ticker.lua) is one process. `berth.process_component(name, command)`
+builds the whole component: a start hook that starts the command, a stop hook, and a status hook.
 
 ```lua
 return berth.process_component("ticker", { "sh", "-c", "while true; do date; sleep 1; done" })
@@ -26,8 +28,8 @@ function returns a table, so a file can set more fields before it returns it, su
 
 ### Configuration only
 
-[`app-env.lua`](../examples/app-env.lua) starts nothing. Its configure hook sets variables in the environment of
-every process of the instance:
+[`app-env.lua`](../examples/repository/berth/app-env.lua) starts nothing. Its configure hook sets variables in the
+environment of every process of the instance:
 
 ```lua
   configure = function(settings)
@@ -44,8 +46,8 @@ A configure hook takes the settings and returns them, changed. [Settings](#the-s
 
 ### An option, a port, and a readiness check
 
-[`web.lua`](../examples/web.lua) serves a directory over HTTP. It adds the option `--web-dir DIR` to `berth up`, and
-declares one port with the label `http`:
+[`web.lua`](../examples/repository/berth/web.lua) serves a directory over HTTP. It adds the option `--web-dir DIR`
+to `berth up`, and declares one port with the label `http`:
 
 ```lua
   options = {
@@ -87,8 +89,8 @@ ready:
 
 ### A container
 
-[`cache.lua`](../examples/cache.lua) is a Redis container. `berth.container_component(definition)` builds the whole
-component:
+[`cache.lua`](../examples/repository/berth/cache.lua) is a Redis container. `berth.container_component(definition)`
+builds the whole component:
 
 ```lua
 return berth.container_component({
@@ -108,7 +110,7 @@ Only `name` is required. A field that this table does not list is an error.
 
 | Field | Kind | Meaning |
 |---|---|---|
-| `name` | text | The component's name, unique among all components. |
+| `name` | text | The component's name, unique among the components of its config file. A component [replaces](configuration.md#how-the-layers-combine) one of the same name from a less personal layer. |
 | `after`, `before` | lists of names | This component comes after, or before, each named component that is on. |
 | `on_by_default` | true or false | False turns the component off unless `--with NAME` names it. True when absent. |
 | `on` | hook | Takes the options and returns true or false: whether the component is on. Replaces `on_by_default` and `--with`. `--without NAME` still turns the component off. |
@@ -182,13 +184,14 @@ therefore must not assume a field that a configure hook adds.
 
 `berth up` does these steps in order. A failure in steps 1 to 7 leaves the instance as it was.
 
-1. **Load.** berth loads the config file, each component file, and the mapper file, and checks every component
-   against the fields above.
-2. **Options.** berth lays the command line over the saved options, over the config file's defaults, over the
+1. **Load.** berth loads each config file that applies to the worktree, the component files that they list, and
+   the mapper file, drops each component that a more personal layer replaces, and checks every component against
+   the fields above.
+2. **Options.** berth lays the command line over the saved options, over the config files' defaults, over the
    declared defaults.
 3. **Selection.** Each component is on or off: `--without`, then the `on` hook, then `--with` and `on_by_default`.
 4. **Order.** The components that are on are ordered by `after` and `before`. Components that neither field orders
-   keep the order of the config file and of their file. A cycle is an error.
+   keep the order of the layers, of their config file, and of their file. A cycle is an error.
 5. **Ports.** Each declared port of each component that is on gets its number.
 6. **Configure.** The configure hooks run, in order, each on the settings that the one before returned.
 7. **Plan.** berth calls each status hook and each restart value hook, decides what to start, restart, and stop, and
@@ -268,8 +271,8 @@ of the instance gets it. berth writes its value only to the [environment file](u
 to the `mise` block, when that component is on): in each saved file and each error message, `[secret NAME]` stands
 in its place.
 
-[`app-env.lua`](../examples/app-env.lua) reads a token from the environment of `berth up`, hands it to the
-instance's processes under another name, and removes the caller's variable from their environment:
+[`app-env.lua`](../examples/repository/berth/app-env.lua) reads a token from the environment of `berth up`, hands it
+to the instance's processes under another name, and removes the caller's variable from their environment:
 
 ```lua
     local token = os.getenv(TOKEN_SOURCE)
@@ -294,7 +297,7 @@ Rules for a secret:
 ## Containers
 
 `berth.container_component(definition)` returns a component that is one container, off unless `--with NAME` turns it
-on. berth runs the container with `docker`, or with the `container_program` of the config file.
+on. berth runs the container with `docker`, or with the `container_program` that a config file sets.
 
 | Field of the definition | Meaning |
 |---|---|
@@ -338,12 +341,12 @@ An error that Lua itself raises carries its position, as in `berth: c.lua:1: att
 
 **A broken file** is one that does not load, that returns something other than a component or a list of components,
 or that has a component that fails a check: an unknown field, a field of the wrong kind, a name that another
-component of the same config file already has, or an option that another component already has. berth drops every
-component of a broken file, and reports the first error with the file's path:
+component of the same config file already has, or an option that another component in effect already has. berth
+drops every component of a broken file, and reports the first error with the file's path:
 
 ```console
 $ berth up
-berth: /home/you/.config/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, options, ports, configure, restart_value, start, ready, status, stop, logs)
+berth: /home/you/work/app/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, options, ports, configure, restart_value, start, ready, status, stop, logs)
 ```
 
 `up`, `status`, `logs`, and `restart` then do nothing. `stop` and `down` still stop the instance with the components
