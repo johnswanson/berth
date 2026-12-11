@@ -327,6 +327,13 @@ impl Instance<'_> {
         self.environment.borrow().save(file, data)
     }
 
+    /// What a restart value hook receives: `settings` with each secret
+    /// replaced by its fingerprint.
+    #[allow(dead_code)] // Called once `up` plans a rerun (mb-dq5.6).
+    fn settings_for_restart_value(&self, settings: &Data) -> Data {
+        self.environment.borrow().with_fingerprints(settings)
+    }
+
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
         hook.call(&Helpers { instance: self }, argument)
     }

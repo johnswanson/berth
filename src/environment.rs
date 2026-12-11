@@ -8,6 +8,8 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use crate::Error;
 use crate::component::Data;
 
@@ -98,40 +100,74 @@ impl Environment {
     /// `[secret NAME]`, where `NAME` is the secret's variable. A secret whose
     /// value is empty is not replaced.
     pub(crate) fn redact(&self, text: &str) -> String {
-        // The longest value first, so that a secret that holds another is
-        // replaced whole.
-        let mut secrets: Vec<(&String, &String)> =
-            self.secret_env.iter().filter(|(_, value)| !value.is_empty()).collect();
-        secrets.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
-        let mut redacted = String::new();
-        let mut rest = text;
-        while let Some(character) = rest.chars().next() {
-            match secrets.iter().find(|(_, value)| rest.starts_with(value.as_str())) {
-                Some((name, value)) => {
-                    redacted.push_str(&format!("[secret {name}]"));
-                    rest = &rest[value.len()..];
-                }
-                None => {
-                    redacted.push(character);
-                    rest = &rest[character.len_utf8()..];
-                }
-            }
-        }
-        redacted
+        self.replace_secrets(text, &|name, _| format!("[secret {name}]"))
     }
 
     /// `data` with every text in it, the names of fields included, redacted
     /// as [`Environment::redact`] does.
     pub(crate) fn redact_data(&self, data: &Data) -> Data {
+        self.replace_secrets_in(data, &|name, _| format!("[secret {name}]"))
+    }
+
+    /// `settings` with each secret replaced by its fingerprint, in the secret
+    /// environment and wherever else a text holds the secret's value. This is
+    /// what a restart value hook receives: the fingerprint of a secret
+    /// changes when the secret does, and does not reveal it. A fingerprint is
+    /// `sha256:` and the first 16 hex digits of the SHA-256 of the value.
+    pub(crate) fn with_fingerprints(&self, settings: &Data) -> Data {
+        self.replace_secrets_in(settings, &|_, value| fingerprint(value))
+    }
+
+    /// `text` with each occurrence of the value of a secret replaced by what
+    /// `replacement` returns for the secret's name and value.
+    fn replace_secrets(&self, text: &str, replacement: &dyn Fn(&str, &str) -> String) -> String {
+        // The longest value first, so that a secret that holds another is
+        // replaced whole.
+        let mut secrets: Vec<(&String, &String)> =
+            self.secret_env.iter().filter(|(_, value)| !value.is_empty()).collect();
+        secrets.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        let mut replaced = String::new();
+        let mut rest = text;
+        while let Some(character) = rest.chars().next() {
+            match secrets.iter().find(|(_, value)| rest.starts_with(value.as_str())) {
+                Some((name, value)) => {
+                    replaced.push_str(&replacement(name, value));
+                    rest = &rest[value.len()..];
+                }
+                None => {
+                    replaced.push(character);
+                    rest = &rest[character.len_utf8()..];
+                }
+            }
+        }
+        replaced
+    }
+
+    /// `data` with every text in it, the names of fields included, changed
+    /// as `replace_secrets` changes a text.
+    fn replace_secrets_in(&self, data: &Data, replacement: &dyn Fn(&str, &str) -> String) -> Data {
         match data {
-            Data::String(text) => Data::String(self.redact(text)),
-            Data::Array(items) => items.iter().map(|item| self.redact_data(item)).collect(),
+            Data::String(text) => Data::String(self.replace_secrets(text, replacement)),
+            Data::Array(items) => {
+                items.iter().map(|item| self.replace_secrets_in(item, replacement)).collect()
+            }
             Data::Object(record) => Data::Object(
-                record.iter().map(|(name, value)| (self.redact(name), self.redact_data(value))).collect(),
+                record
+                    .iter()
+                    .map(|(name, value)| {
+                        (self.replace_secrets(name, replacement), self.replace_secrets_in(value, replacement))
+                    })
+                    .collect(),
             ),
             other => other.clone(),
         }
     }
+}
+
+fn fingerprint(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// The variables in the field `field` of `settings`.
@@ -196,4 +232,45 @@ fn removals(settings: &Data) -> Result<(Vec<String>, Vec<String>), Error> {
         )));
     }
     Ok((names, prefixes))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn with_fingerprints_replaces_each_secret_and_leaves_the_rest_of_the_settings() {
+        let settings = json!({
+            "root": "/work/tree",
+            "options": { "with": [], "without": [] },
+            "env": { "PORT": "3000", "URL": "http://localhost/?token=s3cr3t-9f1c7e-token" },
+            "secret_env": { "TOKEN": "s3cr3t-9f1c7e-token", "OTHER": "other", "EMPTY": "" },
+        });
+        let environment = Environment::of(&settings).unwrap();
+
+        // The digits are those that sha256sum prints for each value.
+        assert_eq!(
+            environment.with_fingerprints(&settings),
+            json!({
+                "root": "/work/tree",
+                "options": { "with": [], "without": [] },
+                "env": { "PORT": "3000", "URL": "http://localhost/?token=sha256:125d3996084943e1" },
+                "secret_env": {
+                    "TOKEN": "sha256:125d3996084943e1",
+                    "OTHER": "sha256:d9298a10d1b07358",
+                    "EMPTY": "",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_secret_that_holds_another_is_replaced_whole() {
+        let settings = json!({ "secret_env": { "SHORT": "abc", "LONG": "xabcx" } });
+        let environment = Environment::of(&settings).unwrap();
+
+        assert_eq!(environment.redact("xabcx abc"), "[secret LONG] [secret SHORT]");
+    }
 }
