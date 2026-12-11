@@ -250,6 +250,7 @@ fn status_json_is_one_object_with_the_identity_the_components_the_ports_and_the_
             "instance_dir": fixture.instance_dir(),
             "components": {
                 "web": {
+                    "on": true,
                     "state": "running",
                     "ready": true,
                     "ports": {
@@ -264,6 +265,7 @@ fn status_json_is_one_object_with_the_identity_the_components_the_ports_and_the_
                     "extra": { "url": "http://localhost/", "workers": 3 },
                 },
                 "mail": {
+                    "on": true,
                     "state": "stopped",
                     "ready": false,
                     "ports": {
@@ -313,7 +315,7 @@ fn status_shows_a_person_each_components_state_readiness_ports_log_and_extra_fie
              \x20 log: {dir}/logs/web.log\n\
              \x20 url: http://localhost/\n\
              \x20 workers: 3\n\
-             mail: stopped\n\
+             mail: off\n\
              \x20 port smtp: {smtp} (assigned, not in use)\n\
              \x20 log: {dir}/logs/mail.log\n\
              queue: running, ready\n\
@@ -680,4 +682,72 @@ fn logs_names_what_is_wrong_with_its_arguments_or_the_component() {
         assert_eq!(fixture.error(&components, &args), error, "{args:?}");
     }
     assert_eq!(fixture.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn status_tells_a_component_that_is_off_from_one_that_is_on_and_stopped() {
+    let mut fixture = Fixture::new();
+    let components = [
+        fixture.fake("web"),
+        fixture.fake("mail").set("on_by_default", json!(false)),
+        fixture.fake("queue"),
+        fixture.fake("search").hook("on", |_, options| Ok(json!(options["with"] == json!([])))),
+    ];
+
+    // Before the first up, a component is on when an up without options would turn it on.
+    let on = |status: &Data, name: &str| status["components"][name]["on"].clone();
+    let status = fixture.status_json(&components);
+    assert_eq!(
+        ["web", "mail", "queue", "search"].map(|name| on(&status, name)),
+        [json!(true), json!(false), json!(true), json!(true)]
+    );
+
+    fixture.run(&components, &["up", "--with", "mail", "--without", "queue"]);
+    fixture.members = vec![member(4242, "queue")];
+
+    let status = fixture.status_json(&components);
+    assert_eq!(
+        ["web", "mail", "queue", "search"].map(|name| on(&status, name)),
+        [json!(true), json!(true), json!(false), json!(false)]
+    );
+    assert_eq!(status["components"]["web"]["state"], "stopped");
+    let text = fixture.run(&components, &["status"]);
+    let headers: Vec<&str> = text.lines().skip(2).filter(|line| !line.starts_with(' ')).collect();
+    assert_eq!(
+        headers,
+        [
+            "web: stopped",
+            "mail: stopped",
+            "queue: running, ready (off: the next up stops it)",
+            "search: off",
+            "processes:"
+        ]
+    );
+}
+
+#[test]
+fn down_removes_the_block_of_the_mise_component_and_leaves_the_file_as_it_was() {
+    for before in [Some("[tools]\nnode = \"22\"\n"), None] {
+        let fixture = Fixture::new();
+        let file = fixture.root().join("mise.local.toml");
+        if let Some(before) = before {
+            std::fs::write(&file, before).unwrap();
+        }
+        let components = [
+            berth::mise::component(),
+            Description::named("app").hook("configure", |_, settings| {
+                let mut settings = settings.clone();
+                settings["env"] = json!({ "APP_PORT": "3000" });
+                Ok(settings)
+            }),
+        ];
+        fixture.run(&components, &["up", "--with", "mise"]);
+        let with_block = std::fs::read_to_string(&file).unwrap();
+        assert!(with_block.contains("APP_PORT") && with_block.contains("berth"), "{with_block}");
+
+        fixture.run(&components, &["down"]);
+
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), before);
+        assert!(!fixture.instance_dir().exists());
+    }
 }

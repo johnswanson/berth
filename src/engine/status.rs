@@ -7,6 +7,7 @@ use serde_json::json;
 use super::{Instance, every, print};
 use crate::Error;
 use crate::component::{Component, Data};
+use crate::options::Layer;
 use crate::state::State;
 
 impl Instance<'_> {
@@ -39,6 +40,7 @@ impl Instance<'_> {
     ///   "instance_dir": "/work/app/.berth",
     ///   "components": {
     ///     "web": {
+    ///       "on": true,
     ///       "state": "running",
     ///       "ready": true,
     ///       "ports": {"http": {"port": 20000, "source": "assigned", "in_use": true}},
@@ -52,7 +54,10 @@ impl Instance<'_> {
     /// ```
     ///
     /// - `components` has every component that does more than configure, by
-    ///   name. `state` is `running` or `stopped`. `ready` is whether a running
+    ///   name. `on` is whether the component is on for the saved options:
+    ///   whether an `up` without options runs it. A component that is off
+    ///   and has never run has `on` false and the state `stopped`. `state`
+    ///   is `running` or `stopped`. `ready` is whether a running
     ///   component is ready; when the component's ready hook failed, `ready`
     ///   is false and `ready_error` holds the hook's message. `ports` are the
     ///   component's entries of the top-level `ports`. `log` is the
@@ -73,6 +78,8 @@ impl Instance<'_> {
         let settings = self.saved_settings()?;
         let state = State::load(&self.state_file())?;
         let ports = self.ports.borrow().ports().to_data();
+        let (options, _) = self.resolve(components, &Layer::load(&self.options_file())?)?;
+        let on = self.on(components, &options)?;
 
         let mut records = serde_json::Map::new();
         for component in every(components)? {
@@ -87,6 +94,7 @@ impl Instance<'_> {
             };
             let running = self.is_running_as(component, &said, &with_processes)?;
             let mut record = json!({
+                "on": on.iter().any(|on| on.name == *name),
                 "state": if running { "running" } else { "stopped" },
                 "ready": running,
                 "ports": ports.get(name).cloned().unwrap_or_else(|| json!({})),
@@ -153,15 +161,18 @@ fn text_of(report: &Data, ordered: &[&str]) -> String {
     );
     for name in ordered {
         let Some(record) = report["components"].get(name) else { continue };
-        let ready = match (record["state"] == "running", record["ready"] == true) {
-            (false, _) => String::new(),
-            (true, true) => ", ready".to_string(),
+        let on = record["on"] == true;
+        let state = match (record["state"] == "running", record["ready"] == true) {
+            (false, _) if on => "stopped".to_string(),
+            (false, _) => "off".to_string(),
+            (true, true) => "running, ready".to_string(),
             (true, false) => match record.get("ready_error") {
-                Some(error) => format!(", not ready: {}", shown(error)),
-                None => ", not ready".to_string(),
+                Some(error) => format!("running, not ready: {}", shown(error)),
+                None => "running, not ready".to_string(),
             },
         };
-        text += &format!("{name}: {}{ready}\n", shown(&record["state"]));
+        let off = if on || state == "off" { "" } else { " (off: the next up stops it)" };
+        text += &format!("{name}: {state}{off}\n");
         for (label, given) in record["ports"].as_object().into_iter().flatten() {
             let unused = if given["in_use"] == true { "" } else { ", not in use" };
             text += &format!(

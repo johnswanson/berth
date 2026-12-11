@@ -383,11 +383,11 @@ fn a_rerun_writes_the_block_again_when_the_user_took_it_out() {
 #[test]
 fn status_says_whether_the_file_has_the_block() {
     let fixture = Fixture::new(json!({ "A": "1" }), json!({}));
-    assert!(fixture.run(&["status"]).unwrap().ends_with("\nmise: stopped\n"));
+    assert!(fixture.run(&["status"]).unwrap().contains("\nmise: off\n"));
 
     fixture.run(&["up", "--with", "mise"]).unwrap();
 
-    assert!(fixture.run(&["status"]).unwrap().ends_with("\nmise: running\n"));
+    assert!(fixture.run(&["status"]).unwrap().contains("\nmise: running, ready\n"));
 }
 
 #[test]
