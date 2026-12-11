@@ -159,7 +159,7 @@ struct Loaded {
 ///
 /// A file is broken when it does not load, when one of its descriptions fails
 /// the check of the contract, or when one of its components has the name of
-/// an earlier component. No component of a broken file is returned.
+/// an earlier component or adds an option that an earlier component adds. No component of a broken file is returned.
 pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> UserDirectory {
     let mut directory = UserDirectory {
         components: Vec::new(),
@@ -187,11 +187,10 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
         .iter()
         .filter_map(|description| Component::check(description).ok())
         .collect();
-    let existing: Vec<String> = given.iter().map(|component| component.name.clone()).collect();
     let mut loaded: Vec<Loaded> = Vec::new();
     for name in &config.components {
         let file = dir.join(name);
-        match load_file(&file, &existing, &loaded) {
+        match load_file(&file, &given, &loaded) {
             Ok(file) => loaded.push(file),
             Err(error) => {
                 directory.error.get_or_insert(in_file(&file, error));
@@ -200,7 +199,7 @@ pub(crate) fn load(env: &BTreeMap<String, String>, existing: &[Description]) -> 
     }
     // Taking one file out can leave another with a name that no component
     // has, so look again after each.
-    while let Some((index, error)) = unknown_name(&existing, &loaded) {
+    while let Some((index, error)) = unknown_name(&given, &loaded) {
         let file = loaded.remove(index).file;
         directory.error.get_or_insert(in_file(&file, error));
     }
@@ -228,13 +227,13 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
 }
 
 /// Loads one component file and checks its descriptions.
-fn load_file(file: &Path, existing: &[String], loaded: &[Loaded]) -> Result<Loaded, Error> {
+fn load_file(file: &Path, existing: &[Component], loaded: &[Loaded]) -> Result<Loaded, Error> {
     let descriptions = lua::load(file)?;
     let mut components: Vec<Component> = Vec::new();
     for description in &descriptions {
         let component = Component::check(description)?;
         let name = &component.name;
-        let owner = if existing.contains(name) {
+        let owner = if existing.iter().any(|earlier| &earlier.name == name) {
             Some("a component that berth already has".to_string())
         } else if components.iter().any(|earlier| &earlier.name == name) {
             Some("another component of this file".to_string())
@@ -249,6 +248,11 @@ fn load_file(file: &Path, existing: &[String], loaded: &[Loaded]) -> Result<Load
                 "the component \"{name}\" has the same name as {owner}"
             )));
         }
+        let earlier = existing
+            .iter()
+            .chain(loaded.iter().flat_map(|other| &other.components))
+            .chain(&components);
+        component.check_options_against(earlier)?;
         components.push(component);
     }
     Ok(Loaded { file: file.to_path_buf(), descriptions, components })
@@ -256,9 +260,9 @@ fn load_file(file: &Path, existing: &[String], loaded: &[Loaded]) -> Result<Load
 
 /// Finds the first file with an `after` or a `before` field that names no
 /// component. Returns the file's index in `loaded` and the error.
-fn unknown_name(existing: &[String], loaded: &[Loaded]) -> Option<(usize, Error)> {
+fn unknown_name(existing: &[Component], loaded: &[Loaded]) -> Option<(usize, Error)> {
     let known = |name: &String| {
-        existing.contains(name)
+        existing.iter().any(|other| &other.name == name)
             || loaded.iter().any(|file| file.components.iter().any(|other| &other.name == name))
     };
     for (index, file) in loaded.iter().enumerate() {

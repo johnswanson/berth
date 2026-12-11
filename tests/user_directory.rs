@@ -643,3 +643,55 @@ fn a_helper_called_wrongly_or_outside_a_hook_is_an_error_that_says_so() {
         format!("{}: berth.stop_processes can be called only from a hook", server.display())
     );
 }
+
+/// A fixture whose user directory lists two files that each add the option
+/// `--mode`: `first.lua`, with the component `first`, and `second.lua`, with
+/// the component `second`. Returns the fixture and the error that names the
+/// later file.
+fn with_two_files_that_add_one_option() -> (Fixture, String) {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"first.lua\", \"second.lua\"]\n");
+    for name in ["first", "second"] {
+        fixture.write(
+            &format!("{name}.lua"),
+            &format!(
+                "{}\
+                 return {{\n\
+                   name = '{name}',\n\
+                   options = {{ {{ name = 'mode' }} }},\n\
+                   stop = function() trace('stop {name}') end,\n\
+                 }}\n",
+                fixture.trace_function()
+            ),
+        );
+    }
+    let error = format!(
+        "{}: component second: the field \"options\": the component first already adds the option \
+         --mode",
+        fixture.user_dir().join("second.lua").display()
+    );
+    (fixture, error)
+}
+
+#[test]
+fn a_file_that_adds_an_option_of_an_earlier_file_is_a_broken_file_and_stop_and_down_go_on() {
+    for command in ["stop", "down"] {
+        let (fixture, error) = with_two_files_that_add_one_option();
+
+        let (_, result) = fixture.run_with(&[], &fixture.env(), &[command]);
+
+        assert_eq!(fixture.trace(), ["stop first"], "berth {command}");
+        assert_eq!(fixture.calls(), ["kill every process"], "berth {command}");
+        assert_eq!(result.unwrap_err().to_string(), error, "berth {command}");
+    }
+}
+
+#[test]
+fn help_lists_the_components_that_loaded_when_two_files_add_one_option() {
+    let (fixture, error) = with_two_files_that_add_one_option();
+
+    let (out, result) = fixture.run_with(&[], &fixture.env(), &["--help"]);
+
+    assert!(out.contains("\nComponents:\n  first\n"), "{out}");
+    assert_eq!(result.unwrap_err().to_string(), error);
+}

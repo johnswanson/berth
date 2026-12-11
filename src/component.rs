@@ -383,6 +383,25 @@ impl Component {
         })
     }
 
+    /// Fails when the component adds an option that one of `earlier` adds.
+    pub(crate) fn check_options_against<'a>(
+        &self,
+        earlier: impl IntoIterator<Item = &'a Component>,
+    ) -> Result<(), Error> {
+        for other in earlier {
+            for spec in &self.options {
+                if other.options.iter().any(|option| option.name == spec.name) {
+                    return Err(Error::new(format!(
+                        "component {}: the field \"options\": the component {} already adds the \
+                         option --{}",
+                        self.name, other.name, spec.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks each description, that no two have one name, and that every
     /// name in an `after` or a `before` field is the name of a component.
     pub(crate) fn check_all(descriptions: &[Description]) -> Result<Vec<Component>, Error> {
@@ -395,16 +414,7 @@ impl Component {
                     component.name
                 )));
             }
-            for spec in &component.options {
-                let same = |earlier: &&Component| earlier.options.iter().any(|o| o.name == spec.name);
-                if let Some(earlier) = components.iter().find(same) {
-                    return Err(Error::new(format!(
-                        "component {}: the field \"options\": the component {} already adds the \
-                         option --{}",
-                        component.name, earlier.name, spec.name
-                    )));
-                }
-            }
+            component.check_options_against(&components)?;
             components.push(component);
         }
         for component in &components {
