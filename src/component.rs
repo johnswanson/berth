@@ -83,7 +83,9 @@ impl From<Hook> for Field {
 ///   instance saves.
 /// - `ready`, a hook from a context to true or false: false means not yet,
 ///   and an error means that the component can no longer become ready. A
-///   component without the hook is ready once it is started.
+///   component without the hook is ready once it is started. The hook can
+///   ask whether a server answers with [`Helpers::listens`] and
+///   [`Helpers::http_status`].
 /// - `status`, a hook from a context to a record whose `state` is `running`
 ///   or `stopped`.
 /// - `stop`, a hook from a context. Its result is ignored. It must succeed
