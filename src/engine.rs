@@ -630,12 +630,14 @@ impl Instance<'_> {
 
     fn status(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         let with_processes = self.with_processes()?;
-        let context = json!({ "settings": self.settings(json!({})), "state": null });
+        let settings = self.settings(json!({}));
+        let state = State::load(&self.state_file())?;
         print(out, &format!("instance {}\n", self.identity))?;
         for component in every(components)? {
             if component.only_configures() {
                 continue;
             }
+            let context = json!({ "settings": settings, "state": state.of(&component.name) });
             let running = self.is_running(component, &context, &with_processes)?;
             let state = if running { "running" } else { "stopped" };
             print(out, &format!("{}: {state}\n", component.name))?;
@@ -644,11 +646,18 @@ impl Instance<'_> {
     }
 
     fn stop(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
-        let context =
-            json!({ "settings": self.settings(json!({})), "state": null, "down": false });
+        let settings = self.settings(json!({}));
+        // A state file that cannot be read does not keep anything from
+        // stopping.
+        let state = State::load(&self.state_file()).unwrap_or_default();
         // A stop hook that fails does not keep the rest from stopping.
         let mut failure = None;
         for component in every(components)?.into_iter().rev() {
+            let context = json!({
+                "settings": settings,
+                "state": state.of(&component.name),
+                "down": false,
+            });
             if let Some(stop) = &component.stop
                 && let Err(error) = self.call(stop, &context)
             {

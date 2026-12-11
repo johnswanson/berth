@@ -62,8 +62,11 @@ impl Fixture {
         }
     }
 
-    fn root(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
+    /// The text of the file `name` of the instance directory, or `None`
+    /// when there is no such file.
+    fn saved(&self, name: &str) -> Option<String> {
+        let dir: PathBuf = self.dir.path().join(".berth");
+        std::fs::read_to_string(dir.join(name)).ok()
     }
 
     /// A hook that keeps its argument as the argument of `call`, and returns
@@ -222,4 +225,99 @@ fn a_rerun_stops_a_running_component_that_is_now_off_and_leaves_the_others() {
         fixture.argument("stop web"),
         json!({ "settings": started_with, "state": { "start": 1 }, "down": false })
     );
+}
+
+#[test]
+fn a_component_without_a_restart_value_hook_restarts_on_any_change_of_the_settings() {
+    let fixture = Fixture::new();
+    let components = [
+        Description::named("notes").hook("configure", |_, settings| {
+            let mut settings = settings.clone();
+            let file = std::path::Path::new(settings["root"].as_str().unwrap()).join("notes");
+            settings["notes"] = json!(std::fs::read_to_string(file).unwrap_or_default());
+            Ok(settings)
+        }),
+        fixture.service("web"),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "web: unchanged\n");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+
+    std::fs::write(fixture.dir.path().join("notes"), "changed").unwrap();
+    assert_eq!(fixture.run(&components, &["up"]).unwrap(), "web: restarted\n");
+    assert_eq!(fixture.calls(), ["stop web", "kill web", "start web"]);
+}
+
+#[test]
+fn a_rerun_that_restarts_a_component_does_not_restart_the_components_after_it() {
+    let fixture = Fixture::new();
+    let components = [
+        restarting_on(with_option(fixture.service("db"), "mode"), "mode"),
+        fixture.service("web").set("after", json!(["db"])).hook("restart_value", |_, _| Ok(json!("same"))),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["up", "--mode", "b"]).unwrap();
+
+    assert_eq!(output, "db: restarted\nweb: unchanged\n");
+    assert_eq!(fixture.calls(), ["stop db", "kill db", "start db"]);
+}
+
+#[test]
+fn later_commands_hand_the_saved_state_of_a_component_to_its_hooks() {
+    let fixture = Fixture::new();
+    let ready = fixture.recorder("ready web".to_string(), false);
+    let components = [
+        fixture.service("db"),
+        fixture.service("web").hook("ready", move |helpers, context| {
+            ready(helpers, context)?;
+            Ok(json!(true))
+        }),
+    ];
+    fixture.run(&components, &["up"]).unwrap();
+    let state = |call: &str| fixture.argument(call)["state"].clone();
+
+    fixture.run(&components, &["status"]).unwrap();
+    assert_eq!(state("status db"), json!({ "start": 1 }));
+    assert_eq!(state("status web"), json!({ "start": 2 }));
+
+    fixture.arguments.borrow_mut().clear();
+    assert_eq!(fixture.run(&components, &["up", "--wait"]).unwrap(), "db: unchanged\nweb: unchanged\n");
+    assert_eq!(state("status web"), json!({ "start": 2 }));
+    assert_eq!(state("ready web"), json!({ "start": 2 }));
+
+    fixture.run(&components, &["stop"]).unwrap();
+    assert_eq!(state("stop db"), json!({ "start": 1 }));
+    assert_eq!(state("stop web"), json!({ "start": 2 }));
+}
+
+#[test]
+fn a_failure_during_planning_changes_nothing() {
+    for hook in ["status", "restart_value"] {
+        let fixture = Fixture::new();
+        let failing = |_: &Helpers, _: &Data| Err(Error::new("the plan failed"));
+        let components = [with_option(fixture.service("web"), "mode"), fixture.service("db")];
+        let broken = [components[0].clone(), components[1].clone().hook(hook, failing)];
+
+        let error = fixture.run(&broken, &["up"]).unwrap_err().to_string();
+
+        assert_eq!(error, "the plan failed", "{hook}");
+        assert_eq!(fixture.calls(), Vec::<String>::new(), "{hook}");
+        assert!(!fixture.dir.path().join(".berth").exists(), "{hook}");
+        assert!(!fixture.dir.path().join(".git").exists(), "{hook}");
+
+        fixture.run(&components, &["up"]).unwrap();
+        fixture.calls();
+        let files = ["options.json", "settings.json", "state.json"];
+        let before = files.map(|file| fixture.saved(file).unwrap());
+
+        let error = fixture.run(&broken, &["up", "--mode", "b"]).unwrap_err();
+
+        assert_eq!(error.to_string(), "the plan failed", "{hook}");
+        assert_eq!(fixture.calls(), Vec::<String>::new(), "{hook}");
+        assert_eq!(files.map(|file| fixture.saved(file).unwrap()), before, "{hook}");
+    }
 }
