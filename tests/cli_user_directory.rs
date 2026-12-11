@@ -97,7 +97,9 @@ fn help_prints_with_a_broken_file_and_the_error_is_below_it() {
 
     let help = berth(worktree.path(), config_home.path(), &["--help"]);
 
-    assert_eq!(text(&help.stdout), berth::USAGE);
+    let out = text(&help.stdout);
+    assert!(out.starts_with(berth::USAGE), "{out}");
+    assert!(out.ends_with("\nComponents:\n  none are loaded\n"), "{out}");
     assert_eq!(
         text(&help.stderr),
         format!(

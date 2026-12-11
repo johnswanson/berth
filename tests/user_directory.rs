@@ -456,8 +456,47 @@ fn help_still_prints_with_a_broken_file_and_the_error_follows_it() {
 
     let (out, result) = fixture.run_with(&[], &fixture.env(), &["--help"]);
 
-    assert_eq!(out, berth::USAGE);
+    assert!(out.starts_with(berth::USAGE), "{out}");
+    assert!(out.ends_with("\nComponents:\n  good\n"), "{out}");
     assert_eq!(result.unwrap_err().to_string(), error);
+}
+
+#[test]
+fn a_lua_component_declares_an_option_that_up_accepts_and_saves() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"backend.lua\"]\n");
+    fixture.write(
+        "backend.lua",
+        &format!(
+            "{}\
+             return {{\n\
+               name = 'backend',\n\
+               options = {{\n\
+                 {{ name = 'edition', value = 'KIND', default = 'oss', help = 'The edition to run' }},\n\
+               }},\n\
+               start = function(context) trace('edition ' .. context.settings.options.edition) end,\n\
+             }}\n",
+            fixture.trace_function()
+        ),
+    );
+
+    fixture.run(&["up", "--edition", "ee"]).unwrap();
+
+    assert_eq!(fixture.trace(), ["edition ee"]);
+    let saved = std::fs::read_to_string(fixture.worktree.path().join(".berth/options.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["edition"], "ee");
+    let help = fixture.run(&["--help"]).unwrap();
+    assert!(help.contains("  --edition KIND  The edition to run (default: oss) [backend]\n"), "{help}");
+}
+
+#[test]
+fn a_lua_component_with_an_empty_options_list_is_accepted() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"plain.lua\"]\n");
+    fixture.write("plain.lua", "return { name = 'plain', options = {}, start = function() end }\n");
+
+    assert_eq!(fixture.run(&["up"]).unwrap(), "plain: started\n");
 }
 
 #[test]
