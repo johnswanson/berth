@@ -522,3 +522,162 @@ fn down_finds_the_processes_of_the_instance_after_the_instance_directory_changes
     );
     assert_eq!(fixture.argument("stop web")["settings"]["instance_dir"], json!(fixture.root().join("second")));
 }
+
+/// The numbers from `first` to `last`, one on each line.
+fn lines(first: u32, last: u32) -> String {
+    (first..=last).map(|number| format!("{number}\n")).collect()
+}
+
+/// Starts the one component `web`, a real process that runs `script` in a
+/// shell, and waits until the process has exited.
+fn run_to_the_end(fixture: &Fixture, script: &str) -> [Description; 1] {
+    let components = [Description::process("web", common::sh(script))];
+    fixture.run_real(&components, &["up"]);
+    common::wait_for("the component to exit", || {
+        BestEffort.members(&fixture.identity()).unwrap().is_empty()
+    });
+    components
+}
+
+#[test]
+fn logs_prints_the_last_200_lines_of_the_components_log_or_as_many_as_tail_says() {
+    let fixture = Fixture::new();
+    let components = run_to_the_end(&fixture, "seq 1 250");
+
+    assert_eq!(fixture.run_real(&components, &["logs", "web"]), lines(51, 250));
+    assert_eq!(fixture.run_real(&components, &["logs", "web", "--tail", "3"]), lines(248, 250));
+    assert_eq!(fixture.run_real(&components, &["logs", "--tail=300", "web"]), lines(1, 250));
+    assert_eq!(fixture.run_real(&components, &["logs", "web", "--tail", "0"]), "");
+}
+
+#[test]
+fn logs_follow_prints_what_the_log_gains_and_ends_when_the_component_has_no_process() {
+    let fixture = Fixture::new();
+    let script = "echo one; while [ ! -e go ]; do sleep 0.05; done; echo two";
+    let components = [Description::process("web", common::sh(script))];
+    fixture.run_real(&components, &["up"]);
+    let log = fixture.instance_dir().join("logs/web.log");
+    common::wait_for("the first line", || std::fs::read_to_string(&log).is_ok_and(|text| text == "one\n"));
+    assert_eq!(fixture.run_real(&components, &["logs", "web"]), "one\n");
+
+    let go = fixture.root().join("go");
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&go, "").unwrap();
+        });
+        fixture.run_real(&components, &["logs", "web", "--follow", "--tail", "1"])
+    });
+
+    assert_eq!(output, "one\ntwo\n");
+    assert_eq!(BestEffort.members(&fixture.identity()).unwrap(), Vec::new());
+    // A component that has stopped has nothing to follow.
+    assert_eq!(fixture.run_real(&components, &["logs", "web", "--follow"]), "one\ntwo\n");
+}
+
+#[test]
+fn a_logs_hook_replaces_the_log_file_and_gets_the_log_options_in_its_context() {
+    let fixture = Fixture::new();
+    let record = fixture.recorder("logs web");
+    let components = [
+        Description::named("tweak").hook("configure", fixture.configure("tweak")),
+        fixture.fake("web").hook("logs", move |helpers, context| {
+            record(helpers, context)?;
+            helpers.print("from the container\n")?;
+            helpers.print("no line end")?;
+            Ok(Data::Null)
+        }),
+    ];
+    fixture.run(&components, &["up"]);
+    std::fs::create_dir_all(fixture.instance_dir().join("logs")).unwrap();
+    std::fs::write(fixture.instance_dir().join("logs/web.log"), "from the file\n").unwrap();
+    fixture.calls();
+
+    let output = fixture.run(&components, &["logs", "web"]);
+
+    assert_eq!(output, "from the container\nno line end");
+    assert_eq!(fixture.calls(), ["logs web"]);
+    let context = fixture.argument("logs web");
+    assert_eq!(context["logs"], json!({ "tail": 200, "follow": false }));
+    assert_eq!(context["state"], json!({ "started": "web" }));
+    assert_eq!(context["settings"]["configured_by"], "tweak");
+    assert_eq!(context["settings"]["identity"], json!(fixture.identity()));
+
+    fixture.run(&components, &["logs", "web", "--follow", "--tail", "7"]);
+    assert_eq!(fixture.argument("logs web")["logs"], json!({ "tail": 7, "follow": true }));
+
+    let web = &fixture.status_json(&components)["components"]["web"];
+    assert_eq!(web["log"], Data::Null);
+    assert!(fixture.run(&components, &["status"]).contains("\n  log: berth logs web\n"));
+}
+
+#[test]
+fn only_a_logs_hook_can_print() {
+    let fixture = Fixture::new();
+    let components = [Description::named("web").hook("status", |helpers, _| {
+        helpers.print("text")?;
+        Ok(json!({ "state": "running" }))
+    })];
+
+    assert_eq!(
+        fixture.error(&components, &["status"]),
+        "only a logs hook can print: no other hook has output"
+    );
+}
+
+#[test]
+fn a_logs_hook_of_a_lua_component_prints_with_the_print_helper() {
+    let fixture = Fixture::new();
+    fixture.write_config("components = [\"queue.lua\"]\n");
+    std::fs::write(
+        fixture.config_home.path().join("berth/queue.lua"),
+        "return {\n\
+           name = 'queue',\n\
+           start = function() end,\n\
+           logs = function(context)\n\
+             berth.print('the last ' .. context.logs.tail .. ' lines of ' .. context.settings.identity .. '\\n')\n\
+             if context.logs.follow then berth.print('following\\n') end\n\
+           end,\n\
+         }\n",
+    )
+    .unwrap();
+
+    let output = fixture.run(&[], &["logs", "queue", "--tail", "5", "--follow"]);
+
+    assert_eq!(output, format!("the last 5 lines of {}\nfollowing\n", fixture.identity()));
+}
+
+#[test]
+fn logs_names_what_is_wrong_with_its_arguments_or_the_component() {
+    let fixture = Fixture::new();
+    let components =
+        [Description::named("tweak").hook("configure", fixture.configure("tweak")), fixture.fake("web")];
+
+    let log = fixture.instance_dir().join("logs/web.log");
+    for (args, error) in [
+        (vec!["logs"], "logs: name the component whose log to print (see berth --help)".to_string()),
+        (
+            vec!["logs", "wbe"],
+            "logs wbe: no component has that name (the components are: tweak, web)".to_string(),
+        ),
+        (
+            vec!["logs", "tweak"],
+            "logs tweak: the component tweak only configures, so it has no log".to_string(),
+        ),
+        (
+            vec!["logs", "web", "--tail", "few"],
+            "--tail few: the value must be a whole number of lines".to_string(),
+        ),
+        (
+            vec!["logs", "web"],
+            format!(
+                "logs web: the component web has no log: {} does not exist, because the component \
+                 has started no process",
+                log.display()
+            ),
+        ),
+    ] {
+        assert_eq!(fixture.error(&components, &args), error, "{args:?}");
+    }
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+}

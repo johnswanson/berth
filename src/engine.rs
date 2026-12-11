@@ -23,6 +23,8 @@ mod down;
 mod logs;
 mod status;
 
+use logs::{DEFAULT_TAIL, LogOptions};
+
 /// How long `stop` waits between asking a process to exit and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
@@ -85,6 +87,7 @@ enum Subcommand {
     Status,
     Stop,
     Down,
+    Logs,
     Restart,
     Help,
 }
@@ -187,6 +190,11 @@ pub fn run_with_ports(
         Subcommand::Status => instance.status(&components, options.json, invocation.out),
         Subcommand::Stop => instance.stop(&components, invocation.out),
         Subcommand::Down => instance.down(&components, invocation.out),
+        Subcommand::Logs => {
+            let name = options.component.as_deref().expect("parse requires the name");
+            let log = LogOptions { tail: options.tail.unwrap_or(DEFAULT_TAIL), follow: options.follow };
+            instance.logs(&components, name, &log, invocation.out)
+        }
         Subcommand::Restart => {
             let name = options.component.as_deref().expect("parse requires the name");
             instance.restart(&components, name, invocation.out)
@@ -210,8 +218,12 @@ struct Options {
     wait: bool,
     /// The value of `--timeout`, when it was given.
     timeout: Option<Duration>,
-    /// The component that `restart` names.
+    /// The component that `restart` or `logs` names.
     component: Option<String>,
+    /// The value of `--tail`, when `logs` got it.
+    tail: Option<usize>,
+    /// Whether `logs` got `--follow`.
+    follow: bool,
     /// Whether `status` got `--json`.
     json: bool,
 }
@@ -272,6 +284,14 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                 options.timeout = Some(Duration::from_secs(seconds));
             }
             Long("json") if subcommand == Some(Subcommand::Status) => options.json = true,
+            Long("tail") if subcommand == Some(Subcommand::Logs) => {
+                let value = parser.value().map_err(|e| usage_error(e.to_string()))?;
+                let value = value.to_string_lossy();
+                options.tail = Some(value.parse().map_err(|_| {
+                    Error::new(format!("--tail {value}: the value must be a whole number of lines"))
+                })?);
+            }
+            Long("follow") if subcommand == Some(Subcommand::Logs) => options.follow = true,
             Long(name)
                 if subcommand == Some(Subcommand::Up)
                     && specs.iter().any(|spec| spec.name == name) =>
@@ -286,11 +306,15 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
                     Some("status") => Subcommand::Status,
                     Some("stop") => Subcommand::Stop,
                     Some("down") => Subcommand::Down,
+                    Some("logs") => Subcommand::Logs,
                     Some("restart") => Subcommand::Restart,
                     _ => return Err(usage_error(format!("unknown command {word:?}"))),
                 });
             }
-            Value(name) if subcommand == Some(Subcommand::Restart) && options.component.is_none() => {
+            Value(name)
+                if matches!(subcommand, Some(Subcommand::Restart | Subcommand::Logs))
+                    && options.component.is_none() =>
+            {
                 options.component = Some(name.to_string_lossy().into_owned());
             }
             other => return Err(usage_error(other.unexpected().to_string())),
@@ -299,6 +323,9 @@ fn parse(args: &[String], specs: &[&Spec]) -> Result<(Option<PathBuf>, Subcomman
     let subcommand = subcommand.ok_or_else(|| usage_error("no command given".to_string()))?;
     if subcommand == Subcommand::Restart && options.component.is_none() {
         return Err(usage_error("restart: name the component to restart".to_string()));
+    }
+    if subcommand == Subcommand::Logs && options.component.is_none() {
+        return Err(usage_error("logs: name the component whose log to print".to_string()));
     }
     Ok((root, subcommand, options))
 }
@@ -335,6 +362,8 @@ fn print(out: &mut dyn Write, text: &str) -> Result<(), Error> {
 /// What a hook can ask of the engine while the hook runs.
 pub struct Helpers<'a> {
     instance: &'a Instance<'a>,
+    /// Writes a text to the output of the command, for a logs hook.
+    printer: Option<&'a dyn Fn(&str) -> Result<(), Error>>,
 }
 
 impl Helpers<'_> {
@@ -372,6 +401,16 @@ impl Helpers<'_> {
     pub fn stop_processes(&self, component: &str) -> Result<(), Error> {
         let instance = self.instance;
         instance.containment.stop(&instance.identity, Some(component), STOP_GRACE)
+    }
+
+    /// Prints `text`, exactly, as output of `berth logs`, with each secret
+    /// that the run knows redacted. A logs hook prints the component's log
+    /// with it. Fails in every other hook.
+    pub fn print(&self, text: &str) -> Result<(), Error> {
+        let Some(printer) = self.printer else {
+            return Err(Error::new("only a logs hook can print: no other hook has output"));
+        };
+        printer(&self.instance.environment.borrow().redact(text))
     }
 
     /// The number of the port `label` of the component `component`, or
@@ -553,7 +592,7 @@ impl Instance<'_> {
     }
 
     fn call(&self, hook: &Hook, argument: &Data) -> Result<Data, Error> {
-        hook.call(&Helpers { instance: self }, argument)
+        hook.call(&Helpers { instance: self, printer: None }, argument)
     }
 
     /// Whether `component` is on for a run with `options`.

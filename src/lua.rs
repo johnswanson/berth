@@ -28,7 +28,18 @@ const HELPERS: &[(&str, Helper)] = &[
     ("ports_in_use", ports_in_use),
     ("mark_port_unused", mark_port_unused),
     ("has_processes", has_processes),
+    ("print", print),
 ];
+
+/// `berth.print(text)`: prints the text, exactly, as output of `berth logs`.
+/// Only for a logs hook. Returns nothing.
+fn print(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
+    let [Data::String(text)] = arguments else {
+        return Err(Error::new("berth.print takes a text"));
+    };
+    helpers.print(text)?;
+    Ok(Data::Null)
+}
 
 /// `berth.start_process(component, command)`: `command` is a list of the
 /// program and its arguments. Returns the process id.
