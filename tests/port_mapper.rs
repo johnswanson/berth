@@ -632,7 +632,7 @@ fn an_error_that_the_function_of_the_mapper_raises_fails_up_before_it_starts_any
 }
 
 #[test]
-fn the_function_of_the_mapper_cannot_call_a_helper() {
+fn the_function_of_the_mapper_cannot_call_a_helper_that_needs_the_instance() {
     let fixture = Fixture::new();
     fixture.mapper("return { port = function() return berth.port('backend', 'web') end }\n");
 
@@ -640,6 +640,38 @@ fn the_function_of_the_mapper_cannot_call_a_helper() {
 
     assert!(error.ends_with("berth.port can be called only from a hook"), "{error}");
     assert_nothing_happened(&fixture);
+}
+
+#[test]
+fn a_mapper_file_can_call_a_helper_that_needs_no_instance_as_it_loads_and_in_its_function() {
+    let fixture = Fixture::new();
+    let dir = fixture.worktree.path().to_str().unwrap().to_string();
+    let mapper = fixture.mapper(&format!(
+        "local function keep(file, text)\n\
+           local out = assert(io.open({dir:?} .. '/' .. file, 'w'))\n\
+           out:write(text)\n\
+           out:close()\n\
+         end\n\
+         keep('loading', berth.shell_quote(\"it's a\\nfile name\"))\n\
+         return {{ port = function(settings, component, label)\n\
+           keep('asked', berth.shell_quote(\"it's a\\nfile name\"))\n\
+           return 3000\n\
+         end }}\n"
+    ));
+
+    fixture.up(&[fixture.fake("backend", &["web"])], &[]);
+
+    for file in ["loading", "asked"] {
+        let word = std::fs::read_to_string(fixture.worktree.path().join(file)).unwrap();
+        let output =
+            std::process::Command::new("sh").arg("-c").arg(format!("printf %s {word}")).output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "it's a\nfile name", "{file}");
+    }
+    assert_eq!(fixture.port("backend", "web")["source"], Fixture::by_mapper(&mapper));
+
+    fixture.mapper("return { port = function() return berth.shell_quote(7) end }\n");
+    let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+    assert!(error.ends_with("berth.shell_quote takes a text"), "{error}");
 }
 
 /// A mapper that gives the port "web" of the component `web` the number 3000.

@@ -20,7 +20,8 @@ The file returns a table with two fields:
 berth calls `port` during `up`, for each declared port of each component that is on, before the configure hooks
 run. So `settings` are [the settings](components.md#the-settings) as they are before the first configure hook: the
 function reads the worktree's root at `settings.root`, the identity at `settings.identity`, and the options at
-`settings.options`. It cannot call a `berth.*` helper.
+`settings.options`. The file can call the [helpers that work everywhere](components.md#the-helpers), as it loads
+and in the function. It cannot call a helper that works only in a hook.
 
 `berth restart NAME` asks the mapper about the ports of NAME only.
 
