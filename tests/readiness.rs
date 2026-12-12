@@ -1,5 +1,5 @@
 //! Readiness, `--wait`, and `--timeout`, through the engine's entry point,
-//! with fake components and a fake clock. No test here starts a process or
+//! with fake components and a fake clock. No test here starts a real process or
 //! waits in real time.
 
 use std::cell::{Cell, RefCell};
@@ -14,17 +14,26 @@ use serde_json::json;
 /// The calls that the hooks and the containment received, in order.
 type Calls = Rc<RefCell<Vec<String>>>;
 
-/// A containment with no processes, which records each call to `stop`.
-struct NoProcesses {
+/// The components that have a running process, as the fake containment
+/// sees them.
+type Running = Rc<RefCell<Vec<String>>>;
+
+/// A containment that starts no real process. A started command counts as a
+/// running process of its component until a test removes the component from
+/// `running`. Records each call to `stop`.
+struct FakeProcesses {
     calls: Calls,
+    running: Running,
 }
 
-impl Containment for NoProcesses {
+impl Containment for FakeProcesses {
     fn start(&self, start: &Start) -> Result<u32, Error> {
-        panic!("a fake component started the process {:?}", start.command)
+        self.running.borrow_mut().push(start.component.to_string());
+        Ok(1)
     }
     fn members(&self, _identity: &str) -> Result<Vec<Member>, Error> {
-        Ok(Vec::new())
+        let running = self.running.borrow();
+        Ok(running.iter().map(|name| Member { pid: 1, component: Some(name.clone()) }).collect())
     }
     fn stop(&self, _identity: &str, component: Option<&str>, _grace: Duration) -> Result<(), Error> {
         self.calls.borrow_mut().push(format!("kill {}", component.unwrap_or("every process")));
@@ -56,6 +65,7 @@ struct Fixture {
     dir: tempfile::TempDir,
     calls: Calls,
     clock: Rc<FakeClock>,
+    running: Running,
 }
 
 type HookFn = Box<dyn Fn(&Helpers, &Data) -> Result<Data, Error>>;
@@ -66,7 +76,37 @@ impl Fixture {
             dir: tempfile::tempdir().unwrap(),
             calls: Calls::default(),
             clock: Rc::default(),
+            running: Running::default(),
         }
+    }
+
+    /// A component whose start hook records `start NAME` and starts a
+    /// process, and whose ready hook is `ready`.
+    fn with_process(&self, name: &str, ready: HookFn) -> Description {
+        let record = self.recorder(format!("start {name}"));
+        let group = name.to_string();
+        Description::named(name)
+            .hook("start", move |helpers, context| {
+                record(helpers, context)?;
+                helpers.start_process(&group, &["server".to_string()])?;
+                Ok(Data::Null)
+            })
+            .hook("ready", ready)
+    }
+
+    /// Makes the process of the component `name` exit once `seconds` have
+    /// passed on the clock: returns a hook that does so and returns what
+    /// `hook` returns.
+    fn exits_after(&self, name: &str, seconds: u64, hook: HookFn) -> HookFn {
+        let running = self.running.clone();
+        let clock = self.clock.clone();
+        let name = name.to_string();
+        Box::new(move |helpers, context| {
+            if clock.now() >= Duration::from_secs(seconds) {
+                running.borrow_mut().retain(|component| *component != name);
+            }
+            hook(helpers, context)
+        })
     }
 
     /// A hook that records `call` and returns nothing.
@@ -111,7 +151,7 @@ impl Fixture {
             root: Some(self.dir.path()),
             components,
             env: &BTreeMap::new(),
-            containment: &NoProcesses { calls: self.calls.clone() },
+            containment: &FakeProcesses { calls: self.calls.clone(), running: self.running.clone() },
             out: &mut out,
             machine: berth::Machine {
                 clock: Some(self.clock.as_ref()),
@@ -350,7 +390,7 @@ fn run_waits_on_the_clock_of_the_machine() {
         root: Some(fixture.dir.path()),
         components: &components,
         env: &BTreeMap::new(),
-        containment: &NoProcesses { calls: fixture.calls.clone() },
+        containment: &FakeProcesses { calls: fixture.calls.clone(), running: fixture.running.clone() },
         out: &mut Vec::new(),
         machine: berth::Machine::default(),
     })
@@ -358,4 +398,68 @@ fn run_waits_on_the_clock_of_the_machine() {
 
     assert_eq!(asked.get(), 3);
     assert!(began.elapsed() >= Duration::from_millis(100), "{:?}", began.elapsed());
+}
+
+#[test]
+fn up_with_wait_fails_at_once_when_the_process_exited_and_the_ready_hook_returns_false() {
+    let fixture = Fixture::new();
+    let never = fixture.ready_after("web", 100_000);
+    let components = [fixture.with_process("web", fixture.exits_after("web", 2, never))];
+
+    let error = fixture.run(&components, &["up", "--wait"]).unwrap_err().to_string();
+
+    assert_eq!(
+        error,
+        "component web: its process exited before the component was ready: see berth logs web"
+    );
+    assert!((2.0..3.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn the_wait_goes_on_while_the_process_runs_and_the_ready_hook_returns_false() {
+    let fixture = Fixture::new();
+    let components = [fixture.with_process("web", fixture.ready_after("web", 100))];
+
+    fixture.run(&components, &["up", "--wait"]).unwrap();
+
+    assert!((100.0..101.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn a_ready_hook_that_returns_true_after_the_process_exited_is_still_ready() {
+    let fixture = Fixture::new();
+    let built = fixture.ready_after("build", 0);
+    let components = [fixture.with_process("build", fixture.exits_after("build", 0, built))];
+
+    fixture.run(&components, &["up", "--wait"]).unwrap();
+
+    assert_eq!(*fixture.running.borrow(), Vec::<String>::new());
+    assert_eq!(fixture.calls(), ["start build", "ready build"]);
+}
+
+#[test]
+fn a_component_that_started_no_process_in_the_run_waits_without_a_process() {
+    let fixture = Fixture::new();
+    let components = [fixture.fake("db").hook("ready", fixture.ready_after("db", 100))];
+
+    fixture.run(&components, &["up", "--wait"]).unwrap();
+
+    assert_eq!(*fixture.running.borrow(), Vec::<String>::new());
+    assert!((100.0..101.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
+}
+
+#[test]
+fn a_component_that_waits_for_one_whose_process_exited_is_not_started() {
+    let fixture = Fixture::new();
+    let never = fixture.ready_after("db", 100_000);
+    let components = [
+        fixture.with_process("db", fixture.exits_after("db", 2, never)),
+        fixture.fake("web").set("after", json!(["db"])),
+    ];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err().to_string();
+
+    assert!(error.contains("component db") && error.contains("berth logs db"), "{error}");
+    assert!(!fixture.calls().contains(&"start web".to_string()));
+    assert!((2.0..3.0).contains(&fixture.seconds()), "{} seconds", fixture.seconds());
 }

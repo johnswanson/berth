@@ -47,10 +47,9 @@ return {
     return { pid = pid }
   end,
 
+  -- berth itself fails the wait when the server has exited, so the hook
+  -- holds only the check of the server's answer.
   ready = function(context)
-    if not berth.has_processes(NAME) then
-      error("web: the server exited: see berth logs web")
-    end
     return berth.http_status(url()) == 200
   end,
 
