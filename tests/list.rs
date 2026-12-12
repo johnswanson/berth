@@ -289,6 +289,144 @@ fn down_takes_the_instance_of_a_deleted_worktree_off_the_list() {
 }
 
 #[test]
+fn id_names_the_instance_that_list_printed_from_outside_every_worktree() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    let feature = machine.linked_worktree(&app, "feature");
+    machine.run(&app, &["up"]);
+    machine.run(&feature, &["up"]);
+    let listed = machine.run_outside(&["list", "--all"]);
+    let printed = listed.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+
+    let status: Data = serde_json::from_str(&machine.run_outside(&["--id", &printed, "status", "--json"])).unwrap();
+
+    assert_eq!(status["identity"], json!(identity(&feature)));
+    assert_eq!(status["root"], json!(feature));
+    assert_eq!(status["components"]["web"]["state"], json!("running"));
+}
+
+#[test]
+fn id_overrides_the_worktree_of_the_current_directory_for_every_command() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    let feature = machine.linked_worktree(&app, "feature");
+    machine.run(&app, &["up"]);
+    machine.run(&feature, &["up"]);
+    machine.hooks.take();
+    let id = identity(&feature);
+
+    machine.run(&app, &["--id", &id, "restart", "web"]);
+    assert_eq!(machine.hooks.take(), ["stop web", "start web"]);
+    machine.run(&app, &["--id", &id, "stop"]);
+    machine.run(&app, &["--id", &id, "up", "--without", "db"]);
+
+    assert_eq!(
+        lines(&machine.run(&app, &["--id", &id, "list"])),
+        [
+            format!("{} {} running: db, web", identity(&app), app.display()),
+            format!("{id} {} running: web", feature.display()),
+        ]
+    );
+}
+
+#[test]
+fn id_down_removes_the_instance_of_a_deleted_worktree_and_takes_it_off_the_list() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    let feature = machine.linked_worktree(&app, "feature");
+    machine.run(&app, &["up"]);
+    machine.run(&feature, &["up"]);
+    std::fs::remove_dir_all(&feature).unwrap();
+    let id = identity(&feature);
+    let status: Data = serde_json::from_str(&machine.run_outside(&["--id", &id, "status", "--json"])).unwrap();
+    assert_eq!(status["root"], json!(feature));
+
+    machine.run_outside(&["--id", &id, "down"]);
+
+    assert_eq!(
+        machine.run_outside(&["list", "--all"]),
+        format!("{}  {}  running: db, web\n", identity(&app), app.display())
+    );
+    let (_, result) = machine.try_run(None, &["--id", &id, "status"]);
+    assert!(result.unwrap_err().to_string().starts_with("no instance has the identity"));
+}
+
+#[test]
+fn an_identity_without_a_record_and_a_prefix_of_an_identity_fail_and_name_list_all() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    machine.run(&app, &["up"]);
+    let id = identity(&app);
+    let no_instance = |given: &str| {
+        format!(
+            "no instance has the identity \"{given}\": berth list --all lists every instance with its \
+             identity, and --id takes a whole identity"
+        )
+    };
+
+    for given in ["other-00000000", "app", &id[..id.len() - 1], "", "../instances/app"] {
+        for command in ["status", "down", "list"] {
+            let (out, result) = machine.try_run(Some(&app), &["--id", given, command]);
+            assert_eq!(out, "");
+            assert_eq!(result.unwrap_err().to_string(), no_instance(given));
+        }
+    }
+    // The instance of the current worktree was not acted on.
+    assert_eq!(machine.run(&app, &["list"]), format!("{id}  {}  running: db, web\n", app.display()));
+}
+
+#[test]
+fn id_together_with_worktree_fails() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    machine.run(&app, &["up"]);
+    let (id, path) = (identity(&app), app.to_str().unwrap());
+
+    for args in [["--id", &id, "--worktree", path, "status"], ["--worktree", path, "--id", &id, "status"]] {
+        let (out, result) = machine.try_run(None, &args);
+        assert_eq!(out, "");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "--id and --worktree both name an instance: give one of them (see berth --help)"
+        );
+    }
+}
+
+#[test]
+fn id_fails_with_the_reason_without_a_state_home() {
+    let mut machine = Machine::new();
+    let app = machine.repository("app");
+    machine.run(&app, &["up"]);
+    machine.env.remove("XDG_STATE_HOME");
+    machine.env.remove("HOME");
+
+    let (_, result) = machine.try_run(Some(&app), &["--id", &identity(&app), "status"]);
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!(
+            "cannot find the instance \"{}\": berth keeps its record of instances under XDG_STATE_HOME, or \
+             under .local/state in HOME, and the environment gives neither an absolute XDG_STATE_HOME nor a HOME",
+            identity(&app)
+        )
+    );
+}
+
+#[test]
+fn the_usage_text_describes_id_and_help_needs_no_record() {
+    let machine = Machine::new();
+
+    let help = machine.run_outside(&["--id", "none-00000000", "--help"]);
+
+    for line in [
+        "Usage: berth [--worktree PATH | --id IDENTITY] COMMAND [OPTIONS]",
+        "  --id IDENTITY    Act on the instance with the identity IDENTITY, as berth",
+    ] {
+        assert!(help.lines().any(|found| found == line), "{line:?} is missing from:\n{help}");
+    }
+}
+
+#[test]
 fn only_up_writes_the_record() {
     let machine = Machine::new();
     let app = machine.repository("app");

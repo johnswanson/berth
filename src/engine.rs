@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults, root_of};
+use crate::cli::{Options, Subcommand, USAGE, parse, parse_defaults};
 use crate::component::{Component, Data, Description, Hook, RunState, no_such_component};
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
@@ -20,10 +20,10 @@ use crate::options::{OptionSet, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
-use crate::record::Record;
+use crate::record::{self, Record};
 use crate::state::{self, State};
 use crate::worktree::{INSTANCE_DIR, ignore_instance_dir, repository_git_dir};
-use crate::{Error, help, identity_for_root, memory};
+use crate::{Error, cli, help, identity_for_root, memory};
 
 mod containers;
 mod down;
@@ -120,7 +120,22 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // The layers depend on the root, and the parser needs the options that
     // their components add. So the root is resolved here, before the command
     // is known, as for a command that acts on a deleted root.
-    let given_root = root_of(invocation.args).or_else(|| invocation.root.map(Path::to_path_buf));
+    let named = cli::named(invocation.args);
+    // `--id` names a root through the record, and from there the command
+    // acts as with `--worktree` for that root.
+    let given_root = match (named.id, named.worktree) {
+        (Some(_), Some(_)) => Err(Error::new(
+            "--id and --worktree both name an instance: give one of them (see berth --help)",
+        )),
+        (Some(identity), None) => record::of_identity(&identity, invocation.env).map(|record| Some(record.root)),
+        (None, worktree) => Ok(worktree.or_else(|| invocation.root.map(Path::to_path_buf))),
+    };
+    // The failure waits until the command is known, because `--help` needs
+    // no instance.
+    let (given_root, not_named) = match given_root {
+        Ok(given) => (given, None),
+        Err(error) => (None, Some(error)),
+    };
     let root = given_root.as_deref().map(canonical_root);
     let root_of_layers = root.as_ref().and_then(|root| root.as_deref().ok());
     let mut config = Configuration::default();
@@ -143,8 +158,13 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         Ok(parsed) => parsed,
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
-        Err(error) => return Err(checked.err().or(config.error).unwrap_or(error)),
+        Err(error) => return Err(not_named.or(checked.err()).or(config.error).unwrap_or(error)),
     };
+    if let Some(error) = not_named
+        && subcommand != Subcommand::Help
+    {
+        return Err(error);
+    }
     // `list` reads the record and no configuration, so a broken file of a
     // layer does not make it fail.
     if subcommand == Subcommand::List {

@@ -87,7 +87,7 @@ macro_rules! usage_and_options {
 
 usage_and_options! {
 "\
-Usage: berth [--worktree PATH] COMMAND [OPTIONS]
+Usage: berth [--worktree PATH | --id IDENTITY] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
@@ -187,6 +187,10 @@ Commands:
                    the current directory. status, stop, and down also act
                    on the instance of a PATH that was deleted
 ";
+        "id", Takes::Special, "  --id IDENTITY    Act on the instance with the identity IDENTITY, as berth
+                   list prints it, from any directory, also when its
+                   worktree was deleted. Not together with --worktree
+";
         "help", Takes::Special, "  -h, --help       Print this help
 ";
     }
@@ -238,20 +242,36 @@ impl Options {
     }
 }
 
-/// The value of the leading `--worktree` of the command line `args`, when it has
-/// one. Reads only as far as the command, so it needs to know no option that
-/// a component adds.
-pub(crate) fn root_of(args: &[String]) -> Option<PathBuf> {
+/// What the options before the command say about which instance the command
+/// acts on.
+#[derive(Default)]
+pub(crate) struct Named {
+    /// The value of `--worktree`.
+    pub worktree: Option<PathBuf>,
+    /// The value of `--id`.
+    pub id: Option<String>,
+}
+
+/// The values of the `--worktree` and the `--id` that the command line `args`
+/// has before its command. Reads only as far as the command, so it needs to
+/// know no option that a component adds.
+pub(crate) fn named(args: &[String]) -> Named {
     let mut parser = lexopt::Parser::from_args(args);
-    let mut root = None;
-    while let Ok(Some(lexopt::Arg::Long("worktree"))) = parser.next() {
-        root = Some(PathBuf::from(parser.value().ok()?));
+    let mut named = Named::default();
+    while let Ok(Some(lexopt::Arg::Long(option @ ("worktree" | "id")))) = parser.next() {
+        let is_id = option == "id";
+        let Ok(value) = parser.value() else { break };
+        if is_id {
+            named.id = Some(value.to_string_lossy().into_owned());
+        } else {
+            named.worktree = Some(PathBuf::from(value));
+        }
     }
-    root
+    named
 }
 
 /// Reads the command line `args`: the command and its options. A leading
-/// `--worktree` is read past: [`root_of`] gives its value. `specs` are the options that components and the
+/// `--worktree` or `--id` is read past: [`named`] gives its value. `specs` are the options that components and the
 /// port mapper add to `up`.
 pub(crate) fn parse(
     args: &[String],
@@ -265,7 +285,7 @@ pub(crate) fn parse(
     let mut options = Options::default();
     while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
         match arg {
-            Long("worktree") if subcommand.is_none() => {
+            Long("worktree" | "id") if subcommand.is_none() => {
                 parser.value().map_err(|e| usage_error(e.to_string()))?;
             }
             Short('h') | Long("help") => return Ok((Subcommand::Help, options)),

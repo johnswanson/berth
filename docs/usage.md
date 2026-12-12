@@ -1,8 +1,9 @@
 # Using berth
 
 An instance belongs to one git worktree: the nearest directory, from the current one upward, that has a `.git`
-entry. Every command acts on the instance of that worktree. `--worktree PATH`, given before the command, names
-another worktree.
+entry. Every command acts on the instance of that worktree. Two options, given before the command, name another
+instance: `--worktree PATH` names the worktree at PATH, and `--id IDENTITY` names the instance with the identity
+IDENTITY, as [`berth list`](#list) prints it.
 
 berth takes the components and the defaults of a worktree from config files in three places: the repository, your
 user directory, and your projects. [Configuring berth](configuration.md) describes them.
@@ -122,8 +123,18 @@ directory, so the next `up` uses the same options, ports, and container data.
 `down` does what `stop` does, tells each component to remove what it keeps between runs (a container component
 removes its container and the container's data), removes the memory limit, and deletes the instance directory.
 
-`status`, `stop`, and `down` also work with `--worktree PATH` for a worktree whose directory was deleted while its
-instance ran.
+`status`, `stop`, and `down` also work for a worktree whose directory was deleted, so that its instance can still
+be stopped and removed. `berth list` shows such an instance with its identity, and `--id` names it:
+
+```console
+$ berth list
+app-5156402c      ~/work/app      running: db, web
+app-old-9f8e7d6c  ~/work/app-old  running: db (the worktree is deleted)
+$ berth --id app-old-9f8e7d6c down
+removed app-old-9f8e7d6c: deleted /home/you/work/app-old/.berth
+```
+
+`--worktree PATH` with the path of the deleted directory does the same.
 
 [What stop and down guarantee](#what-stop-and-down-guarantee) says which processes they find.
 
@@ -147,6 +158,17 @@ instance whose directory was deleted by hand. The lines are in the order of the 
 
 `berth list --all` lists the instances of every repository. Plain `berth list` fails outside a worktree, and
 `berth list --all` works in any directory.
+
+`berth --id IDENTITY COMMAND` runs any command on a listed instance, from any directory:
+
+```console
+$ berth --id app-fix-0c1d2e3f status
+$ berth --id app-old-9f8e7d6c down
+```
+
+`--id` takes the whole identity as `list` prints it, and not a part of it. It finds the instance in the record that
+`list` reads, so an identity that is not listed is an error, and so is `--id` together with `--worktree`. Before
+the first `up` of a worktree, name the worktree with `--worktree PATH`.
 
 `list` runs no hook of a component. It counts an instance as running when the instance has a process, or when the
 instance saved the state of a component that was started and not stopped. So `list` can say `running` of a

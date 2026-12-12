@@ -34,6 +34,10 @@ fn dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     Some(state_home.join("berth").join("instances"))
 }
 
+/// Why the record has no place, for an error.
+const NO_STATE_HOME: &str = "under XDG_STATE_HOME, or under .local/state in HOME, and the environment gives \
+                             neither an absolute XDG_STATE_HOME nor a HOME";
+
 /// The file of the instance `identity` in the directory `dir` of the record.
 fn file_of(dir: &Path, identity: &str) -> PathBuf {
     dir.join(format!("{identity}.json"))
@@ -77,10 +81,7 @@ pub(crate) fn remove(identity: &str, env: &BTreeMap<String, String>) -> Result<(
 /// read.
 pub(crate) fn all(env: &BTreeMap<String, String>) -> Result<Vec<Record>, Error> {
     let Some(dir) = dir(env) else {
-        return Err(Error::new(
-            "cannot list the instances: berth keeps its record of them under XDG_STATE_HOME, or under \
-             .local/state in HOME, and the environment gives neither an absolute XDG_STATE_HOME nor a HOME",
-        ));
+        return Err(Error::new(format!("cannot list the instances: berth keeps its record of them {NO_STATE_HOME}")));
     };
     let cannot_read = |e: std::io::Error| Error::new(format!("cannot read {}: {e}", dir.display()));
     let entries = match std::fs::read_dir(&dir) {
@@ -97,15 +98,40 @@ pub(crate) fn all(env: &BTreeMap<String, String>) -> Result<Vec<Record>, Error> 
         }
         let Some(identity) = file.file_stem().and_then(|stem| stem.to_str()) else { continue };
         // A `down` can remove the file after the directory listed it.
-        let Some(data) = state::load(&file)? else { continue };
-        let path = |field: &str| data.get(field).and_then(Data::as_str).map(PathBuf::from);
-        let (Some(root), Some(instance_dir)) = (path("root"), path("instance_dir")) else {
-            return Err(Error::new(format!(
-                "{} does not hold the record of an instance: correct the file or delete it",
-                file.display()
-            )));
-        };
-        records.push(Record { identity: identity.to_string(), root, instance_dir, git_dir: path("git_dir") });
+        records.extend(read(&file, identity)?);
     }
     Ok(records)
+}
+
+/// The record that the file `file` holds about the instance `identity`, or
+/// `None` when the file does not exist. Fails when the file does not hold a
+/// record.
+fn read(file: &Path, identity: &str) -> Result<Option<Record>, Error> {
+    let Some(data) = state::load(file)? else { return Ok(None) };
+    let path = |field: &str| data.get(field).and_then(Data::as_str).map(PathBuf::from);
+    let (Some(root), Some(instance_dir)) = (path("root"), path("instance_dir")) else {
+        return Err(Error::new(format!(
+            "{} does not hold the record of an instance: correct the file or delete it",
+            file.display()
+        )));
+    };
+    Ok(Some(Record { identity: identity.to_string(), root, instance_dir, git_dir: path("git_dir") }))
+}
+
+/// The record of the instance whose whole identity is `identity`, in the
+/// record of the environment `env`. Fails when the record holds no such
+/// instance, and when `env` does not say where the record is.
+pub(crate) fn of_identity(identity: &str, env: &BTreeMap<String, String>) -> Result<Record, Error> {
+    let Some(dir) = dir(env) else {
+        return Err(Error::new(format!("cannot find the instance \"{identity}\": berth keeps its record of instances {NO_STATE_HOME}")));
+    };
+    // An identity is one file name, so a path names no instance.
+    let is_a_name = !identity.is_empty() && !identity.contains(std::path::is_separator);
+    let record = if is_a_name { read(&file_of(&dir, identity), identity)? } else { None };
+    record.ok_or_else(|| {
+        Error::new(format!(
+            "no instance has the identity \"{identity}\": berth list --all lists every instance with \
+             its identity, and --id takes a whole identity"
+        ))
+    })
 }
