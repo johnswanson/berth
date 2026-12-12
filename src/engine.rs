@@ -39,6 +39,10 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a component may take to become ready, unless `--timeout` says.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The field of the settings that holds the values of the tables `values`
+/// of the config files, by key.
+const VALUES: &str = "values";
+
 /// One run of berth.
 pub struct Invocation<'a> {
     /// The command-line arguments, without the program's name.
@@ -248,6 +252,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         containers,
         container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
         config_layers: &config.layers,
+        values: Data::Object(std::mem::take(&mut config.values)),
     };
     let result = match subcommand {
         Subcommand::Up => instance.up(&components, &options, invocation.out),
@@ -404,6 +409,19 @@ impl Helpers<'_> {
             ));
         }
         self.instance.ports.borrow().is_on(component)
+    }
+
+    /// The value of the key `key` in the values of `settings`. Fails when the
+    /// values have no such key, with a message that says where to set it.
+    pub fn required_value(&self, settings: &Data, key: &str) -> Result<Data, Error> {
+        let value = settings.get(VALUES).and_then(|values| values.get(key));
+        value.filter(|value| !value.is_null()).cloned().ok_or_else(|| {
+            let file = match layers::global_config_file(self.instance.env) {
+                Some(file) => format!("the global config file, {}", layers::tilde_path(&file, self.instance.env)),
+                None => "a config file".to_string(),
+            };
+            Error::new(format!("the value {key:?} is not set: set it in the table [values] of {file}"))
+        })
     }
 
     /// `settings` with the port `label` of the component `component` marked
@@ -591,6 +609,8 @@ struct Instance<'a> {
     /// The configuration layers that apply, from the least to the most
     /// personal.
     config_layers: &'a [LayerId],
+    /// The values of the tables `values` of the config files, by key.
+    values: Data,
 }
 
 impl Instance<'_> {
@@ -789,6 +809,7 @@ impl Instance<'_> {
         settings[ENV] = json!({});
         settings[SECRET_ENV] = json!({});
         settings[ENV_REMOVE] = json!({ "names": [], "prefixes": [] });
+        settings[VALUES] = self.values.clone();
         settings
     }
 

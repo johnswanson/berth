@@ -342,7 +342,7 @@ fn a_field_of_a_project_other_than_the_config_fields_remotes_and_paths_is_an_err
         fixture.error(&["up"]),
         format!(
             "{}: unknown field \"urls\" (the fields are: components, container_program, \
-             default_options, instance_dir, paths, port_mapper, remotes)",
+             default_options, instance_dir, paths, port_mapper, remotes, values)",
             config.display()
         )
     );
@@ -369,7 +369,7 @@ fn a_project_accepts_every_config_field_and_the_users_config_file_takes_no_match
         fixture.error(&["up"]),
         format!(
             "{}: unknown field \"paths\" (the fields are: components, container_program, \
-             default_options, instance_dir, port_mapper)",
+             default_options, instance_dir, port_mapper, values)",
             config.display()
         )
     );
@@ -923,7 +923,7 @@ fn a_project_that_matches_and_has_a_fault_in_another_field_follows_the_rules_for
     fixture.in_project("app", "web.lua", &process("web", ""));
     let error = format!(
         "{}: unknown field \"urls\" (the fields are: components, container_program, \
-         default_options, instance_dir, paths, port_mapper, remotes)",
+         default_options, instance_dir, paths, port_mapper, remotes, values)",
         config.display()
     );
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::component::Component;
 use crate::files;
-use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, in_file};
+use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, Values, in_file};
 use crate::mapper::UserMapper;
 use crate::options::Spec;
 use crate::projects::{self, Applies, Project};
@@ -46,6 +46,9 @@ pub(crate) struct Configuration {
     pub mapper: Option<UserMapper>,
     /// The container program, when a layer names one.
     pub container_program: Option<String>,
+    /// The values of the tables `values` of the layers, by key. The value of
+    /// a key is that of the most personal layer that has the key.
+    pub values: Values,
     /// The first failure, when a file of a layer is broken. Its message
     /// names the file.
     pub error: Option<Error>,
@@ -95,6 +98,13 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
         _ => home(env)?.join(".config"),
     };
     Some(config_home.join("berth"))
+}
+
+/// The global config file, which is the config file of the user directory,
+/// for the environment `env`. `None` when `env` does not say where the user
+/// directory is.
+pub(crate) fn global_config_file(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    Some(user_dir(env)?.join(USER_FILE))
 }
 
 /// The directory of the projects of the user directory, for the environment
@@ -196,8 +206,8 @@ pub(crate) fn load(
     built_in: Vec<Component>,
 ) -> Configuration {
     let (selected, projects) = select(root, env);
-    let layers = selected.into_iter().map(Unloaded::load).collect();
-    Configuration { projects, ..combine(built_in, layers) }
+    let layers = selected.into_iter().map(|unloaded| unloaded.load(root)).collect();
+    Configuration { projects, ..combine(built_in, layers, root) }
 }
 
 /// What defines each component of `built_in` and of each file of `layers`
@@ -255,12 +265,14 @@ fn option_clash(
 }
 
 /// Combines `layers`, which are in order from the least to the most
-/// personal, over `built_in`, the components of berth itself.
+/// personal, over `built_in`, the components of berth itself. The port
+/// mapper file is loaded for the worktree at `root`.
 ///
 /// The components of every layer are in effect together. A component
 /// replaces each component of the same name of a less personal layer, and
 /// each of `built_in`. The instance directory, the port mapper, and the
 /// container program each come from the most personal layer that gives one.
+/// So does the value of each key of the tables `values`.
 ///
 /// A component file is broken when a component of it that is in effect adds
 /// an option that a component in effect of a more personal layer, or of
@@ -269,7 +281,7 @@ fn option_clash(
 ///
 /// A file with an `after`, a `before`, or an `on_with` field that names no
 /// component in effect is an error too, and its components stay in effect.
-fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration {
+fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Path>) -> Configuration {
     let mut configuration = Configuration::default();
     let error = &mut configuration.error;
     // The files that are broken, each by the indexes of its layer and of the
@@ -330,6 +342,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
         configuration.instance_dir = layer.instance_dir.or(configuration.instance_dir);
         configuration.container_program = layer.container_program.or(configuration.container_program);
         mapper_file = layer.port_mapper.or(mapper_file);
+        configuration.values.extend(layer.values);
     }
 
     // The file stays: the name can be that of a component of a broken file,
@@ -345,7 +358,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
         error.get_or_insert(in_file(file, failure));
     }
     if let Some(file) = mapper_file {
-        let mapper = UserMapper::load(&file).and_then(|mapper| {
+        let mapper = UserMapper::load(&file, root).and_then(|mapper| {
             mapper.check_options(in_effect.iter().copied())?;
             Ok(mapper)
         });

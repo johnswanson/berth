@@ -280,6 +280,7 @@ components set for the instance's processes, as lines that a shell sources.
 
 ```console
 $ cat .berth/env
+export API_HOST='staging.example.com'
 export APP_ENV='development'
 export APP_URL='http://127.0.0.1:20300'
 $ . .berth/env
@@ -296,6 +297,7 @@ The built-in component `mise` is off unless `berth up --with mise` turns it on. 
 ```toml
 # >>> berth: the environment of this worktree's instance. berth rewrites and removes this block. >>>
 [env]
+API_HOST = "staging.example.com"
 APP_ENV = "development"
 APP_URL = "http://127.0.0.1:20300"
 # <<< berth <<<

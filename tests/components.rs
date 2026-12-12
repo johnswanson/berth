@@ -286,6 +286,7 @@ fn configure_hooks_run_in_order_before_any_start_and_each_returns_the_settings_c
     settings["secret_env"] = json!({});
     settings["env_remove"] = json!({"names": [], "prefixes": []});
     settings["containment"] = json!({"implementation": "best-effort"});
+    settings["values"] = json!({});
     assert_eq!(fixture.argument("configure tweak"), settings);
     settings["trail"] = json!(["tweak"]);
     assert_eq!(fixture.argument("configure web"), settings);
@@ -533,6 +534,7 @@ fn up_asks_the_status_hook_whether_a_component_is_running() {
     settings["secret_env"] = json!({});
     settings["env_remove"] = json!({"names": [], "prefixes": []});
     settings["containment"] = json!({"implementation": "best-effort"});
+    settings["values"] = json!({});
     settings["trail"] = json!(["web"]);
     assert_eq!(fixture.argument("status web"), json!({"settings": settings, "state": null}));
 }
