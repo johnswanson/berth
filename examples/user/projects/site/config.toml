@@ -6,4 +6,4 @@
 # the path, so the second pattern matches ~/work/site-redesign.
 paths = ["~/work/site", "~/work/site-*"]
 
-components = ["preview.lua"]
+components = ["preview.lua", "database.lua"]

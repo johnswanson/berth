@@ -274,6 +274,7 @@ hook`.
 |---|---|
 | `berth.process_component(name, command)` | A component that is the one process `command`. |
 | `berth.container_component(definition)` | A component that is one container. |
+| `berth.container_component({ name, port_labels, definition })` | A component that is one container, whose [definition a function computes](#a-definition-computed-from-the-settings) from the settings. |
 
 | In a hook | What it does |
 |---|---|
@@ -365,11 +366,59 @@ How a container component behaves:
   while it runs, and so is a container that a berth without this rule created, until its definition has `ready`.
 - **`berth logs NAME`** prints the container's own output.
 
-A component that needs a definition computed from the settings writes its own hooks, and calls
-`berth.container_check(definition, settings)` in its configure hook and `berth.container_start`, `container_stop`,
-`container_status`, `container_ready`, and `container_logs`, each with `(definition, context)`, in the hook of the
-same name. `container_stop`, `container_status`, and `container_logs` read only the definition's `name`.
-`container_ready` reads only its `name` and its `ready`, so `{ name = "app-db" }` is enough for all four.
+### A definition computed from the settings
+
+A container whose image, version, or environment depends on the settings has no definition while its file loads.
+For it, `berth.container_component` takes a second form: a table with `name`, `port_labels`, and `definition`, a
+function that takes the settings and returns the rest of the definition.
+[`database.lua`](../examples/user/projects/site/database.lua) runs PostgreSQL or MySQL, as its option says:
+
+```lua
+local database = berth.container_component({
+  name = NAME,
+  port_labels = { "db" },
+  definition = function(settings)
+    return ENGINES[settings.options["site-db"]]
+  end,
+})
+```
+
+| Field of the second form | Meaning |
+|---|---|
+| `name` | Required. The component's name. |
+| `port_labels` | A list of the labels of the container's ports. They are the component's `ports`, which berth needs before any settings exist. Without it, the container has no port. |
+| `definition` | Required. A function that takes the settings and returns a table with the other fields of the definition: `image`, `version`, and the rest. |
+
+What the function returns must not hold `name`, and its `ports` must have exactly the labels of `port_labels`.
+Otherwise the hook that called the function fails with an error that names the component.
+
+berth builds the same hooks as for a whole definition, and they behave as the list above says:
+
+- **`configure` and `start`** call the function, with the settings of the run.
+- **`stop`, `status`, and `logs`** use the name alone and never call the function, so they work when the instance
+  has [no saved settings](#the-context).
+- **`ready`** calls the function and uses the `ready` field of its result. When the function fails, as it can
+  without saved settings, or returns a wrong definition, `ready` uses the check that the container was created
+  with.
+
+In both forms `berth.container_component` returns the component as a table, so the file can set more fields, such as `options` or
+`on_by_default`, and wrap a hook before it returns the table. `database.lua` wraps the configure hook to set a
+variable from the number of the port:
+
+```lua
+local configure = database.configure
+database.configure = function(settings)
+  settings = configure(settings)
+  settings.env.SITE_DB_PORT = tostring(berth.port(NAME, "db"))
+  return settings
+end
+```
+
+A file can also write every hook by hand: call `berth.container_check(definition, settings)` in the configure hook,
+and `berth.container_start`, `container_stop`, `container_status`, `container_ready`, and `container_logs`, each
+with `(definition, context)`, in the hook of the same name. `container_stop`, `container_status`, and
+`container_logs` read only the definition's `name`. `container_ready` reads only its `name` and its `ready`, so
+`{ name = "app-db" }` is enough for all four.
 
 ## Errors and broken files
 

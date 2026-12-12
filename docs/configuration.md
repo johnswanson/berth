@@ -58,6 +58,7 @@ examples/user/                       a user directory: copy it to ~/.config/bert
   projects/app/ticker.lua
   projects/site/config.toml          a project that matches by path
   projects/site/preview.lua
+  projects/site/database.lua
 ```
 
 The console examples of the guide come from this setup: `examples/user` copied to `~/.config/berth`, and
@@ -121,7 +122,7 @@ The example project `site`, in `projects/site/config.toml`, is the whole setup o
 
 ```toml
 paths = ["~/work/site", "~/work/site-*"]
-components = ["preview.lua"]
+components = ["preview.lua", "database.lua"]
 ```
 
 ## How the layers combine

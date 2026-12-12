@@ -91,10 +91,126 @@ return process_component
 /// `status`, `ready`, and `logs`. The file can change the table before it
 /// returns it. Each hook calls the `berth.container_*` function of its name
 /// with the definition, so a file can also write its own hooks around those
-/// functions, with a definition that it computes from the settings.
+/// functions.
+///
+/// In its second form, the argument is a table with `definition`, a function
+/// that takes the settings and returns a definition without `name`; `name`,
+/// text, the name of the component; and `port_labels`, a list of the labels
+/// of the definition's ports, which is empty when absent. The description is
+/// the same, with these differences: `configure` and `start` call the
+/// function with the settings and fail, with an error that names the
+/// component, when the result holds `name` or when its `ports` have other
+/// labels than `port_labels`; `stop`, `status`, and `logs` pass a definition
+/// that holds only the name; and `ready` passes that definition too when the
+/// function or the check of its result fails.
 const CONTAINER_COMPONENT: &str = r#"
 local check = ...
+local function noun(value)
+  if value == nil then
+    return "nothing"
+  elseif type(value) == "string" then
+    return "text"
+  end
+  return "a " .. type(value)
+end
+-- The labels of the list `labels`, each in quotes, with commas between them.
+local function quoted(labels)
+  local texts = {}
+  for index, label in ipairs(labels) do
+    texts[index] = '"' .. label .. '"'
+  end
+  return table.concat(texts, ", ")
+end
+local function computed_component(form)
+  local usage = "berth.container_component takes a container definition, or a table with "
+    .. '"name", the name of the component, "port_labels", a list of the labels of the '
+    .. 'container\'s ports, and "definition", a function that takes the settings and returns '
+    .. "the rest of the container definition"
+  local name = form.name
+  local port_labels = form.port_labels or {}
+  if type(name) ~= "string" or name == "" or type(port_labels) ~= "table"
+    or type(form.definition) ~= "function" then
+    error(usage)
+  end
+  for field in pairs(form) do
+    if field ~= "name" and field ~= "port_labels" and field ~= "definition" then
+      error(usage)
+    end
+  end
+  local listed = {}
+  for key, label in pairs(port_labels) do
+    if type(key) ~= "number" or type(label) ~= "string" then
+      error(usage)
+    end
+    listed[#listed + 1] = label
+  end
+  table.sort(listed)
+  local returned = 'component ' .. name .. ': the function "definition" of berth.container_component '
+  -- The whole definition of a run with `settings`. Fails when the function
+  -- returns a name, or ports with other labels than `port_labels`.
+  local function definition(settings)
+    local rest = form.definition(settings)
+    if type(rest) ~= "table" then
+      error(returned .. "must return a table, the container definition without its name, and "
+        .. "it returned " .. noun(rest))
+    end
+    if rest.name ~= nil then
+      error(returned .. 'returned a definition with the field "name", and the container has '
+        .. "the name of its component")
+    end
+    local labels = {}
+    for label in pairs(type(rest.ports) == "table" and rest.ports or {}) do
+      labels[#labels + 1] = tostring(label)
+    end
+    table.sort(labels)
+    if table.concat(labels, "\n") ~= table.concat(listed, "\n") then
+      local ports = "no port"
+      if #labels > 0 then
+        ports = (#labels == 1 and "the port " or "the ports ") .. quoted(labels)
+      end
+      error(returned .. "returned a definition with " .. ports .. ', and "port_labels" lists '
+        .. (#listed == 0 and "nothing" or quoted(listed)) .. ": the two must have the same labels")
+    end
+    local made = { name = name }
+    for field, value in pairs(rest) do
+      made[field] = value
+    end
+    return made
+  end
+  return {
+    name = name,
+    on_by_default = false,
+    ports = port_labels,
+    configure = function(settings)
+      berth.container_check(definition(settings), settings)
+      return settings
+    end,
+    restart_value = function(settings)
+      return { container = name }
+    end,
+    start = function(context)
+      return berth.container_start(definition(context.settings), context)
+    end,
+    stop = function(context)
+      berth.container_stop({ name = name }, context)
+    end,
+    status = function(context)
+      return berth.container_status({ name = name }, context)
+    end,
+    ready = function(context)
+      -- The function fails when the instance has no saved settings.
+      local made, computed = pcall(definition, context.settings)
+      return berth.container_ready(made and computed or { name = name }, context)
+    end,
+    logs = function(context)
+      berth.container_logs({ name = name }, context)
+    end,
+  }
+end
 function berth.container_component(definition)
+  if type(definition) == "table" and definition.definition ~= nil then
+    return computed_component(definition)
+  end
   check(definition)
   local labels = {}
   for label in pairs(definition.ports or {}) do
