@@ -247,7 +247,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         clock,
         port_is_free,
         mapper: mapper.as_ref(),
-        ports: RefCell::default(),
+        view: RefCell::default(),
         selecting: Cell::new(false),
         containers,
         container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
@@ -380,7 +380,7 @@ impl Helpers<'_> {
     /// valid names or labels. For a component that is off, and in every other
     /// command, returns the number that the instance saved, or `None`.
     pub fn port(&self, component: &str, label: &str) -> Result<Option<u16>, Error> {
-        self.instance.ports.borrow().port(component, label)
+        self.instance.view.borrow().port(component, label)
     }
 
     /// The ports that the component `component` uses in this run, by label:
@@ -390,7 +390,7 @@ impl Helpers<'_> {
     /// During `up` and `restart`, fails when no component has the name. In every other
     /// command, returns the ports that the component used in the last `up`.
     pub fn ports_in_use(&self, component: &str) -> Result<BTreeMap<String, u16>, Error> {
-        self.instance.ports.borrow().in_use(component)
+        self.instance.view.borrow().in_use(component)
     }
 
     /// Whether the component `component` is on.
@@ -408,7 +408,7 @@ impl Helpers<'_> {
                  not settled that yet: to be on with another component, use the field \"on_with\"",
             ));
         }
-        self.instance.ports.borrow().is_on(component)
+        self.instance.view.borrow().is_selected(component)
     }
 
     /// `settings` with the port `label` of the component `component` marked
@@ -585,7 +585,7 @@ struct Instance<'a> {
     mapper: Option<&'a UserMapper>,
     /// What the lookups of the hooks read: the ports, and which components
     /// are on.
-    ports: RefCell<View>,
+    view: RefCell<View>,
     /// Whether the command is settling which components are on, and so is
     /// calling the `on` hooks.
     selecting: Cell<bool>,
@@ -614,12 +614,12 @@ impl Instance<'_> {
     /// Makes the lookups of the hooks read the ports and the selection that
     /// the instance saved. A file that cannot be read holds no ports and no
     /// selection here, so that a command that needs neither still works.
-    fn read_saved_ports(&self) {
+    fn load_saved_view(&self) {
         let saved = Ports::load(&self.ports_file()).unwrap_or_default();
         let selection = state::load(&self.selection_file()).ok().flatten().unwrap_or_default();
         let on = selection[ON].as_array().into_iter().flatten();
         let on = on.filter_map(Data::as_str).map(str::to_string).collect();
-        *self.ports.borrow_mut() = View::saved(saved, on);
+        *self.view.borrow_mut() = View::saved(saved, on);
     }
 
     /// Gives every declared port of `ordered`, the components that are on, a
@@ -645,7 +645,7 @@ impl Instance<'_> {
         let user = user.as_ref().map(|user| user as &dyn Mapper);
         let ports = ports::assign(&declared, &saved, user, &default, settings)?;
         let names: Vec<&str> = components.iter().map(|component| component.name.as_str()).collect();
-        *self.ports.borrow_mut() = View::of_run(ports, &names, &declared);
+        *self.view.borrow_mut() = View::of_run(ports, &names, &declared);
         Ok(saved)
     }
 
@@ -660,7 +660,7 @@ impl Instance<'_> {
         };
         let starting = names(|action| matches!(action, Action::Start));
         let restarting = names(|action| matches!(action, Action::Restart));
-        self.ports.borrow().check_free(&starting, &restarting, saved, self.port_is_free)
+        self.view.borrow().check_free(&starting, &restarting, saved, self.port_is_free)
     }
 
     fn options_file(&self) -> PathBuf {
@@ -704,9 +704,10 @@ impl Instance<'_> {
         hook.call(&Helpers { instance: self, output: HookOutput::None }, argument)
     }
 
-    /// Whether `component`, which has no `on_with` field, is on for a run
-    /// with `options`.
-    fn is_on(&self, component: &Component, options: &OptionSet) -> Result<bool, Error> {
+    /// Whether `component`, which has no `on_with` field, is on by itself
+    /// for a run with `options`: by `--without`, by its `on` hook, or by
+    /// `--with` and `on_by_default`.
+    fn is_on_by_itself(&self, component: &Component, options: &OptionSet) -> Result<bool, Error> {
         if options.without.contains(&component.name) {
             return Ok(false);
         }
@@ -825,7 +826,7 @@ impl Instance<'_> {
             let Some(configure) = &component.configure else { continue };
             let before = settings;
             settings = self.call(configure, &before)?;
-            self.ports.borrow_mut().take_marks(&component.name, &before, &settings)?;
+            self.view.borrow_mut().take_marks(&component.name, &before, &settings)?;
             if !settings.is_object() {
                 return Err(Error::new(format!(
                     "component {}: the configure hook must return the settings, and it returned \
@@ -925,7 +926,7 @@ impl Instance<'_> {
             return Ok(*on);
         }
         let on = match &component.on_with {
-            None => self.is_on(component, options)?,
+            None => self.is_on_by_itself(component, options)?,
             Some(named) => {
                 followed.push(name);
                 if let Some(start) = followed.iter().position(|earlier| earlier == named) {
@@ -984,7 +985,7 @@ impl Instance<'_> {
             let action = if !is_running(component)? {
                 Action::Start
             } else if state.restart_value(&component.name) == Some(&restart_value)
-                && !self.ports.borrow().moved(saved_ports, &component.name)
+                && !self.view.borrow().moved(saved_ports, &component.name)
             {
                 Action::Leave
             } else {
@@ -1022,8 +1023,8 @@ impl Instance<'_> {
         ignore_instance_dir(&self.root, &self.relative_dir, self.env)?;
         self.save(&self.options_file(), &options.to_data())?;
         self.save(&self.settings_file(), settings)?;
-        self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
-        self.save(&self.selection_file(), &json!({ ON: self.ports.borrow().on() }))?;
+        self.save(&self.ports_file(), &self.view.borrow().ports().to_data())?;
+        self.save(&self.selection_file(), &json!({ ON: self.view.borrow().selected() }))?;
         self.write_environment_file()
     }
 
@@ -1043,7 +1044,7 @@ impl Instance<'_> {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         options.check_names(components)?;
-        self.read_saved_ports();
+        self.load_saved_view();
         let last = OptionSet::load(&self.options_file())?;
         let mut saved = last.under(&options.saved);
         // A default limit comes back unless the saved options say `none`.
@@ -1207,17 +1208,17 @@ impl Instance<'_> {
                  restart"
             )));
         }
-        self.read_saved_ports();
+        self.load_saved_view();
         let saved = OptionSet::load(&self.options_file())?;
         let selection = self.select(components, &saved)?;
-        let is_on = |name: &str| selection.on.iter().any(|on| on.name == name);
-        if let Some(other) = component.on_with.as_deref().filter(|other| !is_on(other)) {
+        let selected = |name: &str| selection.on.iter().any(|on| on.name == name);
+        if let Some(other) = component.on_with.as_deref().filter(|other| !selected(other)) {
             return Err(Error::new(format!(
                 "restart {name}: the component {name} is off: its \"on_with\" field names {other}, and \
                  the component {other} is off"
             )));
         }
-        if !is_on(name) {
+        if !selected(name) {
             let by_predicate =
                 component.on.is_some() && !selection.options.without.iter().any(|n| n == name);
             return Err(Error::new(match (by_predicate, &component.off_message) {
@@ -1233,7 +1234,7 @@ impl Instance<'_> {
             }));
         }
         let mut run = self.prepare(components, selection, Some(name))?;
-        self.ports.borrow().check_free(&[], &[name], &run.saved_ports, self.port_is_free)?;
+        self.view.borrow().check_free(&[], &[name], &run.saved_ports, self.port_is_free)?;
         let prior = self.saved_settings()?.unwrap_or_else(|| run.settings.clone());
         let restart_value = self.restart_value(component, &run.settings)?;
 

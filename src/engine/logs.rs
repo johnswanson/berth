@@ -57,7 +57,7 @@ impl Instance<'_> {
             }
             return self.print_log_file(name, options, out);
         };
-        self.read_saved_ports();
+        self.load_saved_view();
         let mut context = State::load(&self.state_file())?.context(name, &self.saved_or_bare_settings()?);
         context["logs"] = json!({ "tail": options.tail, "follow": options.follow });
         let out = RefCell::new(out);

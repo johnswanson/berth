@@ -369,7 +369,7 @@ impl View {
     /// Whether the component `component` is on in this run, which fails
     /// when no component has the name. Without a run: whether the component
     /// was on in the last `up` or `restart`.
-    pub fn is_on(&self, component: &str) -> Result<bool, Error> {
+    pub fn is_selected(&self, component: &str) -> Result<bool, Error> {
         match &self.of {
             Of::Saved { on } => Ok(on.iter().any(|name| name == component)),
             Of::Run(run) => {
@@ -381,7 +381,7 @@ impl View {
 
     /// The names of the components that are on in this run, or, without a
     /// run, of those that were on in the last `up` or `restart`.
-    pub fn on(&self) -> Vec<&str> {
+    pub fn selected(&self) -> Vec<&str> {
         match &self.of {
             Of::Saved { on } => on.iter().map(String::as_str).collect(),
             Of::Run(run) => run.on.keys().map(String::as_str).collect(),

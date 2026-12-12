@@ -26,7 +26,7 @@ impl Instance<'_> {
     /// it keeps nothing from stopping. A hook that fails does not keep the
     /// rest from stopping: the first failure is returned at the end.
     pub(super) fn stop_all(&self, components: &[Component], down: bool) -> Result<(), Error> {
-        self.read_saved_ports();
+        self.load_saved_view();
         let settings = self.saved_or_bare_settings().unwrap_or_else(|_| self.bare_settings(json!({})));
         let state = State::load(&self.state_file()).unwrap_or_default();
         let mut failure = None;

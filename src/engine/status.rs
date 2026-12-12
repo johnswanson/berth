@@ -87,13 +87,13 @@ impl Instance<'_> {
     /// - `processes` has every process that belongs to the instance: what
     ///   `stop` kills. `component` is null when the component is not known.
     fn report(&self, components: &[Component]) -> Result<Data, Error> {
-        self.read_saved_ports();
+        self.load_saved_view();
         let members = self.containment.members(&self.identity)?;
         let with_processes: Vec<String> =
             members.iter().filter_map(|member| member.component.clone()).collect();
         let settings = self.saved_or_bare_settings()?;
         let state = State::load(&self.state_file())?;
-        let ports = self.ports.borrow().ports().to_data();
+        let ports = self.view.borrow().ports().to_data();
         let on = self.select_unchecked(components, &OptionSet::load(&self.options_file())?)?.on;
 
         let mut records = serde_json::Map::new();
