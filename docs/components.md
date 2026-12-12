@@ -416,9 +416,9 @@ berth builds the same hooks as for a whole definition, and they behave as the li
   without saved settings, or returns a wrong definition, `ready` uses the check that the container was created
   with.
 
-In both forms `berth.container_component` returns the component as a table, so the file can set more fields, such as `options` or
-`on_by_default`, and wrap a hook before it returns the table. `database.lua` wraps the configure hook to set a
-variable from the number of the port:
+In both forms `berth.container_component` returns the component as a table, so the file can set more fields, such
+as `options` or `on_by_default`, and wrap a hook before it returns the table. `database.lua` wraps the configure
+hook to set a variable from the number of the port:
 
 ```lua
 local configure = database.configure
