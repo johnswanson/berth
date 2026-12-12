@@ -339,7 +339,7 @@ fn the_default_options_are_parsed_as_the_command_line_of_up_is() {
         (vec!["--with", "mail:"], "[\"--with\", \"mail:\"]"),
         (vec!["--edition"], "[\"--edition\"]"),
         (vec!["--bogus", "1"], "[\"--bogus\", \"1\"]"),
-        (vec!["--root", "/tmp"], "[\"--root\", \"/tmp\"]"),
+        (vec!["--worktree", "/tmp"], "[\"--worktree\", \"/tmp\"]"),
         (vec!["status"], "[\"status\"]"),
         (vec!["--with", "nothing"], "[\"--with\", \"nothing\"]"),
         (vec!["--without", "nothing"], "[\"--without\", \"nothing\"]"),

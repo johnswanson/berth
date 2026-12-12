@@ -237,11 +237,11 @@ fn berth_reads_the_berth_toml_of_the_root_that_the_command_line_names() {
     write(&other.path().join("there.lua"), &process("there", ""));
     let other_root = other.path().to_str().unwrap();
 
-    let (out, result) = fixture.run_in(Some(fixture.root()), &["--root", other_root, "up"]);
+    let (out, result) = fixture.run_in(Some(fixture.root()), &["--worktree", other_root, "up"]);
     assert_eq!((out.as_str(), result.map_err(|e| e.to_string())), ("there: started\n", Ok(())));
     assert_eq!(fixture.calls(), ["start there: there"]);
 
-    let (out, result) = fixture.run_in(None, &["--root", other_root, "--help"]);
+    let (out, result) = fixture.run_in(None, &["--worktree", other_root, "--help"]);
     assert_eq!(component_lines(&out), ["there"], "{out}");
     result.unwrap();
 }

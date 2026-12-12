@@ -341,7 +341,7 @@ fn an_option_for_one_run_is_not_saved() {
 
     // The saved options hold the lists and the options that components add,
     // and nothing else.
-    fixture.run(&components, &["--root", other.root().to_str().unwrap(), "up", "--edition", "ee"]).unwrap();
+    fixture.run(&components, &["--worktree", other.root().to_str().unwrap(), "up", "--edition", "ee"]).unwrap();
     assert_eq!(other.saved(), json!({"with": [], "without": [], "edition": "ee"}));
 
     // The next run is in the worktree it is given, with no options.
@@ -502,8 +502,8 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
             "  --without NAME         Turn off the component NAME",
             "  --wait                 Return only when every component is ready",
             "  --timeout SECONDS      Fail when a component is not ready SECONDS after it",
-            "  --root PATH  Act on the worktree at PATH, not the one that contains the",
-            "  -h, --help   Print this help",
+            "  --worktree PATH  Act on the worktree at PATH, not the one that contains",
+            "  -h, --help       Print this help",
             "  --edition KIND             The edition to run (default: oss) [backend]",
             "  --token VALUE              [backend]",
             "  --app-db ENGINE[:VERSION]  The application database [db]",

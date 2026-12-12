@@ -863,12 +863,12 @@ fn a_deleted_root_that_is_named_by_a_relative_path_keeps_the_project_that_matche
         let root = root.to_str().unwrap();
         fixture.containment.calls.borrow_mut().clear();
 
-        let (status, result) = fixture.run_in(&fixture.home(), &["--root", root, "status"]);
+        let (status, result) = fixture.run_in(&fixture.home(), &["--worktree", root, "status"]);
         result.unwrap();
         assert!(status.contains(project), "the root {root}: {status}");
 
         // The stop hook of the project's component runs.
-        fixture.run_in(&fixture.home(), &["--root", root, "stop"]).1.unwrap();
+        fixture.run_in(&fixture.home(), &["--worktree", root, "stop"]).1.unwrap();
         assert_eq!(fixture.calls(), ["kill web", "kill every process"], "the root {root}");
     }
 }

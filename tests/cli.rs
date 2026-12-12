@@ -41,11 +41,11 @@ fn a_command_acts_on_the_worktree_that_contains_the_current_directory() {
 }
 
 #[test]
-fn a_leading_root_option_names_another_worktree() {
+fn a_leading_worktree_option_names_another_worktree() {
     let here = worktree();
     let there = tempfile::tempdir().unwrap();
 
-    let output = berth(here.path(), &["--root", there.path().to_str().unwrap(), "status"]);
+    let output = berth(here.path(), &["--worktree", there.path().to_str().unwrap(), "status"]);
 
     let identity = berth::identity_for_root(&there.path().canonicalize().unwrap());
     assert!(text(&output.stdout).starts_with(&format!("instance {identity}\n")), "{output:?}");
@@ -75,7 +75,7 @@ fn a_command_outside_any_worktree_fails() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         text(&output.stderr),
-        "berth: the current directory is not in a git worktree: run berth in one, or name one with --root PATH\n"
+        "berth: the current directory is not in a git worktree: run berth in one, or name one with --worktree PATH\n"
     );
     assert!(!outside.path().join(".berth").exists());
 }
@@ -88,7 +88,7 @@ fn help_lists_the_commands() {
 
     assert!(output.status.success());
     let help = text(&output.stdout);
-    for word in ["up", "status", "stop", "down", "logs NAME", "--json", "--tail LINES", "--follow", "--root PATH", "--with NAME[:VERSION]", "--without NAME"] {
+    for word in ["up", "status", "stop", "down", "logs NAME", "--json", "--tail LINES", "--follow", "--worktree PATH", "--with NAME[:VERSION]", "--without NAME"] {
         assert!(help.contains(word), "{word} is missing from:\n{help}");
     }
 }

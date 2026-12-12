@@ -43,7 +43,7 @@ pub struct Invocation<'a> {
     pub args: &'a [String],
     /// The root of the worktree that contains the current directory, or
     /// `None` when the current directory is in no worktree. A leading
-    /// `--root PATH` in `args` takes its place.
+    /// `--worktree PATH` in `args` takes its place.
     pub root: Option<&'a Path>,
     /// The descriptions of the components of the instance. Each is checked
     /// before the command does anything. The components of the
@@ -181,7 +181,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     let Some(root) = root else {
         return Err(Error::new(
             "the current directory is not in a git worktree: \
-             run berth in one, or name one with --root PATH",
+             run berth in one, or name one with --worktree PATH",
         ));
     };
     let root = root?;

@@ -1,8 +1,8 @@
 # Using berth
 
 An instance belongs to one git worktree: the nearest directory, from the current one upward, that has a `.git`
-entry. Every command acts on the instance of that worktree. `--root PATH`, given before the command, names another
-worktree.
+entry. Every command acts on the instance of that worktree. `--worktree PATH`, given before the command, names
+another worktree.
 
 berth takes the components and the defaults of a worktree from config files in three places: the repository, your
 user directory, and your projects. [Configuring berth](configuration.md) describes them.
@@ -121,7 +121,7 @@ directory, so the next `up` uses the same options, ports, and container data.
 `down` does what `stop` does, tells each component to remove what it keeps between runs (a container component
 removes its container and the container's data), removes the memory limit, and deletes the instance directory.
 
-`status`, `stop`, and `down` also work with `--root PATH` for a worktree whose directory was deleted while its
+`status`, `stop`, and `down` also work with `--worktree PATH` for a worktree whose directory was deleted while its
 instance ran.
 
 [What stop and down guarantee](#what-stop-and-down-guarantee) says which processes they find.

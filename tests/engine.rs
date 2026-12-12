@@ -293,54 +293,68 @@ fn up_works_in_a_directory_that_is_not_under_version_control() {
 }
 
 #[test]
-fn a_leading_root_option_points_the_command_at_another_worktree() {
+fn a_leading_worktree_option_points_the_command_at_another_worktree() {
     let here = Worktree::with_web("exec sleep 30");
     let there = Worktree::with_web("exec sleep 30");
     let there_root = there.root();
     let there_root = there_root.to_str().unwrap();
 
-    here.run(&["--root", there_root, "up"]);
+    here.run(&["--worktree", there_root, "up"]);
 
     assert_eq!(there.member_pids().len(), 1);
     assert!(there.path(".berth").is_dir());
     assert_eq!(here.member_pids(), Vec::<u32>::new());
     assert!(!here.path(".berth").exists());
-    let status = here.run(&["--root", there_root, "status"]);
+    let status = here.run(&["--worktree", there_root, "status"]);
     assert!(status.starts_with(&format!("instance {}\n", there.identity())), "{status}");
     assert!(status.contains("\nweb: running, ready\n"), "{status}");
-    here.run(&[&format!("--root={there_root}"), "stop"]);
+    here.run(&[&format!("--worktree={there_root}"), "stop"]);
     assert_eq!(there.member_pids(), Vec::<u32>::new());
 }
 
 #[test]
-fn a_command_outside_any_worktree_fails_unless_it_names_a_root() {
+fn a_command_outside_any_worktree_fails_unless_it_names_a_worktree() {
     let worktree = Worktree::with_web("exec sleep 30");
 
     let error = run_in(None, &worktree.components, &["status"]).unwrap_err().to_string();
     assert_eq!(
         error,
-        "the current directory is not in a git worktree: run berth in one, or name one with --root PATH"
+        "the current directory is not in a git worktree: run berth in one, or name one with --worktree PATH"
     );
 
     let root = worktree.root();
-    let output = run_in(None, &worktree.components, &["--root", root.to_str().unwrap(), "status"]);
+    let output = run_in(None, &worktree.components, &["--worktree", root.to_str().unwrap(), "status"]);
     let output = output.unwrap();
     assert!(output.starts_with(&format!("instance {}\n", worktree.identity())), "{output}");
     assert!(output.contains("\nweb: stopped\n"), "{output}");
 }
 
 #[test]
+fn root_is_an_unknown_option() {
+    let here = Worktree::with_web("exec sleep 30");
+    let there = Worktree::with_web("exec sleep 30");
+    let there_root = there.root();
+    let there_root = there_root.to_str().unwrap();
+    for args in [&["--root", there_root, "status"][..], &[&format!("--root={there_root}"), "status"]] {
+        let error = here.try_run(args).unwrap_err().to_string();
+        assert_eq!(error, "invalid option '--root' (see berth --help)", "{args:?}");
+        let error = run_in(None, &there.components, args).unwrap_err().to_string();
+        assert_eq!(error, "invalid option '--root' (see berth --help)", "{args:?}");
+    }
+}
+
+#[test]
 fn a_root_that_is_not_a_directory_is_an_error_that_names_it() {
     let worktree = Worktree::with_web("exec sleep 30");
     for command in [&["up"][..], &["logs", "web"], &["restart", "web"]] {
-        let args = [&["--root", "/no/such/worktree"], command].concat();
+        let args = [&["--worktree", "/no/such/worktree"], command].concat();
         let error = worktree.try_run(&args).unwrap_err();
         assert_eq!(error.to_string(), "/no/such/worktree is not a directory", "{command:?}");
     }
     let file = worktree.path("file");
     std::fs::write(&file, "").unwrap();
     for command in ["up", "status", "stop", "down"] {
-        let error = worktree.try_run(&["--root", file.to_str().unwrap(), command]).unwrap_err();
+        let error = worktree.try_run(&["--worktree", file.to_str().unwrap(), command]).unwrap_err();
         assert_eq!(error.to_string(), format!("{} is not a directory", file.display()), "{command}");
     }
 }
@@ -362,7 +376,7 @@ fn status_stop_and_down_act_on_the_instance_of_a_root_that_was_deleted() {
     let _stopped = Stopped(identity.clone());
     std::fs::remove_dir_all(&root).unwrap();
     let run = |command: &str| {
-        run_in(None, &worktree.components, &["--root", root.to_str().unwrap(), command]).unwrap()
+        run_in(None, &worktree.components, &["--worktree", root.to_str().unwrap(), command]).unwrap()
     };
 
     let status = run("status");
@@ -383,7 +397,7 @@ fn bad_arguments_fail_with_one_line_and_start_nothing() {
         (&[][..], "no command given"),
         (&["up", "--frobnicate"][..], "--frobnicate"),
         (&["up", "extra"][..], "extra"),
-        (&["--root"][..], "--root"),
+        (&["--worktree"][..], "--worktree"),
     ] {
         let error = worktree.try_run(args).unwrap_err().to_string();
         assert!(error.contains(expected), "{args:?}: {error}");
