@@ -42,7 +42,8 @@ Each `from FILE` line is a default option that takes effect, with the config fil
 
 `up` returns once every component is started. With `--wait`, it returns once every component is also ready.
 `--timeout SECONDS` (default 300) is how long a component may take to become ready after its start: when the time
-passes, `up` fails and leaves the component running.
+passes, `up` fails and leaves the component running. `up` fails at once, with an error that names `berth logs NAME`,
+when a component is not ready and the process that this run started for it has exited.
 
 `up` can be run again at any time. It prints one line for each component, with what it did:
 
