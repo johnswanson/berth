@@ -360,6 +360,26 @@ fn a_component_with_the_name_of_another_of_the_user_directory_is_an_error_that_n
 }
 
 #[test]
+fn choices_that_are_not_a_list_of_texts_or_are_empty_make_the_file_a_broken_file() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"api.lua\"]\n");
+    for (choices, shown) in [("{}", "[]"), ("\"oss\"", "\"oss\""), ("{ \"oss\", 7 }", "[\"oss\",7]")] {
+        let file = fixture.write(
+            "api.lua",
+            &format!("return {{ name = \"api\", options = {{ {{ name = \"edition\", choices = {choices} }} }} }}\n"),
+        );
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "{}: component api: the field \"options\": \"choices\" of the option \"edition\" must be a \
+                 list of texts with at least one entry, and it is {shown}",
+                file.display()
+            )
+        );
+    }
+}
+
+#[test]
 fn a_file_that_does_not_load_is_one_error_that_names_the_file() {
     let fixture = Fixture::new();
     fixture.write("config.toml", "components = [\"broken.lua\"]\n");

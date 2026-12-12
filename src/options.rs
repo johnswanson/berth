@@ -176,12 +176,15 @@ impl OptionSet {
 /// - `default`, text: the value when no set gives the option. When absent,
 ///   the options have no field for an option that no set gives.
 /// - `help`, text: one line for `--help`.
+/// - `choices`, a list of texts with at least one entry: the values that
+///   the option accepts. When absent, the option accepts every value.
 #[derive(Clone)]
 pub(crate) struct Spec {
     pub name: String,
     pub value: String,
     pub default: Option<String>,
     pub help: Option<String>,
+    pub choices: Option<Vec<String>>,
 }
 
 impl Spec {
@@ -196,9 +199,27 @@ impl Spec {
             let Some(Data::String(name)) = record.get("name") else {
                 return fail(format!("the option specification {record} has no \"name\" that is text"));
             };
-            let mut spec =
-                Spec { name: name.clone(), value: "VALUE".to_string(), default: None, help: None };
+            let mut spec = Spec {
+                name: name.clone(),
+                value: "VALUE".to_string(),
+                default: None,
+                help: None,
+                choices: None,
+            };
             for (key, value) in record.as_object().into_iter().flatten() {
+                if key == "choices" {
+                    let texts = value.as_array().filter(|entries| !entries.is_empty()).and_then(|entries| {
+                        entries.iter().map(|entry| entry.as_str().map(str::to_string)).collect()
+                    });
+                    let Some(texts) = texts else {
+                        return fail(format!(
+                            "\"choices\" of the option \"{name}\" must be a list of texts with at \
+                             least one entry, and it is {value}"
+                        ));
+                    };
+                    spec.choices = Some(texts);
+                    continue;
+                }
                 let Data::String(text) = value else {
                     return fail(format!("\"{key}\" of the option \"{name}\" must be text, and it is {value}"));
                 };
@@ -210,7 +231,7 @@ impl Spec {
                     _ => {
                         return fail(format!(
                             "the option \"{name}\" has the unknown field \"{key}\" (the fields are: \
-                             name, value, default, help)"
+                             name, value, default, help, choices)"
                         ));
                     }
                 }
@@ -245,4 +266,33 @@ pub(crate) fn declared_defaults(specs: &[&Spec]) -> OptionSet {
         }
     }
     set
+}
+
+/// Fails when `options` hold, for an option of `specs` that has choices, a
+/// value that is not among them. The error names the option, the value, and
+/// the choices.
+pub(crate) fn check_choices(specs: &[&Spec], options: &OptionSet) -> Result<(), Error> {
+    for spec in specs {
+        let (Some(choices), Some(value)) = (&spec.choices, options.values.get(&spec.name)) else {
+            continue;
+        };
+        if !choices.contains(value) {
+            return Err(Error::new(format!(
+                "--{} {value}: the value must be {}",
+                spec.name,
+                one_of(choices)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `choices` as the words of a sentence: `a`, `a or b`, or `a, b, or c`.
+fn one_of(choices: &[String]) -> String {
+    match choices {
+        [only] => only.clone(),
+        [first, second] => format!("{first} or {second}"),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+        [] => String::new(),
+    }
 }

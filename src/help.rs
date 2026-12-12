@@ -41,6 +41,9 @@ pub(crate) fn of_setup(
     let mut options = Vec::new();
     for (spec, owner) in of_components.chain(of_mapper) {
         let mut said = spec.help.clone().unwrap_or_default();
+        if let Some(choices) = &spec.choices {
+            said += &format!(" (values: {})", choices.join(", "));
+        }
         if let Some(default) = &spec.default {
             said += &format!(" (default: {default})");
         }

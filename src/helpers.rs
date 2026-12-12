@@ -323,7 +323,9 @@ helpers! {
     }
 
     /// `berth.container_ready(definition, context)`, for a ready hook.
-    /// Returns true or false.
+    /// Returns true or false. The checks are those of the definition's
+    /// `ready` field, or, for a definition without the field, those that
+    /// the container was created with.
     hook container_ready(helpers, definition: ContainerDefinition, _context: Context) {
         Ok(json!(helpers.container_ready(definition)?))
     }

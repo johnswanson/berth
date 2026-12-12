@@ -33,7 +33,7 @@ environment of every process of the instance:
 
 ```lua
   configure = function(settings)
-    settings.env.APP_ENV = "development"
+    settings.env.APP_ENV = settings.options["app-env"]
 
     -- Empty while "web" is off.
     local port = berth.ports_in_use("web").http
@@ -75,17 +75,24 @@ berth saves and hands to the later hooks:
   end,
 ```
 
-Its ready hook returns false until the server answers, and raises an error when the server can no longer become
-ready:
+Its ready hook returns false until the server answers:
 
 ```lua
   ready = function(context)
-    if not berth.has_processes(NAME) then
-      error("web: the server exited: see berth logs web")
-    end
     return berth.http_status(url()) == 200
   end,
 ```
+
+The hook does not check that the server still runs, because berth makes that check itself. When a ready hook returns
+false, and the component started a process in this run of `up` and now has no process, `up` fails at once:
+
+```
+berth: component web: its process exited before the component was ready: see berth logs web
+```
+
+No component can turn the rule off. A component whose process exits by design, such as a one-time build, has a ready
+hook that returns true once the process has left its output. The rule does not apply to a component that started no
+process in the run, such as a container component.
 
 ### A container
 
@@ -120,7 +127,7 @@ Only `name` is required. A field that this table does not list is an error.
 | `configure` | hook | Takes the settings and returns them, changed. |
 | `restart_value` | hook | Takes the settings and returns any data. Decides whether a rerun of `up` restarts the component. |
 | `start` | hook | Takes a context. Starts the component, and returns its state, which berth saves. |
-| `ready` | hook | Takes a context. Returns true when the component is ready, and false for "not yet". An error means that it can no longer become ready. Without the hook, a component is ready once started. |
+| `ready` | hook | Takes a context. Returns true when the component is ready, and false for "not yet". An error means that it can no longer become ready. A false result after the component's process exited [is an error](#an-option-a-port-and-a-readiness-check). Without the hook, a component is ready once started. |
 | `status` | hook | Takes a context. Returns a record whose `state` is `"running"` or `"stopped"`. `berth status` prints the record's other fields. Without the hook, a component is running while it has a process. |
 | `stop` | hook | Takes a context. Stops the component. It must succeed when the component is not running. |
 | `logs` | hook | Takes a context. Prints the component's log with `berth.print`, in place of the component's log file. |
@@ -141,9 +148,39 @@ exactly one value, and the value is always text.
 | `value` | What `--help` calls the value. `VALUE` when absent. |
 | `default` | The value when the option was never given. Without it, the options have no field for an option that was never given. |
 | `help` | One line for `--help`. |
+| `choices` | A list of texts with at least one entry: the values that the option accepts. Without it, the option accepts every value. |
 
 A hook reads the value at `settings.options[NAME]`, as in `settings.options["web-dir"]`. An option cannot have the
 name of one of berth's own options, or of an option that another component adds.
+
+With `choices`, berth checks the value before any hook runs, so no hook needs a check of its own.
+[`app-env.lua`](../examples/repository/berth/app-env.lua) declares the two values of its option:
+
+```lua
+  options = {
+    {
+      name = "app-env",
+      value = "ENV",
+      default = "development",
+      choices = { "development", "test" },
+      help = "Set the variable APP_ENV to ENV",
+    },
+  },
+```
+
+```console
+$ berth up --app-env production
+berth: --app-env production: the value must be development or test
+```
+
+berth checks the value from every source: the command line, the saved options, the `default_options` of a config
+file, and `default`. A failed check changes nothing in the instance. A saved value that the choices no longer hold
+fails in the same way, until `berth up` gives the option an accepted value. `berth up --help` lists the values on
+the option's line, after `help`:
+
+```
+  --app-env ENV  Set the variable APP_ENV to ENV (values: development, test) (default: development) [app-env]
+```
 
 ### The settings
 
@@ -188,7 +225,7 @@ therefore must not assume a field that a configure hook adds.
    the mapper file, drops each component that a more personal layer replaces, and checks every component against
    the fields above.
 2. **Options.** berth lays the command line over the saved options, over the config files' defaults, over the
-   declared defaults.
+   declared defaults, and rejects a value that is not among the option's `choices`.
 3. **Selection.** Each component is on or off: `--without`, then the `on` hook, then `--with` and `on_by_default`.
 4. **Order.** The components that are on are ordered by `after` and `before`. Components that neither field orders
    keep the order of the layers, of their config file, and of their file. A cycle is an error.
@@ -320,12 +357,19 @@ How a container component behaves:
   version up when it creates the container, with `curl`, and the container keeps it. `latest` is never the image tag
   `latest`. Without `end_of_life`, both words are errors.
 - **Prefer `exec` readiness.** A published port can accept a connection before the server in the container listens.
+- **The container remembers its readiness check.** When berth creates the container, it records the definition's
+  `ready` field on it. `berth.container_ready` uses the `ready` field of the definition that it is given. For a
+  definition without the field, such as `{ name = "redis" }`, it uses the check that the container was created
+  with. So an edit of `ready` takes effect on the next check, without `berth down`, and never makes `up` fail. To
+  take the check away from a container that has one, write `ready = {}`. A container without any check is ready
+  while it runs, and so is a container that a berth without this rule created, until its definition has `ready`.
 - **`berth logs NAME`** prints the container's own output.
 
 A component that needs a definition computed from the settings writes its own hooks, and calls
 `berth.container_check(definition, settings)` in its configure hook and `berth.container_start`, `container_stop`,
 `container_status`, `container_ready`, and `container_logs`, each with `(definition, context)`, in the hook of the
-same name.
+same name. `container_stop`, `container_status`, and `container_logs` read only the definition's `name`.
+`container_ready` reads only its `name` and its `ready`, so `{ name = "app-db" }` is enough for all four.
 
 ## Errors and broken files
 

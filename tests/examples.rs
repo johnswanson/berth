@@ -335,6 +335,13 @@ fn the_examples_load_with_each_mapper_and_help_lists_their_components_and_option
             "{help}"
         );
         assert!(help.contains("\n  --web-dir DIR  Serve the directory DIR of the worktree (default: .) [web]\n"), "{help}");
+        assert!(
+            help.contains(
+                "\n  --app-env ENV  Set the variable APP_ENV to ENV (values: development, test) \
+                 (default: development) [app-env]\n"
+            ),
+            "{help}"
+        );
         assert_eq!(help.contains("\n  --slot N "), mapper == "ports-slots.lua", "{mapper}: {help}");
     }
 }
@@ -461,6 +468,19 @@ fn the_app_env_example_sets_no_url_while_web_is_off() {
 }
 
 #[test]
+fn the_app_env_example_sets_the_variable_to_a_value_among_its_choices_and_rejects_another() {
+    let fixture = Fixture::new();
+
+    let error = fixture.error(&["up", "--app-env", "production"]);
+    assert_eq!(error, "--app-env production: the value must be development or test");
+    assert!(!fixture.root().join(".berth").exists());
+
+    fixture.run(&["up", "--without", "web", "--app-env", "test"]);
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert_eq!(environment, "export APP_ENV='test'\n");
+}
+
+#[test]
 fn the_cache_example_creates_a_redis_container_on_the_port_of_its_slot() {
     let fixture = Fixture::new();
 
@@ -501,7 +521,8 @@ fn every_lua_block_of_the_guide_is_text_of_an_example_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sources: Vec<String> = lua_files().iter().map(|file| std::fs::read_to_string(file).unwrap()).collect();
     let mut pages = vec![root.join("README.md")];
-    pages.extend(std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path()));
+    let docs = std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path());
+    pages.extend(docs.filter(|path| path.is_file()));
     let mut blocks = 0;
     for page in pages {
         for block in lua_blocks(&std::fs::read_to_string(&page).unwrap()) {

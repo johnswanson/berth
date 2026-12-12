@@ -137,6 +137,64 @@ pub(crate) struct Ready {
     pub tcp: Option<String>,
 }
 
+impl Ready {
+    /// Reads the `ready` field `data` of a definition. `None` when it is not
+    /// a record with `exec`, a list of texts that is not empty, or `tcp`, a
+    /// text, or both.
+    fn read(data: &Data) -> Option<Ready> {
+        let mut ready = Ready::default();
+        for (check, value) in record(data)? {
+            match (check.as_str(), value) {
+                ("exec", Data::Array(words)) if !words.is_empty() => {
+                    let words: Option<Vec<String>> =
+                        words.iter().map(|word| word.as_str().map(str::to_string)).collect();
+                    ready.exec = Some(words?);
+                }
+                ("tcp", Data::String(label)) => ready.tcp = Some(label.clone()),
+                _ => return None,
+            }
+        }
+        Some(ready)
+    }
+
+    /// The `ready` field of the definition `definition`, for a ready hook.
+    /// `None` when the definition has no such field. Only the definition's
+    /// `name` and `ready` are read.
+    pub(crate) fn of(definition: &Data) -> Result<Option<Ready>, Error> {
+        let name = name_of(definition)?;
+        let Some(field) = definition.get("ready") else { return Ok(None) };
+        match Ready::read(field) {
+            Some(ready) => Ok(Some(ready)),
+            None => Err(Error::new(format!(
+                "container {name}: the field \"ready\" must be a record with \"exec\", a \
+                 command to run in the container, which is a list of the program and its \
+                 arguments, or \"tcp\", the label of a port of the container, or both"
+            ))),
+        }
+    }
+
+    /// The value of the label that records the check: a JSON record with
+    /// the fields of a definition's `ready` field.
+    fn label(&self) -> String {
+        let mut record = serde_json::Map::new();
+        if let Some(exec) = &self.exec {
+            record.insert("exec".to_string(), json!(exec));
+        }
+        if let Some(tcp) = &self.tcp {
+            record.insert("tcp".to_string(), json!(tcp));
+        }
+        Data::Object(record).to_string()
+    }
+
+    /// The check that the container with the labels `labels` was created
+    /// with. No check when berth recorded none, which is so for a container
+    /// that an earlier berth created, and when the record cannot be read.
+    pub(crate) fn recorded(labels: &Data) -> Ready {
+        let record = labels[READY].as_str().and_then(|text| serde_json::from_str(text).ok());
+        record.and_then(|record: Data| Ready::read(&record)).unwrap_or_default()
+    }
+}
+
 /// A container definition, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Definition {
@@ -245,25 +303,14 @@ impl Definition {
                     })?;
                 }
                 "ready" => {
-                    let wrong = || {
+                    definition.ready = Ready::read(value).ok_or_else(|| {
                         fail(
                             "the field \"ready\" must be a record with \"exec\", a command to \
                              run in the container, which is a list of the program and its \
                              arguments, or \"tcp\", the label of a port of the container, or both"
                                 .to_string(),
                         )
-                    };
-                    for (check, value) in record(value).ok_or_else(wrong)? {
-                        match (check.as_str(), value) {
-                            ("exec", Data::Array(words)) if !words.is_empty() => {
-                                let words: Option<Vec<String>> =
-                                    words.iter().map(|word| word.as_str().map(str::to_string)).collect();
-                                definition.ready.exec = Some(words.ok_or_else(wrong)?);
-                            }
-                            ("tcp", Data::String(label)) => definition.ready.tcp = Some(label.clone()),
-                            _ => return Err(wrong()),
-                        }
-                    }
+                    })?;
                 }
                 _ => {
                     return Err(fail(format!("unknown field \"{field}\" (the fields are: {FIELDS})")));
@@ -304,6 +351,9 @@ const VERSION: &str = "berth.version";
 /// The label that holds the version as the developer asked for it.
 const REQUESTED: &str = "berth.requested";
 const PORTS: &str = "berth.ports";
+/// The label that holds the readiness check of the definition that the
+/// container was created from.
+const READY: &str = "berth.ready";
 
 /// What a run wants the container of a component to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,6 +485,7 @@ impl Commands<'_> {
             (VERSION, wanted.version.clone()),
             (REQUESTED, wanted.requested.clone()),
             (PORTS, wanted.ports_label()),
+            (READY, definition.ready.label()),
         ];
         for (label, value) in labels {
             command.extend(["--label".to_string(), format!("{label}={value}")]);

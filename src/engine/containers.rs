@@ -8,7 +8,7 @@ use serde_json::json;
 use super::{Helpers, HookOutput};
 use crate::Error;
 use crate::component::{Data, RunState};
-use crate::container::{Commands, Definition, Found, Wanted, fetch, name_of, no_such_image};
+use crate::container::{Commands, Definition, Found, Ready, Wanted, fetch, name_of, no_such_image};
 use crate::versions::{self, Word};
 
 /// How long a readiness check waits for a port to accept a connection.
@@ -145,11 +145,16 @@ impl Helpers<'_> {
         )))
     }
 
+    /// The labels of the container `id`, as one record.
+    fn container_labels(&self, id: &str) -> Result<Data, Error> {
+        let labels = self.container_run(&self.container_commands().labels(id))?;
+        Ok(serde_json::from_str(labels.trim()).unwrap_or(Data::Null))
+    }
+
     /// Fails when the container `found` differs from `wanted` in its image,
     /// its version, or a port.
     fn container_unchanged(&self, name: &str, wanted: &Wanted, found: &Found) -> Result<(), Error> {
-        let labels = self.container_run(&self.container_commands().labels(&found.id))?;
-        let labels: Data = serde_json::from_str(labels.trim()).unwrap_or(Data::Null);
+        let labels = self.container_labels(&found.id)?;
         match wanted.difference(&labels) {
             None => Ok(()),
             Some(difference) => Err(Error::new(format!(
@@ -236,12 +241,15 @@ impl Helpers<'_> {
         })
     }
 
-    /// For a ready hook: whether the container of `definition` passes the
-    /// checks of the definition's `ready` field. A container without checks
-    /// is ready while it runs. Fails when the container is not running.
+    /// For a ready hook: whether the container of `definition` passes its
+    /// checks. The checks are those of the definition's `ready` field, or,
+    /// for a definition without the field, those that the container was
+    /// created with. A container without checks is ready while it runs.
+    /// Fails when the container is not running. Only the definition's `name`
+    /// and `ready` are read.
     pub(crate) fn container_ready(&self, definition: &Data) -> Result<bool, Error> {
-        let definition = Definition::check(definition)?;
-        let name = &definition.name;
+        let name = &name_of(definition)?;
+        let stated = Ready::of(definition)?;
         let running = self.containers_of(name)?.into_iter().find(|found| found.running);
         let Some(found) = running else {
             return Err(Error::new(format!(
@@ -249,13 +257,17 @@ impl Helpers<'_> {
                  the container wrote)"
             )));
         };
-        if let Some(command) = &definition.ready.exec {
+        let ready = match stated {
+            Some(ready) => ready,
+            None => Ready::recorded(&self.container_labels(&found.id)?),
+        };
+        if let Some(command) = &ready.exec {
             let command = self.container_commands().exec(&found.id, command);
             if !self.instance.containers.run(&command)?.success {
                 return Ok(false);
             }
         }
-        if let Some(label) = &definition.ready.tcp {
+        if let Some(label) = &ready.tcp {
             let Some(port) = self.port(name, label)? else { return Ok(false) };
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             return Ok(TcpStream::connect_timeout(&address, CONNECT).is_ok());

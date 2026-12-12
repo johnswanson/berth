@@ -287,6 +287,118 @@ fn the_saved_options_hold_what_was_given_and_not_the_declared_defaults() {
     );
 }
 
+/// A component that adds the option `--edition KIND` with `edition`, the
+/// rest of its specification. Its `on` hook, its configure hook, and its
+/// start hook each record a call.
+fn with_choices(fixture: &Fixture, edition: Data) -> Description {
+    let mut spec = json!({"name": "edition", "value": "KIND", "help": "The edition to run"});
+    spec.as_object_mut().unwrap().extend(edition.as_object().unwrap().clone());
+    let (on, configure) = (fixture.calls.clone(), fixture.calls.clone());
+    fixture
+        .fake("backend")
+        .set("options", json!([spec]))
+        .hook("on", move |_, _| {
+            on.borrow_mut().push("on backend".to_string());
+            Ok(json!(true))
+        })
+        .hook("configure", move |_, settings| {
+            configure.borrow_mut().push("configure backend".to_string());
+            Ok(settings.clone())
+        })
+}
+
+#[test]
+fn a_value_of_the_command_line_that_is_not_among_the_choices_fails_before_any_hook_runs() {
+    let fixture = Fixture::new();
+    let components = [with_choices(&fixture, json!({"choices": ["oss", "ee"]}))];
+
+    let error = fixture.run(&components, &["up", "--edition", "foo"]).unwrap_err();
+
+    assert_eq!(error.to_string(), "--edition foo: the value must be oss or ee");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
+}
+
+#[test]
+fn a_rejected_value_leaves_the_instance_as_it_was() {
+    let fixture = Fixture::new();
+    let components = [with_choices(&fixture, json!({"choices": ["oss", "ee"]}))];
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+    assert_eq!(fixture.calls(), ["on backend", "configure backend", "start backend"]);
+
+    let error = fixture.run(&components, &["up", "--edition", "foo"]).unwrap_err();
+
+    assert_eq!(error.to_string(), "--edition foo: the value must be oss or ee");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert_eq!(fixture.saved(), json!({"with": [], "without": [], "edition": "ee"}));
+}
+
+#[test]
+fn a_saved_value_that_is_no_longer_among_the_choices_fails_before_any_hook_runs() {
+    let fixture = Fixture::new();
+    fixture.run(&[with_choices(&fixture, json!({}))], &["up", "--edition", "starter"]).unwrap();
+    fixture.calls();
+    let components = [with_choices(&fixture, json!({"choices": ["oss", "ee"]}))];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err();
+
+    assert_eq!(error.to_string(), "--edition starter: the value must be oss or ee");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert_eq!(fixture.saved(), json!({"with": [], "without": [], "edition": "starter"}));
+
+    // An accepted value on the command line takes the place of the saved one.
+    fixture.run(&components, &["up", "--edition", "oss"]).unwrap();
+    assert_eq!(fixture.saved(), json!({"with": [], "without": [], "edition": "oss"}));
+}
+
+#[test]
+fn a_declared_default_that_is_not_among_the_choices_fails_before_any_hook_runs() {
+    let fixture = Fixture::new();
+    let components = [with_choices(&fixture, json!({"default": "starter", "choices": ["oss", "ee"]}))];
+
+    let error = fixture.run(&components, &["up"]).unwrap_err();
+
+    assert_eq!(error.to_string(), "--edition starter: the value must be oss or ee");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
+
+    // A value that is given takes the place of the declared default.
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+    assert_eq!(fixture.calls(), ["on backend", "configure backend", "start backend"]);
+}
+
+#[test]
+fn the_error_lists_one_two_or_more_choices_as_a_sentence_does() {
+    let fixture = Fixture::new();
+    for (choices, listed) in [
+        (json!(["oss"]), "oss"),
+        (json!(["oss", "ee"]), "oss or ee"),
+        (json!(["oss", "ee", "pro", "none"]), "oss, ee, pro, or none"),
+    ] {
+        let components = [with_choices(&fixture, json!({"choices": choices}))];
+        let error = fixture.run(&components, &["up", "--edition", "foo"]).unwrap_err();
+        assert_eq!(error.to_string(), format!("--edition foo: the value must be {listed}"));
+    }
+}
+
+#[test]
+fn a_value_among_the_choices_is_accepted_and_an_option_with_choices_can_stay_absent() {
+    let fixture = Fixture::new();
+    let reader = fixture.reader("backend").set(
+        "options",
+        json!([
+            {"name": "edition", "default": "oss", "choices": ["oss", "ee"]},
+            {"name": "token", "choices": ["pro"]},
+        ]),
+    );
+
+    fixture.run(std::slice::from_ref(&reader), &["up"]).unwrap();
+    assert_eq!(fixture.options(), json!({"with": [], "without": [], "edition": "oss"}));
+
+    fixture.run(&[reader], &["up", "--edition", "ee", "--token", "pro"]).unwrap();
+    assert_eq!(fixture.options(), json!({"with": [], "without": [], "edition": "ee", "token": "pro"}));
+}
+
 #[test]
 fn an_on_predicate_reads_the_options_that_components_add() {
     let fixture = Fixture::new();
@@ -412,6 +524,18 @@ fn an_option_specification_that_breaks_the_contract_is_an_error_that_names_the_c
         (json!([{"name": 7}]), "has no \"name\""),
         (json!([{"name": "edition", "default": true}]), "\"default\" of the option \"edition\" must be text"),
         (json!([{"name": "edition", "defualt": "oss"}]), "unknown field \"defualt\""),
+        (
+            json!([{"name": "edition", "choices": "oss"}]),
+            "\"choices\" of the option \"edition\" must be a list of texts with at least one entry, and it is \"oss\"",
+        ),
+        (
+            json!([{"name": "edition", "choices": []}]),
+            "\"choices\" of the option \"edition\" must be a list of texts with at least one entry, and it is []",
+        ),
+        (
+            json!([{"name": "edition", "choices": ["oss", 7]}]),
+            "\"choices\" of the option \"edition\" must be a list of texts with at least one entry, and it is [\"oss\",7]",
+        ),
         (json!([{"name": "Edition"}]), "the option name \"Edition\""),
         (json!([{"name": "-edition"}]), "the option name \"-edition\""),
         (json!([{"name": ""}]), "the option name \"\""),
@@ -484,7 +608,17 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
         opt_in(fixture.fake("mail")),
         fixture.fake("db").hook("on", |_, _| Ok(json!(true))).set(
             "options",
-            json!([{"name": "app-db", "value": "ENGINE[:VERSION]", "help": "The application database"}]),
+            json!([
+                {"name": "app-db", "value": "ENGINE[:VERSION]", "help": "The application database"},
+                {"name": "search", "choices": ["none", "elastic"]},
+                {
+                    "name": "queue",
+                    "value": "KIND",
+                    "default": "memory",
+                    "help": "The queue to run",
+                    "choices": ["memory", "redis", "kafka"],
+                },
+            ]),
         ),
     ];
 
@@ -507,6 +641,8 @@ fn help_lists_every_subcommand_every_component_and_every_option() {
             "  --edition KIND             The edition to run (default: oss) [backend]",
             "  --token VALUE              [backend]",
             "  --app-db ENGINE[:VERSION]  The application database [db]",
+            "  --search VALUE             (values: none, elastic) [db]",
+            "  --queue KIND               The queue to run (values: memory, redis, kafka) (default: memory) [db]",
             "    backend",
             "    mail     off unless --with mail turns it on",
             "    db       on or off as its own rule decides",

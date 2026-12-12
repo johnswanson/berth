@@ -1,7 +1,7 @@
 //! The engine: parses a command line and carries the command out.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::layer::{LayerId, in_file};
 use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
-use crate::options::{OptionSet, Spec, declared_defaults};
+use crate::options::{OptionSet, Spec, check_choices, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -239,6 +239,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         env: invocation.env,
         environment: RefCell::default(),
         containment: invocation.containment,
+        started_processes: RefCell::default(),
         clock,
         port_is_free,
         mapper: mapper.as_ref(),
@@ -329,14 +330,16 @@ impl Helpers<'_> {
         std::fs::create_dir_all(logs)
             .map_err(|e| Error::new(format!("cannot create {}: {e}", logs.display())))?;
         let env = instance.environment.borrow().for_process(instance.env);
-        instance.containment.start(&Start {
+        let pid = instance.containment.start(&Start {
             identity: &instance.identity,
             component,
             command,
             env: &env,
             cwd: &instance.root,
             log: &log,
-        })
+        })?;
+        instance.started_processes.borrow_mut().insert(component.to_string());
+        Ok(pid)
     }
 
     /// Whether the instance has a process in the group of the component
@@ -550,6 +553,8 @@ struct Instance<'a> {
     /// configure hook has run.
     environment: RefCell<Environment>,
     containment: &'a dyn Containment,
+    /// The components for which this command has started a process.
+    started_processes: RefCell<BTreeSet<String>>,
     clock: &'a dyn Clock,
     port_is_free: &'a dyn Fn(u16) -> bool,
     /// The user's port mapper, when the config file names one.
@@ -693,6 +698,7 @@ impl Instance<'_> {
     fn select<'c>(&self, components: &'c [Component], saved: &OptionSet) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
         let mut options = declared_defaults(&specs).under(&self.defaults.merged).under(saved);
+        check_choices(&specs, &options)?;
         // Hooks read the limit from the containment settings.
         let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,
@@ -780,6 +786,15 @@ impl Instance<'_> {
     fn with_processes(&self) -> Result<Vec<String>, Error> {
         let members = self.containment.members(&self.identity)?;
         Ok(members.into_iter().filter_map(|member| member.component).collect())
+    }
+
+    /// Whether this command started a process for the component `name`, and
+    /// the component has no process now.
+    fn process_exited(&self, name: &str) -> Result<bool, Error> {
+        if !self.started_processes.borrow().contains(name) {
+            return Ok(false);
+        }
+        Ok(!self.with_processes()?.iter().any(|with| with == name))
     }
 
     /// Whether `component` is running: what its status hook says, or, for a
@@ -1122,7 +1137,9 @@ impl Instance<'_> {
 
     /// Waits until each of `components` is ready. A component without a
     /// ready hook is ready. Fails when a component is not ready once `timeout`
-    /// has passed since the component's time in `since`.
+    /// has passed since the component's time in `since`. Fails when a
+    /// component is not ready, and this command started a process for it, and
+    /// it has no process now.
     fn wait_until_ready(
         &self,
         components: &[&Component],
@@ -1140,7 +1157,14 @@ impl Instance<'_> {
             let component = components.iter().find(|component| component.name == name);
             let ready = component.and_then(|component| component.ready.as_ref());
             let ready = ready.expect("an awaited component has a ready hook");
-            ready_said_by(name, &self.call(ready, &state.context(name, settings))?)
+            let is_ready = ready_said_by(name, &self.call(ready, &state.context(name, settings))?)?;
+            if !is_ready && self.process_exited(name)? {
+                return Err(Error::new(format!(
+                    "component {name}: its process exited before the component was ready: see \
+                     berth logs {name}"
+                )));
+            }
+            Ok(is_ready)
         })
     }
 

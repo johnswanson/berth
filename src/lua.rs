@@ -9,6 +9,7 @@ use std::path::Path;
 
 use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
+
 use crate::component::{Data, Description, Hook};
 use crate::container::Definition;
 use crate::helpers::{Call, HELPERS};
@@ -82,7 +83,8 @@ return process_component
 /// - `ready`, a table with `exec`, a command that succeeds when run in the
 ///   container once the container is ready, which is a list of the program
 ///   and its arguments; or `tcp`, the label of a port that accepts a
-///   connection once the container is ready; or both.
+///   connection once the container is ready; or both. berth records the
+///   field on the container that it creates.
 ///
 /// The description is a table with `name`, `on_by_default`, which is false,
 /// `ports`, and the hooks `configure`, `restart_value`, `start`, `stop`,
