@@ -5,6 +5,9 @@
 -- `berth up --app-env test` sets APP_ENV to test. berth rejects a value
 -- that is not among the `choices` of the option.
 --
+-- Sets API_HOST to the value `api_host` of the table [values] of the config
+-- files, and fails when no config file sets that value.
+--
 -- Reads a port of the component "web", so load it together with web.lua.
 
 -- The variable of the caller's environment that holds the secret.
@@ -24,6 +27,7 @@ return {
 
   configure = function(settings)
     settings.env.APP_ENV = settings.options["app-env"]
+    settings.env.API_HOST = berth.required_value(settings, "api_host")
 
     -- Empty while "web" is off.
     local port = berth.ports_in_use("web").http

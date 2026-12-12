@@ -12,3 +12,9 @@ default_options = ["--memory-limit", "2G"]
 
 # The program that runs containers.
 container_program = "docker"
+
+# Free-form values that hooks read at `settings.values`: the values of your
+# machine. A key that the repository's file also sets has this value, and a
+# project can set it again. Keep a secret out of this table.
+[values]
+api_host = "staging.example.com"

@@ -1,12 +1,12 @@
 //! One configuration layer: a config file, and the component files that it
 //! lists. The config file also gives the default options of `up`, says where
-//! in a worktree the instance directory is, and names the port mapper file
-//! and the container program. Every file that it names is relative to the
+//! in a worktree the instance directory is, names the port mapper file and
+//! the container program, and holds the free-form values that hooks read. Every file that it names is relative to the
 //! directory that holds it.
 
 use std::path::{Path, PathBuf};
 
-use crate::component::Component;
+use crate::component::{Component, Data};
 use crate::{Error, lua};
 
 /// Which of the layers a config file is.
@@ -63,11 +63,16 @@ pub(crate) struct ConfigLayer {
     pub port_mapper: Option<PathBuf>,
     /// The container program, when the config file names one.
     pub container_program: Option<String>,
+    /// The values of the table `values` of the config file, by key.
+    pub values: Values,
     /// The first failure, when the config file or a listed file is broken.
     /// Its message names the file. What a config file with a fault gives
     /// still counts, without the field that has the fault.
     pub error: Option<Error>,
 }
+
+/// Free-form values, by key. berth does not check them.
+pub(crate) type Values = serde_json::Map<String, Data>;
 
 /// The components that one component file defined.
 pub(crate) struct ComponentFile {
@@ -96,6 +101,8 @@ pub(crate) struct Config {
     port_mapper: Option<String>,
     /// The container program.
     container_program: Option<String>,
+    /// The free-form values.
+    values: Values,
     /// The URLs of the git remotes of the repositories that a project
     /// applies to.
     pub remotes: Vec<String>,
@@ -128,6 +135,26 @@ fn path_within(value: &toml::Value) -> Option<PathBuf> {
         }
     }
     (!path.as_os_str().is_empty()).then_some(path)
+}
+
+/// `value` as plain data. A date or a time becomes its text. Returns `None`
+/// when `value` holds a number that is infinite or not a number, which plain
+/// data cannot hold.
+fn plain(value: toml::Value) -> Option<Data> {
+    Some(match value {
+        toml::Value::String(text) => Data::String(text),
+        toml::Value::Integer(number) => Data::from(number),
+        toml::Value::Float(number) => Data::Number(serde_json::Number::from_f64(number)?),
+        toml::Value::Boolean(flag) => Data::Bool(flag),
+        toml::Value::Datetime(datetime) => Data::String(datetime.to_string()),
+        toml::Value::Array(items) => Data::Array(items.into_iter().map(plain).collect::<Option<_>>()?),
+        toml::Value::Table(table) => Data::Object(plain_table(table)?),
+    })
+}
+
+/// The entries of `table` as plain data, as [`plain`] gives each value.
+fn plain_table(table: toml::Table) -> Option<Values> {
+    table.into_iter().map(|(key, value)| Some((key, plain(value)?))).collect()
 }
 
 /// Reads the config file at `path`, which is that of a project when
@@ -186,6 +213,18 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
                     )
                 })
             }
+            "values" => {
+                let values = match value {
+                    toml::Value::Table(table) => plain_table(table).ok_or_else(|| {
+                        Error::new(
+                            "the table \"values\" holds a number that is infinite or not a number, \
+                             which berth cannot save",
+                        )
+                    }),
+                    _ => Err(Error::new("the field \"values\" must be a table")),
+                };
+                values.map(|values| config.values = values)
+            }
             "remotes" | "paths" if project => {
                 let read = match field.as_str() {
                     "remotes" => texts(&value).map(|urls| config.remotes = urls).ok_or_else(|| {
@@ -203,8 +242,10 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
             _ => {
                 let fields = match project {
                     true => "components, container_program, default_options, instance_dir, paths, \
-                             port_mapper, remotes",
-                    false => "components, container_program, default_options, instance_dir, port_mapper",
+                             port_mapper, remotes, values",
+                    false => {
+                        "components, container_program, default_options, instance_dir, port_mapper, values"
+                    }
                 };
                 Err(Error::new(format!("unknown field \"{field}\" (the fields are: {fields})")))
             }
@@ -257,6 +298,7 @@ impl Unloaded {
             default_options: config.default_options,
             instance_dir: config.instance_dir,
             container_program: config.container_program,
+            values: config.values,
             error,
         }
     }

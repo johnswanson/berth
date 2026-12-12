@@ -78,6 +78,7 @@ error that names the file and the field.
 | `default_options` | list of texts | Options of `up`, one text for each command-line word. |
 | `instance_dir` | path | The instance directory, as a path from the worktree's root. The default is `.berth`. |
 | `container_program` | program name | The program that runs containers. The default is `docker`. |
+| `values` | table | Free-form [values](#values) that hooks read at `settings.values`. |
 | `remotes` | list of URLs | Only in a project: the project applies to a repository that has a git remote with one of these URLs. |
 | `paths` | list of path patterns | Only in a project: the project applies to a worktree whose root matches one of these patterns. |
 
@@ -99,6 +100,9 @@ The `berth.toml` of the example repository:
 components = ["berth/ticker.lua", "berth/web.lua", "berth/app-env.lua", "berth/cache.lua"]
 default_options = ["--web-dir", "public"]
 instance_dir = ".berth"
+
+[values]
+api_host = "api.example.com"
 ```
 
 The global config file of the example user directory:
@@ -107,6 +111,9 @@ The global config file of the example user directory:
 port_mapper = "ports-slots.lua"
 default_options = ["--memory-limit", "2G"]
 container_program = "docker"
+
+[values]
+api_host = "staging.example.com"
 ```
 
 The example project `app`, in `projects/app/config.toml`:
@@ -123,6 +130,38 @@ The example project `site`, in `projects/site/config.toml`, is the whole setup o
 ```toml
 paths = ["~/work/site", "~/work/site-*"]
 components = ["preview.lua", "database.lua"]
+```
+
+## Values
+
+The table `values` of a config file holds values that berth does not interpret: the address of a server, the path
+of a tool on your machine, a list of regions. A component reads them, so that it parses no file of its own.
+
+- **A value is any TOML value:** a text, a number, true or false, a list, or a table. berth checks none of them. A
+  date or a time reaches a hook as its text. A `values` field that is not a table is an error that names the config
+  file.
+- **The layers merge the table key by key.** A key has the value of the most personal layer that sets it, and a key
+  that one layer sets is kept. A value that is itself a table is replaced whole, not merged.
+- **Hooks read the result at `settings.values`,** which is an empty table when no config file sets a value. The
+  port mapper reads it in the same place.
+- **`berth.required_value(settings, key)`** returns the value of a key, and fails when no config file sets the key.
+- **berth saves the values with the settings.** The `status`, `stop`, `down`, and `logs` hooks see the values of
+  the last `up` or `restart`, also after a config file has changed. The next `up` reads the config files again.
+- **The table is no place for a secret.** berth saves the values in clear in the instance directory. Put a secret
+  in [`settings.secret_env`](components.md#secrets).
+
+The example repository sets `api_host`, and the example user directory sets it again for one machine. The
+component [`app-env.lua`](../examples/repository/berth/app-env.lua) requires the value:
+
+```lua
+    settings.env.API_HOST = berth.required_value(settings, "api_host")
+```
+
+Without the key in any config file, `up` fails and says where to set it:
+
+```console
+$ berth up
+berth: the value "api_host" is not set: set it in the table [values] of the global config file, ~/.config/berth/config.toml
 ```
 
 ## How the layers combine
@@ -148,6 +187,7 @@ applies. The more personal layer wins wherever two layers disagree:
   command line win over every layer's defaults, as [Saved options](usage.md#saved-options) describes.
 - **`port_mapper`, `instance_dir`, and `container_program` each come from the most personal layer that sets the
   field.** berth loads only that one mapper file.
+- **`values` merges key by key,** as [Values](#values) describes.
 
 In a clone of the example repository, the project `app` matches. Its `ticker.lua` defines a component `ticker`,
 which replaces the repository's:

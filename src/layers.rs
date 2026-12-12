@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::component::Component;
 use crate::files;
-use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, in_file};
+use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, Values, in_file};
 use crate::mapper::UserMapper;
 use crate::options::Spec;
 use crate::projects::{self, Applies, Project};
@@ -46,6 +46,9 @@ pub(crate) struct Configuration {
     pub mapper: Option<UserMapper>,
     /// The container program, when a layer names one.
     pub container_program: Option<String>,
+    /// The values of the tables `values` of the layers, by key. The value of
+    /// a key is that of the most personal layer that has the key.
+    pub values: Values,
     /// The first failure, when a file of a layer is broken. Its message
     /// names the file.
     pub error: Option<Error>,
@@ -95,6 +98,13 @@ fn user_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
         _ => home(env)?.join(".config"),
     };
     Some(config_home.join("berth"))
+}
+
+/// The global config file, which is the config file of the user directory,
+/// for the environment `env`. `None` when `env` does not say where the user
+/// directory is.
+pub(crate) fn global_config_file(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    Some(user_dir(env)?.join(USER_FILE))
 }
 
 /// The directory of the projects of the user directory, for the environment
@@ -262,6 +272,7 @@ fn option_clash(
 /// replaces each component of the same name of a less personal layer, and
 /// each of `built_in`. The instance directory, the port mapper, and the
 /// container program each come from the most personal layer that gives one.
+/// So does the value of each key of the tables `values`.
 ///
 /// A component file is broken when a component of it that is in effect adds
 /// an option that a component in effect of a more personal layer, or of
@@ -331,6 +342,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Pat
         configuration.instance_dir = layer.instance_dir.or(configuration.instance_dir);
         configuration.container_program = layer.container_program.or(configuration.container_program);
         mapper_file = layer.port_mapper.or(mapper_file);
+        configuration.values.extend(layer.values);
     }
 
     // The file stays: the name can be that of a component of a broken file,

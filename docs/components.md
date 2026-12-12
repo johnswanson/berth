@@ -34,6 +34,7 @@ environment of every process of the instance:
 ```lua
   configure = function(settings)
     settings.env.APP_ENV = settings.options["app-env"]
+    settings.env.API_HOST = berth.required_value(settings, "api_host")
 
     -- Empty while "web" is off.
     local port = berth.ports_in_use("web").http
@@ -43,6 +44,7 @@ environment of every process of the instance:
 ```
 
 A configure hook takes the settings and returns them, changed. [Settings](#the-settings) lists what they hold.
+`berth.required_value` reads one of the [values of the config files](configuration.md#values).
 
 ### An option, a port, and a readiness check
 
@@ -196,6 +198,7 @@ The settings are one record that the configure hooks build in turn, and that eve
 | `containment` | `implementation`, which is `"kernel-enforced"` or `"best-effort"`, and `memory_limit`, in bytes, absent when there is no limit. A configure hook can set or remove `memory_limit`. |
 | `env` | Variable names to texts: the environment that every process of the instance gets. |
 | `secret_env` | The same, for [secrets](#secrets). |
+| `values` | The [values of the config files](configuration.md#values), by key. An empty table when no config file sets one. |
 | `env_remove` | `names` and `prefixes`, two lists of texts: the variables of the caller's environment that no process of the instance gets, by exact name and by the start of the name. |
 
 A configure hook can add fields of its own, as `web.lua` adds `web_dir`. Give a field a name that no other
@@ -295,6 +298,7 @@ A helper that is called with the wrong arguments fails with a message that says 
 | `berth.port(component, label)` | Returns the number of the port, or nil when the instance has given that port no number. |
 | `berth.ports_in_use(component)` | Returns a table from each label of a port that the component uses in this run to its number. Empty for a component that is off. |
 | `berth.mark_port_unused(settings, component, label)` | For a configure hook: returns the settings with one of the component's own ports marked unused for the run. The port keeps its number, and `up` does not check that it is free. |
+| `berth.required_value(settings, key)` | Returns `settings.values[key]`, one of the [values of the config files](configuration.md#values). Fails when no config file sets the key, with an error that names the key and the global config file. |
 | `berth.listens(host, port [, timeout])` | Returns whether a TCP connection to the port succeeds. |
 | `berth.http_status(url [, timeout])` | Returns the status code of an HTTP GET, or nil when no answer came. |
 | `berth.print(text)` | For a logs hook: prints the text as output of `berth logs`. |
