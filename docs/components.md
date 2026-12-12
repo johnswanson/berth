@@ -285,6 +285,11 @@ A helper that is called with the wrong arguments fails with a message that says 
 | Everywhere | Returns |
 |---|---|
 | `berth.shell_quote(text)` | The text in single quotes, which `sh` reads as one word that is the text, whatever characters the text has. |
+| `berth.file_exists(path)` | Whether the path names something: true for a file and for a directory. |
+| `berth.is_readable_file(path)` | Whether the path names a file that can be read. False for a directory. |
+| `berth.read_file(path)` | The text of the file, or nil when there is no file. Fails for a file that exists and cannot be read. |
+| `berth.write_file(path, text)` | Nothing. Puts the text in place of the file's content in one step, and makes the file when there is none. Fails with the path and the reason when it cannot write. |
+| `berth.absolute_path(path)` | An absolute path unchanged, and a relative path joined to the worktree's root. |
 
 | Only in a hook | What it does |
 |---|---|
@@ -304,6 +309,21 @@ Notes on the helpers:
 - **`berth.shell_quote`** is for a command line that a shell reads, such as the argument of `sh -c`:
   `{ "sh", "-c", "exec serve --dir " .. berth.shell_quote(dir) }`. A command that is a list of the program and its
   arguments, without a shell, needs no quotes.
+
+- **A relative path** that a file helper gets is below the worktree's root, whatever directory berth was called
+  from: `berth.read_file("config/dev.json")` reads the same file from every directory of the worktree. The five file
+  helpers are `berth.file_exists`, `berth.is_readable_file`, `berth.read_file`, `berth.write_file`, and
+  `berth.absolute_path`. When berth runs outside a git worktree, as `berth --help` can, a file helper fails for a
+  relative path.
+
+- **`berth.read_file`** returns nil only when there is no file, so `berth.read_file(path) or ""` reads a file that
+  may be absent. A file that is not UTF-8 text is one that cannot be read.
+
+- **`berth.write_file`** writes the text to a temporary file in the same directory and then renames it to the path,
+  so another program reads the whole old content or the whole new content, and never half of a file. No temporary
+  file remains, whether the write succeeds or fails. A file that exists keeps its permissions, and a new file gets
+  the mode 644. A link stays a link, and the file that it names gets the text. The directory must exist:
+  `write_file` makes no directory.
 
 - **A started process** runs in the worktree's root, without input, with its output and errors in the component's
   log file. Its environment is the environment of `berth up`, without the variables that `env_remove` names, then

@@ -109,3 +109,34 @@ fn help_prints_with_a_broken_file_and_the_error_is_below_it() {
     );
     assert_eq!(help.status.code(), Some(1));
 }
+
+#[test]
+fn a_relative_path_of_a_file_helper_is_below_the_root_whatever_directory_berth_is_called_from() {
+    let worktree = worktree();
+    let root = worktree.path();
+    std::fs::create_dir_all(root.join("data/deep")).unwrap();
+    std::fs::write(root.join("data/notes"), "one").unwrap();
+    // A file of the same name in the directory of the second call shows
+    // that the path is not resolved there.
+    std::fs::write(root.join("data/deep/result"), "untouched").unwrap();
+    let config_home = config_home(
+        "berth.write_file('result', table.concat({\n\
+           tostring(berth.file_exists('data/notes')),\n\
+           tostring(berth.is_readable_file('data/notes')),\n\
+           berth.read_file('data/notes'),\n\
+           berth.absolute_path('data/notes'),\n\
+         }, '\\n'))\n\
+         return { name = 'server' }\n",
+    );
+    let expected = format!("true\ntrue\none\n{}", root.canonicalize().unwrap().join("data/notes").display());
+
+    for directory in [root.to_path_buf(), root.join("data/deep")] {
+        let status = berth(&directory, config_home.path(), &["status"]);
+
+        assert!(status.status.success(), "{}", text(&status.stderr));
+        let result = std::fs::read_to_string(root.join("result")).unwrap();
+        assert_eq!(result, expected, "called from {}", directory.display());
+        std::fs::remove_file(root.join("result")).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(root.join("data/deep/result")).unwrap(), "untouched");
+}

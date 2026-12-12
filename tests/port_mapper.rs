@@ -674,6 +674,41 @@ fn a_mapper_file_can_call_a_helper_that_needs_no_instance_as_it_loads_and_in_its
     assert!(error.ends_with("berth.shell_quote takes a text"), "{error}");
 }
 
+#[test]
+fn a_mapper_file_can_call_the_file_helpers_as_it_loads_and_in_its_function() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::create_dir(root.join("results")).unwrap();
+    std::fs::write(root.join("data/notes"), "one").unwrap();
+    let calls = |name: &str| {
+        format!(
+            "berth.write_file('results/{name}', table.concat({{\n\
+               tostring(berth.file_exists('data/notes')),\n\
+               tostring(berth.is_readable_file('data')),\n\
+               berth.read_file('data/notes'),\n\
+               berth.absolute_path('data/notes'),\n\
+             }}, '\\n'))\n"
+        )
+    };
+    fixture.mapper(&format!(
+        "{}return {{ port = function(settings, component, label)\n{}return 3000\nend }}\n",
+        calls("loading"),
+        calls("asked")
+    ));
+
+    fixture.up(&[fixture.fake("backend", &["web"])], &[]);
+
+    let expected = format!("true\nfalse\none\n{}", root.canonicalize().unwrap().join("data/notes").display());
+    for name in ["loading", "asked"] {
+        assert_eq!(std::fs::read_to_string(root.join("results").join(name)).unwrap(), expected, "{name}");
+    }
+
+    fixture.mapper("return { port = function() return berth.read_file(7) end }\n");
+    let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+    assert!(error.ends_with("berth.read_file takes a path"), "{error}");
+}
+
 /// A mapper that gives the port "web" of the component `web` the number 3000.
 const MOVES_WEB: &str = "return { port = function(settings, component, label)\n\
        if component == 'web' then return 3000 end\n\

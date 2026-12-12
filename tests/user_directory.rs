@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -814,6 +814,416 @@ fn shell_quote_called_with_anything_but_one_text_is_an_error_that_says_what_it_t
             "while the file loads: {arguments}"
         );
     }
+}
+
+/// Runs `up` with a component whose start hook evaluates each of the Lua
+/// expressions `expressions`, and returns what `tostring` gives for each.
+fn values_in_a_start_hook(fixture: &Fixture, expressions: &[&str]) -> Vec<String> {
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let lines: String = expressions.iter().map(|expression| format!("trace(tostring({expression}))\n")).collect();
+    fixture.write(
+        "server.lua",
+        &format!("{}return {{ name = 'server', start = function()\n{lines}end }}\n", fixture.trace_function()),
+    );
+    fixture.run(&["up"]).unwrap();
+    fixture.trace()
+}
+
+#[test]
+fn file_exists_is_true_for_a_file_and_for_a_directory_and_false_for_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/notes"), "one\n").unwrap();
+    let absolute = |name: &str| format!("berth.file_exists({:?})", root.join(name).to_str().unwrap());
+
+    let values = values_in_a_start_hook(
+        &fixture,
+        &[
+            "berth.file_exists('data/notes')",
+            "berth.file_exists('data')",
+            "berth.file_exists('data/nothing')",
+            "berth.file_exists('data/notes/below')",
+            &absolute("data/notes"),
+            &absolute("nothing"),
+        ],
+    );
+
+    assert_eq!(values, ["true", "true", "false", "false", "true", "false"]);
+}
+
+/// Makes a file with the content `content` at `path` that its owner cannot
+/// read. Returns false when the test can read it all the same, as the user
+/// root can.
+fn write_unreadable(path: &Path, content: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::read(path).is_err()
+}
+
+#[test]
+fn is_readable_file_is_true_for_a_file_that_can_be_read_and_false_for_a_directory_and_for_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/notes"), "one\n").unwrap();
+    let unreadable = write_unreadable(&root.join("data/sealed"), "one\n");
+    let absolute = format!("berth.is_readable_file({:?})", root.join("data/notes").to_str().unwrap());
+
+    let values = values_in_a_start_hook(
+        &fixture,
+        &[
+            "berth.is_readable_file('data/notes')",
+            "berth.is_readable_file('data')",
+            "berth.is_readable_file('data/nothing')",
+            &absolute,
+            "berth.is_readable_file('data/sealed')",
+        ],
+    );
+
+    assert_eq!(values[..4], ["true", "false", "false", "true"]);
+    if unreadable {
+        assert_eq!(values[4], "false");
+    }
+}
+
+#[test]
+fn read_file_returns_the_text_of_a_file_and_nil_when_there_is_no_file() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/notes"), "one\n\ntwo, with no newline at the end").unwrap();
+    std::fs::write(root.join("data/empty"), "").unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write(
+        "server.lua",
+        &format!(
+            "{}{}return {{ name = 'server', start = function()\n\
+               keep('relative', berth.read_file('data/notes'))\n\
+               keep('absolute', berth.read_file({:?}))\n\
+               trace(berth.read_file('data/empty') == '' and 'an empty text' or 'not an empty text')\n\
+               trace(tostring(berth.read_file('data/nothing')))\n\
+             end }}\n",
+            keep_function(&fixture),
+            fixture.trace_function(),
+            root.join("data/notes").to_str().unwrap(),
+        ),
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    for copy in ["relative", "absolute"] {
+        let text = std::fs::read_to_string(root.join(copy)).unwrap();
+        assert_eq!(text, "one\n\ntwo, with no newline at the end", "{copy}");
+    }
+    assert_eq!(fixture.trace(), ["an empty text", "nil"]);
+}
+
+#[test]
+fn read_file_fails_for_a_file_that_exists_and_cannot_be_read() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("data")).unwrap();
+    let unreadable = write_unreadable(&root.join("sealed"), "one\n");
+    std::fs::write(root.join("binary"), [0xff, 0xfe]).unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let error_for = |path: &str| {
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.read_file('{path}') end }}\n"),
+        );
+        fixture.error(&["up"])
+    };
+
+    assert_eq!(
+        error_for("data"),
+        format!("cannot read {}: Is a directory (os error 21)", root.join("data").display())
+    );
+    assert_eq!(
+        error_for("binary"),
+        format!("cannot read {}: stream did not contain valid UTF-8", root.join("binary").display())
+    );
+    if unreadable {
+        assert_eq!(
+            error_for("sealed"),
+            format!("cannot read {}: Permission denied (os error 13)", root.join("sealed").display())
+        );
+    }
+}
+
+#[test]
+fn absolute_path_returns_an_absolute_path_unchanged_and_a_relative_path_below_the_root_of_the_worktree() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path().canonicalize().unwrap();
+
+    let values = values_in_a_start_hook(
+        &fixture,
+        &[
+            "berth.absolute_path('/etc/hosts')",
+            "berth.absolute_path('/no/such/../file')",
+            "berth.absolute_path('data/notes')",
+            "berth.absolute_path('no such file')",
+        ],
+    );
+
+    let below = |path: &str| root.join(path).to_str().unwrap().to_string();
+    assert_eq!(values, ["/etc/hosts", "/no/such/../file", &below("data/notes"), &below("no such file")]);
+}
+
+/// The names of the entries of the directory `dir`, in order.
+fn entries(dir: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn write_file_makes_a_new_file_and_replaces_the_content_of_an_existing_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/old"), "the old content, which is longer than the new\n").unwrap();
+    std::fs::set_permissions(root.join("data/old"), std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let values = values_in_a_start_hook(
+        &fixture,
+        &[
+            "berth.write_file('data/new', 'one\\ntwo')",
+            "berth.write_file('data/old', 'new\\n')",
+            "berth.write_file('data/empty', '')",
+            &format!("berth.write_file({:?}, 'three')", root.join("data/absolute").to_str().unwrap()),
+        ],
+    );
+
+    assert_eq!(values, ["nil", "nil", "nil", "nil"]);
+    let read = |name: &str| std::fs::read_to_string(root.join("data").join(name)).unwrap();
+    assert_eq!(
+        [read("new"), read("old"), read("empty"), read("absolute")],
+        ["one\ntwo", "new\n", "", "three"]
+    );
+    assert_eq!(entries(&root.join("data")), ["absolute", "empty", "new", "old"], "no temporary file is left");
+    let mode = |name: &str| std::fs::metadata(root.join("data").join(name)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((mode("old"), mode("new")), (0o750, 0o644));
+}
+
+#[test]
+fn write_file_puts_a_new_file_at_the_path_and_never_changes_the_file_that_was_there() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::write(root.join("notes"), "old\n").unwrap();
+    // A second name of the old file shows what a reader that has the old
+    // file open goes on reading.
+    std::fs::hard_link(root.join("notes"), root.join("the old file")).unwrap();
+
+    values_in_a_start_hook(&fixture, &["berth.write_file('notes', 'new\\n')"]);
+
+    assert_eq!(std::fs::read_to_string(root.join("notes")).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(root.join("the old file")).unwrap(), "old\n");
+}
+
+#[test]
+fn a_reader_sees_the_whole_old_content_or_the_whole_new_content_while_write_file_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.worktree.path().join("data")).unwrap();
+    let file = fixture.worktree.path().join("data/big");
+    let (first, second) = ("a".repeat(4_000_000), "b".repeat(3_000_000));
+    std::fs::write(&file, &second).unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write(
+        "server.lua",
+        "return { name = 'server', start = function()\n\
+           local first, second = string.rep('a', 4000000), string.rep('b', 3000000)\n\
+           for round = 1, 30 do\n\
+             berth.write_file('data/big', first)\n\
+             berth.write_file('data/big', second)\n\
+           end\n\
+         end }\n",
+    );
+    let done = AtomicBool::new(false);
+
+    let (seen, torn) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let (mut seen, mut torn) = ([false, false], Vec::new());
+            while !done.load(Ordering::Relaxed) {
+                match std::fs::read_to_string(&file) {
+                    Ok(text) if text == first => seen[0] = true,
+                    Ok(text) if text == second => seen[1] = true,
+                    Ok(text) => torn.push(format!("{} bytes", text.len())),
+                    Err(error) => torn.push(error.to_string()),
+                }
+            }
+            (seen, torn)
+        });
+        let result = fixture.run(&["up"]);
+        done.store(true, Ordering::Relaxed);
+        result.unwrap();
+        reader.join().unwrap()
+    });
+
+    assert_eq!(torn, Vec::<String>::new(), "what a reader found that was neither content");
+    assert_eq!(seen, [true, true], "the reader read during the writes");
+    assert_eq!(entries(&fixture.worktree.path().join("data")), ["big"]);
+}
+
+#[test]
+fn write_file_that_cannot_write_fails_with_the_path_and_the_reason_and_leaves_no_temporary_file() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("data/taken")).unwrap();
+    std::fs::write(root.join("data/taken/kept"), "kept\n").unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let error_for = |path: &str| {
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.write_file('{path}', 'new') end }}\n"),
+        );
+        fixture.error(&["up"])
+    };
+
+    // The temporary file is written, and then cannot take the place of a
+    // directory.
+    assert_eq!(
+        error_for("data/taken"),
+        format!("cannot write {}: Is a directory (os error 21)", root.join("data/taken").display())
+    );
+    assert_eq!(
+        error_for("absent/notes"),
+        format!("cannot write {}: No such file or directory (os error 2)", root.join("absent/notes").display())
+    );
+    assert_eq!(
+        error_for("data/taken/kept/below"),
+        format!("cannot write {}: Not a directory (os error 20)", root.join("data/taken/kept/below").display())
+    );
+    // The directory `.berth` is berth's own.
+    assert_eq!(entries(&root), [".berth", "data"]);
+    assert_eq!(entries(&root.join("data")), ["taken"]);
+    assert_eq!(entries(&root.join("data/taken")), ["kept"]);
+    assert_eq!(std::fs::read_to_string(root.join("data/taken/kept")).unwrap(), "kept\n");
+}
+
+#[test]
+fn a_file_helper_called_with_the_wrong_arguments_is_an_error_that_says_what_it_takes() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let calls = [
+        ("file_exists()", "a path"),
+        ("file_exists(7)", "a path"),
+        ("is_readable_file(nil)", "a path"),
+        ("is_readable_file('a', 'b')", "a path"),
+        ("read_file({ 'a' })", "a path"),
+        ("read_file('a', 'r')", "a path"),
+        ("write_file('a')", "a path and a text"),
+        ("write_file('a', 7)", "a path and a text"),
+        ("write_file('a', 'text', true)", "a path and a text"),
+        ("absolute_path()", "a path"),
+        ("absolute_path(true)", "a path"),
+    ];
+    for (call, takes) in calls {
+        let helper = call.split_once('(').unwrap().0;
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.{call} end }}\n"),
+        );
+        assert_eq!(fixture.error(&["up"]), format!("berth.{helper} takes {takes}"), "in a hook: {call}");
+
+        let server = fixture.write("server.lua", &format!("berth.{call}\nreturn {{ name = 'server' }}\n"));
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!("{}: berth.{helper} takes {takes}", server.display()),
+            "while the file loads: {call}"
+        );
+    }
+    assert_eq!(entries(fixture.worktree.path()), [".berth"], "no call wrote a file");
+}
+
+/// Lua source that calls each file helper with a path that is relative to
+/// the root of the worktree, and writes one line for each result to the
+/// file `results/NAME` of the worktree. The worktree must have the file
+/// `data/notes` with the content `one`, and the directory `results`.
+fn calls_of_every_file_helper(name: &str) -> String {
+    format!(
+        "berth.write_file('results/{name}', table.concat({{\n\
+           tostring(berth.file_exists('data/notes')),\n\
+           tostring(berth.is_readable_file('data')),\n\
+           berth.read_file('data/notes'),\n\
+           berth.absolute_path('data/notes'),\n\
+         }}, '\\n'))\n"
+    )
+}
+
+/// What [`calls_of_every_file_helper`] writes for the worktree at `root`.
+fn results_of_every_file_helper(root: &Path) -> String {
+    format!("true\nfalse\none\n{}", root.canonicalize().unwrap().join("data/notes").display())
+}
+
+#[test]
+fn the_file_helpers_can_be_called_while_a_file_loads() {
+    let fixture = Fixture::new();
+    let root = fixture.worktree.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::create_dir(root.join("results")).unwrap();
+    std::fs::write(root.join("data/notes"), "one").unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write("server.lua", &format!("{}return {{ name = 'server' }}\n", calls_of_every_file_helper("loading")));
+
+    fixture.run(&["status"]).unwrap();
+
+    assert_eq!(std::fs::read_to_string(root.join("results/loading")).unwrap(), results_of_every_file_helper(root));
+}
+
+#[test]
+fn a_file_helper_fails_for_a_relative_path_and_works_for_an_absolute_path_when_berth_runs_in_no_worktree() {
+    let fixture = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let notes = outside.path().join("notes");
+    std::fs::write(&notes, "one").unwrap();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let help_for = |lua: &str| {
+        let server = fixture.write("server.lua", &format!("{lua}\nreturn {{ name = 'server' }}\n"));
+        let mut out = Vec::new();
+        let result = berth::run(Invocation {
+            args: &["--help".to_string()],
+            root: None,
+            components: &[],
+            env: &fixture.env(),
+            containment: &fixture.containment,
+            out: &mut out,
+            machine: berth::Machine::default(),
+        });
+        (server, result.map_err(|error| error.to_string()))
+    };
+
+    let calls = [
+        "file_exists('notes')",
+        "is_readable_file('notes')",
+        "read_file('notes')",
+        "write_file('notes', 'two')",
+        "absolute_path('notes')",
+    ];
+    for call in calls {
+        let (server, result) = help_for(&format!("berth.{call}"));
+        let expected = format!(
+            "{}: cannot resolve the relative path notes: the current directory is not in a git worktree",
+            server.display()
+        );
+        assert_eq!(result, Err(expected), "{call}");
+    }
+
+    let notes = notes.to_str().unwrap();
+    let (_, result) = help_for(&format!(
+        "assert(berth.file_exists({notes:?}) and berth.is_readable_file({notes:?}))\n\
+         assert(berth.absolute_path({notes:?}) == {notes:?})\n\
+         berth.write_file({notes:?}, berth.read_file({notes:?}) .. ' and two')"
+    ));
+    assert_eq!(result, Ok(()));
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "one and two");
 }
 
 /// A fixture whose user directory lists two files that each add the option

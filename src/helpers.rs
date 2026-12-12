@@ -4,7 +4,7 @@
 //! it does. The check of the arguments of a call, and the message that says
 //! what the helper takes, come from the declaration.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::Error;
 use crate::component::Data;
 use crate::engine::Helpers;
+use crate::files;
 
 /// A helper, as [`HELPERS`] declares it.
 pub(crate) struct Helper {
@@ -43,8 +44,22 @@ pub(crate) struct Place {
     /// The canonical path of the root of the worktree that the file was
     /// loaded for, against which a helper resolves a relative path. `None`
     /// when the command runs in no worktree.
-    #[expect(dead_code, reason = "the first reader is the file helpers of mb-2hj.3")]
     pub(crate) root: Option<PathBuf>,
+}
+
+impl Place {
+    /// The path `path` of a Lua call as a file helper uses it: an absolute
+    /// path is itself, and a relative path is below the worktree's root.
+    /// Fails for a relative path when the command runs in no worktree.
+    fn resolve(&self, path: &str) -> Result<PathBuf, Error> {
+        match &self.root {
+            _ if Path::new(path).is_absolute() => Ok(PathBuf::from(path)),
+            Some(root) => Ok(root.join(path)),
+            None => Err(Error::new(format!(
+                "cannot resolve the relative path {path}: the current directory is not in a git worktree"
+            ))),
+        }
+    }
 }
 
 /// Why a call of a helper failed.
@@ -134,6 +149,7 @@ text_arguments! {
     ComponentName: "a component's name";
     PortLabel: "a port's label";
     Text: "a text";
+    FilePath: "a path";
     Host: "a host";
     Url: "a URL of the form http://HOST[:PORT][/PATH], without a user name",
         with the note "https is not supported";
@@ -267,6 +283,43 @@ helpers! {
         // quote cannot stand there. So each single quote of the text closes
         // the quotes, stands escaped, and opens them again.
         Ok(json!(format!("'{}'", text.replace('\'', r"'\''"))))
+    }
+
+    /// `berth.file_exists(path)`. Returns whether the path names something:
+    /// a file, a directory, or anything else.
+    everywhere file_exists(place, path: FilePath) {
+        Ok(json!(place.resolve(path)?.exists()))
+    }
+
+    /// `berth.is_readable_file(path)`. Returns whether the path names a file
+    /// that berth can open to read. False for a directory.
+    everywhere is_readable_file(place, path: FilePath) {
+        let path = place.resolve(path)?;
+        Ok(json!(path.is_file() && std::fs::File::open(path).is_ok()))
+    }
+
+    /// `berth.read_file(path)`. Returns the text of the file, or nothing
+    /// when there is no file. Fails for a file that exists and cannot be
+    /// read, and for one whose content is not UTF-8.
+    everywhere read_file(place, path: FilePath) {
+        Ok(json!(files::read_if_present(&place.resolve(path)?)?))
+    }
+
+    /// `berth.write_file(path, text)`: puts the text in place of the content
+    /// of the file in one step, through a temporary file beside it, so that
+    /// a reader finds the whole old content or the whole new one. Makes the
+    /// file when there is none, but not its directory. Returns nothing.
+    /// Fails with the path and the reason when it cannot write.
+    everywhere write_file(place, path: FilePath, text: Text) {
+        files::write(&place.resolve(path)?, text)?;
+        Ok(Data::Null)
+    }
+
+    /// `berth.absolute_path(path)`. Returns an absolute path as it is, and
+    /// a relative path joined to the root of the worktree. The path need
+    /// not name anything.
+    everywhere absolute_path(place, path: FilePath) {
+        Ok(json!(place.resolve(path)?.to_string_lossy()))
     }
 
     /// `berth.listens(host, port [, timeout])`: whether something accepts a
