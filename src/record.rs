@@ -12,6 +12,7 @@ use crate::{Error, files, layers, state};
 
 /// What the record holds about one instance.
 pub(crate) struct Record {
+    /// The identity of the instance.
     pub identity: String,
     /// The root of the instance's worktree.
     pub root: PathBuf,
@@ -34,9 +35,17 @@ fn dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     Some(state_home.join("berth").join("instances"))
 }
 
-/// Why the record has no place, for an error.
-const NO_STATE_HOME: &str = "under XDG_STATE_HOME, or under .local/state in HOME, and the environment gives \
-                             neither an absolute XDG_STATE_HOME nor a HOME";
+/// The directory of the record for the environment `env`, for a command that
+/// needs the record. When `env` does not say where the record is, fails with
+/// "cannot `action`" and the reason.
+fn dir_to(action: &str, env: &BTreeMap<String, String>) -> Result<PathBuf, Error> {
+    dir(env).ok_or_else(|| {
+        Error::new(format!(
+            "cannot {action}: berth keeps its record of instances under XDG_STATE_HOME, or under \
+             .local/state in HOME, and the environment gives neither an absolute XDG_STATE_HOME nor a HOME"
+        ))
+    })
+}
 
 /// The file of the instance `identity` in the directory `dir` of the record.
 fn file_of(dir: &Path, identity: &str) -> PathBuf {
@@ -57,8 +66,9 @@ impl Record {
             "git_dir": self.git_dir.as_ref().map(|git_dir| git_dir.to_string_lossy()),
         });
         let file = file_of(&dir, &self.identity);
-        let partial = dir.join(format!("{}.json.partial", self.identity));
-        files::replace(&file, &partial, &format!("{data:#}\n"), 0o644)
+        let mut partial = file.clone().into_os_string();
+        partial.push(".partial");
+        files::replace(&file, Path::new(&partial), &format!("{data:#}\n"), 0o644)
             .map_err(|e| Error::new(format!("cannot write {}: {e}", file.display())))
     }
 }
@@ -80,9 +90,7 @@ pub(crate) fn remove(identity: &str, env: &BTreeMap<String, String>) -> Result<(
 /// does not say where the record is, and when a file of the record cannot be
 /// read.
 pub(crate) fn all(env: &BTreeMap<String, String>) -> Result<Vec<Record>, Error> {
-    let Some(dir) = dir(env) else {
-        return Err(Error::new(format!("cannot list the instances: berth keeps its record of them {NO_STATE_HOME}")));
-    };
+    let dir = dir_to("list the instances", env)?;
     let cannot_read = |e: std::io::Error| Error::new(format!("cannot read {}: {e}", dir.display()));
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -122,9 +130,7 @@ fn read(file: &Path, identity: &str) -> Result<Option<Record>, Error> {
 /// record of the environment `env`. Fails when the record holds no such
 /// instance, and when `env` does not say where the record is.
 pub(crate) fn of_identity(identity: &str, env: &BTreeMap<String, String>) -> Result<Record, Error> {
-    let Some(dir) = dir(env) else {
-        return Err(Error::new(format!("cannot find the instance \"{identity}\": berth keeps its record of instances {NO_STATE_HOME}")));
-    };
+    let dir = dir_to(&format!("find the instance \"{identity}\""), env)?;
     // An identity is one file name, so a path names no instance.
     let is_a_name = !identity.is_empty() && !identity.contains(std::path::is_separator);
     let record = if is_a_name { read(&file_of(&dir, identity), identity)? } else { None };

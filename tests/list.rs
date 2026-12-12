@@ -306,6 +306,45 @@ fn id_names_the_instance_that_list_printed_from_outside_every_worktree() {
 }
 
 #[test]
+fn id_and_worktree_list_the_repository_of_an_instance_whose_worktree_was_deleted() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    let feature = machine.linked_worktree(&app, "feature");
+    let other = machine.repository("other");
+    for root in [&app, &feature, &other] {
+        machine.run(root, &["up"]);
+    }
+    std::fs::remove_dir_all(&feature).unwrap();
+
+    let expected = [
+        format!("{} {} running: db, web", identity(&app), app.display()),
+        format!("{} {} stopped (the worktree is deleted)", identity(&feature), feature.display()),
+    ];
+    assert_eq!(lines(&machine.run_outside(&["--id", &identity(&feature), "list"])), expected);
+    assert_eq!(lines(&machine.run_outside(&["--worktree", feature.to_str().unwrap(), "list"])), expected);
+}
+
+#[test]
+fn worktree_list_fails_for_a_deleted_path_that_has_no_record() {
+    let machine = Machine::new();
+    let app = machine.repository("app");
+    machine.run(&app, &["up"]);
+    let gone = machine.path("gone");
+
+    let (out, result) = machine.try_run(None, &["--worktree", gone.to_str().unwrap(), "list"]);
+
+    assert_eq!(out, "");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!(
+            "{} is not the root of a git worktree, so it has no repository whose instances to list: \
+             berth list --all lists every instance",
+            gone.display()
+        )
+    );
+}
+
+#[test]
 fn id_overrides_the_worktree_of_the_current_directory_for_every_command() {
     let machine = Machine::new();
     let app = machine.repository("app");
@@ -511,6 +550,26 @@ fn list_json_prints_an_array_with_one_object_for_each_instance() {
 }
 
 #[test]
+fn list_reads_the_saved_state_from_the_instance_directory_that_the_config_file_names() {
+    let mut machine = Machine::new();
+    let config_home = machine.path("config");
+    std::fs::create_dir_all(config_home.join("berth")).unwrap();
+    std::fs::write(config_home.join("berth/config.toml"), "instance_dir = \"local/dev-instance\"\n").unwrap();
+    machine.env.insert("XDG_CONFIG_HOME".to_string(), config_home.to_str().unwrap().to_string());
+    let app = machine.repository("app");
+    machine.run(&app, &["up"]);
+    assert!(!app.join(".berth").exists());
+
+    let listed: Data = serde_json::from_str(&machine.run(&app, &["list", "--json"])).unwrap();
+
+    assert_eq!(listed[0]["instance_dir"], json!(app.join("local/dev-instance")));
+    // The fake containment gives the instance no process, so the state is
+    // from the saved state alone.
+    assert_eq!(listed[0]["state"], json!("running"));
+    assert_eq!(listed[0]["components"], json!(["db", "web"]));
+}
+
+#[test]
 fn up_does_its_work_and_then_fails_when_the_record_cannot_be_written() {
     let mut machine = Machine::new();
     let app = machine.repository("app");
@@ -548,7 +607,7 @@ fn without_a_state_home_up_succeeds_and_list_fails_with_the_reason() {
         assert_eq!(out, "");
         assert_eq!(
             result.unwrap_err().to_string(),
-            "cannot list the instances: berth keeps its record of them under XDG_STATE_HOME, or under \
+            "cannot list the instances: berth keeps its record of instances under XDG_STATE_HOME, or under \
              .local/state in HOME, and the environment gives neither an absolute XDG_STATE_HOME nor a HOME"
         );
     }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::json;
 
@@ -12,12 +12,45 @@ use crate::component::{Data, RunState};
 use crate::containment::Containment;
 use crate::record::{self, Record};
 use crate::state::{self, State};
-use crate::{Error, layers};
+use crate::worktree::repository_git_dir;
+use crate::{Error, identity_for_root, layers};
 
-/// Prints the instances in the record of the environment `env`, in the order
-/// of their worktrees' paths: those of the repository whose git directory is
-/// `repository`, or every instance when `repository` is `None`. Prints one
-/// line for each, or, when `as_json`, one JSON array:
+/// Which instances of the record `list` prints.
+pub(super) enum Which {
+    /// Every instance.
+    All,
+    /// The instances of the repository of the worktree at this root. `None`
+    /// when the command got no root.
+    OfRepositoryOf(Option<PathBuf>),
+}
+
+/// Why `list` has no repository: `reason`, and then what follows from it.
+fn no_repository(reason: &str) -> Error {
+    Error::new(format!(
+        "{reason}, so it has no repository whose instances to list: berth list --all lists every instance"
+    ))
+}
+
+/// The git directory of the repository of the worktree at `root`. The
+/// worktree says which it is, and for a root that is deleted, the one of
+/// `records` that holds the instance of `root` says it. Fails when neither
+/// does, and when `root` is `None`.
+fn repository_of(root: Option<PathBuf>, records: &[Record]) -> Result<PathBuf, Error> {
+    let Some(root) = root else {
+        return Err(no_repository("the current directory is not in a git worktree"));
+    };
+    let recorded = || {
+        let identity = identity_for_root(&root);
+        records.iter().find(|record| record.identity == identity)?.git_dir.clone()
+    };
+    repository_git_dir(&root)
+        .or_else(recorded)
+        .ok_or_else(|| no_repository(&format!("{} is not the root of a git worktree", root.display())))
+}
+
+/// Prints the instances in the record of the environment `env` that `which`
+/// names, in the order of their worktrees' paths. Prints one line for each,
+/// or, when `as_json`, one JSON array:
 ///
 /// ```json
 /// [
@@ -41,16 +74,21 @@ use crate::{Error, layers};
 ///   --json` has them.
 ///
 /// A line ends with `(the worktree is deleted)` when the root is not a
-/// directory. Fails when `env` does not say where the record is.
+/// directory. Fails when `env` does not say where the record is, and when
+/// `which` names a repository that neither the worktree nor the record gives.
 pub(super) fn list(
-    repository: Option<&Path>,
+    which: Which,
     as_json: bool,
     env: &BTreeMap<String, String>,
     containment: &dyn Containment,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let mut records = record::all(env)?;
-    records.retain(|record| repository.is_none_or(|git_dir| record.git_dir.as_deref() == Some(git_dir)));
+    let repository = match which {
+        Which::All => None,
+        Which::OfRepositoryOf(root) => Some(repository_of(root, &records)?),
+    };
+    records.retain(|record| repository.is_none() || record.git_dir == repository);
     records.sort_by(|one, other| one.root.cmp(&other.root));
     let reports = records.iter().map(|record| report(record, containment));
     let reports = reports.collect::<Result<Vec<Data>, Error>>()?;

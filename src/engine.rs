@@ -120,10 +120,10 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // The layers depend on the root, and the parser needs the options that
     // their components add. So the root is resolved here, before the command
     // is known, as for a command that acts on a deleted root.
-    let named = cli::named(invocation.args);
+    let leading = cli::leading_options(invocation.args);
     // `--id` names a root through the record, and from there the command
     // acts as with `--worktree` for that root.
-    let given_root = match (named.id, named.worktree) {
+    let given_root = match (leading.id, leading.worktree) {
         (Some(_), Some(_)) => Err(Error::new(
             "--id and --worktree both name an instance: give one of them (see berth --help)",
         )),
@@ -132,7 +132,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     };
     // The failure waits until the command is known, because `--help` needs
     // no instance.
-    let (given_root, not_named) = match given_root {
+    let (given_root, given_root_error) = match given_root {
         Ok(given) => (given, None),
         Err(error) => (None, Some(error)),
     };
@@ -158,9 +158,9 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         Ok(parsed) => parsed,
         // A description that failed its check, or a file that did not load,
         // may be why an option is unknown.
-        Err(error) => return Err(not_named.or(checked.err()).or(config.error).unwrap_or(error)),
+        Err(error) => return Err(given_root_error.or(checked.err()).or(config.error).unwrap_or(error)),
     };
-    if let Some(error) = not_named
+    if let Some(error) = given_root_error
         && subcommand != Subcommand::Help
     {
         return Err(error);
@@ -168,26 +168,8 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
     // `list` reads the record and no configuration, so a broken file of a
     // layer does not make it fail.
     if subcommand == Subcommand::List {
-        let repository = match (options.all, root) {
-            (true, _) => None,
-            (false, None) => {
-                return Err(Error::new(
-                    "the current directory is not in a git worktree, so it has no repository whose \
-                     instances to list: berth list --all lists every instance",
-                ));
-            }
-            (false, Some(root)) => {
-                let root = root?;
-                Some(repository_git_dir(&root).ok_or_else(|| {
-                    Error::new(format!(
-                        "{} is not the root of a git worktree, so it has no repository whose \
-                         instances to list: berth list --all lists every instance",
-                        root.display()
-                    ))
-                })?)
-            }
-        };
-        return list::list(repository.as_deref(), options.json, invocation.env, invocation.containment, invocation.out);
+        let which = if options.all { list::Which::All } else { list::Which::OfRepositoryOf(root.transpose()?) };
+        return list::list(which, options.json, invocation.env, invocation.containment, invocation.out);
     }
     // Each list is checked alone, so that an error names its file. An option
     // of a component that was replaced is read, so that its value is not

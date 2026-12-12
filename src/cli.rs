@@ -242,10 +242,10 @@ impl Options {
     }
 }
 
-/// What the options before the command say about which instance the command
-/// acts on.
+/// The options before the command, which say which instance the command acts
+/// on.
 #[derive(Default)]
-pub(crate) struct Named {
+pub(crate) struct LeadingOptions {
     /// The value of `--worktree`.
     pub worktree: Option<PathBuf>,
     /// The value of `--id`.
@@ -255,24 +255,25 @@ pub(crate) struct Named {
 /// The values of the `--worktree` and the `--id` that the command line `args`
 /// has before its command. Reads only as far as the command, so it needs to
 /// know no option that a component adds.
-pub(crate) fn named(args: &[String]) -> Named {
+pub(crate) fn leading_options(args: &[String]) -> LeadingOptions {
     let mut parser = lexopt::Parser::from_args(args);
-    let mut named = Named::default();
+    let mut leading = LeadingOptions::default();
     while let Ok(Some(lexopt::Arg::Long(option @ ("worktree" | "id")))) = parser.next() {
         let is_id = option == "id";
         let Ok(value) = parser.value() else { break };
         if is_id {
-            named.id = Some(value.to_string_lossy().into_owned());
+            leading.id = Some(value.to_string_lossy().into_owned());
         } else {
-            named.worktree = Some(PathBuf::from(value));
+            leading.worktree = Some(PathBuf::from(value));
         }
     }
-    named
+    leading
 }
 
-/// Reads the command line `args`: the command and its options. A leading
-/// `--worktree` or `--id` is read past: [`named`] gives its value. `specs` are the options that components and the
-/// port mapper add to `up`.
+/// Reads the command line `args`: the command and its options. Each
+/// `--worktree` and `--id` before the command is read past:
+/// [`leading_options`] gives their values. `specs` are the options that
+/// components and the port mapper add to `up`.
 pub(crate) fn parse(
     args: &[String],
     specs: &[&Spec],
