@@ -224,15 +224,16 @@ pub(crate) fn read(config_file: &Path, kind: Kind) -> Unloaded {
 }
 
 impl Unloaded {
-    /// Loads the layer of the config file: the file's record, and the
-    /// component files that it lists.
+    /// Loads the layer of the config file for the worktree at `root`, which
+    /// is `None` when the command runs in no worktree: the file's record,
+    /// and the component files that it lists.
     ///
     /// A component file is broken when it does not load, when one of its
     /// descriptions fails the check of the contract, or when one of its
     /// components has the name of an earlier component of the layer or adds
     /// an option that an earlier component of the layer adds. No component of
     /// a broken file is returned.
-    pub(crate) fn load(self) -> ConfigLayer {
+    pub(crate) fn load(self, root: Option<&Path>) -> ConfigLayer {
         let config_file = &self.id.config_file;
         let mut config = self.config.unwrap_or_else(|failure| {
             Config { fault: Some(failure), ..Config::default() }
@@ -242,7 +243,7 @@ impl Unloaded {
         let mut files: Vec<ComponentFile> = Vec::new();
         for name in &config.components {
             let path = dir.join(name);
-            match load_file(&path, &files) {
+            match load_file(&path, root, &files) {
                 Ok(file) => files.push(file),
                 Err(failure) => {
                     error.get_or_insert(in_file(&path, failure));
@@ -266,11 +267,12 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
     Error::new(format!("{}: {error}", file.display()))
 }
 
-/// Loads one component file and checks its descriptions beside the
-/// components of `loaded`, the earlier files of the layer.
-fn load_file(path: &Path, loaded: &[ComponentFile]) -> Result<ComponentFile, Error> {
+/// Loads one component file for the worktree at `root`, and checks its
+/// descriptions beside the components of `loaded`, the earlier files of the
+/// layer.
+fn load_file(path: &Path, root: Option<&Path>, loaded: &[ComponentFile]) -> Result<ComponentFile, Error> {
     let mut components: Vec<Component> = Vec::new();
-    for description in &lua::load(path)? {
+    for description in &lua::load(path, root)? {
         let same_name = |name: &str| {
             let has = |other: &&ComponentFile| other.components.iter().any(|earlier| earlier.name == name);
             let owner = match loaded.iter().find(has) {
