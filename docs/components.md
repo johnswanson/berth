@@ -320,12 +320,19 @@ How a container component behaves:
   version up when it creates the container, with `curl`, and the container keeps it. `latest` is never the image tag
   `latest`. Without `end_of_life`, both words are errors.
 - **Prefer `exec` readiness.** A published port can accept a connection before the server in the container listens.
+- **The container remembers its readiness check.** When berth creates the container, it records the definition's
+  `ready` field on it. `berth.container_ready` uses the `ready` field of the definition that it is given. For a
+  definition without the field, such as `{ name = "redis" }`, it uses the check that the container was created
+  with. So an edit of `ready` takes effect on the next check, without `berth down`, and never makes `up` fail. To
+  take the check away from a container that has one, write `ready = {}`. A container without any check is ready
+  while it runs, and so is a container that a berth without this rule created, until its definition has `ready`.
 - **`berth logs NAME`** prints the container's own output.
 
 A component that needs a definition computed from the settings writes its own hooks, and calls
 `berth.container_check(definition, settings)` in its configure hook and `berth.container_start`, `container_stop`,
 `container_status`, `container_ready`, and `container_logs`, each with `(definition, context)`, in the hook of the
-same name.
+same name. `container_stop`, `container_status`, and `container_logs` read only the definition's `name`.
+`container_ready` reads only its `name` and its `ready`, so `{ name = "app-db" }` is enough for all four.
 
 ## Errors and broken files
 

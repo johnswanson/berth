@@ -325,7 +325,8 @@ fn up_creates_a_labeled_container_on_loopback_ports_and_starts_it() {
     let create = format!(
         "docker create --name berth-{identity}-postgres --label berth.identity={identity} --label \
          berth.component=postgres --label berth.image=postgres --label berth.version=17 --label \
-         berth.requested=17 --label berth.ports=port={port}:5432 --publish \
+         berth.requested=17 --label berth.ports=port={port}:5432 --label \
+         berth.ready={{\"exec\":[\"pg_isready\",\"-U\",\"metabase\"]}} --publish \
          127.0.0.1:{port}:5432 --env POSTGRES_PASSWORD=password --env POSTGRES_USER=metabase \
          postgres:17"
     );
@@ -577,6 +578,25 @@ fn up_with_wait_returns_once_the_command_in_the_container_succeeds() {
     assert_eq!(checks, 4, "{commands:#?}");
 }
 
+/// Saves `port` as the number of the port `label` of `component`, before
+/// the first `up`.
+fn save_port(fixture: &Fixture, component: &str, label: &str, port: u16) {
+    std::fs::create_dir_all(fixture.root().join(".berth")).unwrap();
+    std::fs::write(
+        fixture.root().join(".berth/ports.json"),
+        format!(
+            r#"{{"{component}": {{"{label}": {{"port": {port}, "source": "assigned", "in_use": true}}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// A port of the machine that nothing listens on.
+fn closed_port() -> u16 {
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    free.local_addr().unwrap().port()
+}
+
 #[test]
 fn a_container_with_a_tcp_check_is_ready_once_its_port_accepts_a_connection() {
     let fixture = Fixture::new(
@@ -590,17 +610,8 @@ fn a_container_with_a_tcp_check_is_ready_once_its_port_accepts_a_connection() {
         })
         "#,
     );
-    // A port of the machine that nothing listens on, saved as the port of
-    // the component.
-    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    std::fs::create_dir_all(fixture.root().join(".berth")).unwrap();
-    std::fs::write(
-        fixture.root().join(".berth/ports.json"),
-        format!(r#"{{"mail": {{"smtp": {{"port": {port}, "source": "assigned", "in_use": true}}}}}}"#),
-    )
-    .unwrap();
+    let port = closed_port();
+    save_port(&fixture, "mail", "smtp", port);
     fixture.docker.images.borrow_mut().push("maildev/maildev:2.2.1".to_string());
     fixture.run(&["up", "--with", "mail"]);
     assert_eq!(fixture.port("mail", "smtp"), port);
@@ -611,6 +622,156 @@ fn a_container_with_a_tcp_check_is_ready_once_its_port_accepts_a_connection() {
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let out = fixture.run(&["status"]);
     assert!(out.contains("mail: running, ready\n"), "{out}");
+}
+
+/// A component with its own hooks, whose ready hook passes a definition that
+/// holds only the name. `READY` stands for the `ready` field of the
+/// definition that the start hook creates the container from.
+const NAME_ONLY_READY: &str = r#"
+local definition = {
+  name = "db",
+  image = "postgres",
+  version = "17",
+  ports = { port = 5432 },
+  ready = READY,
+}
+return {
+  name = "db",
+  ports = { "port" },
+  start = function(context)
+    return berth.container_start(definition, context)
+  end,
+  stop = function(context)
+    berth.container_stop({ name = "db" }, context)
+  end,
+  status = function(context)
+    return berth.container_status({ name = "db" }, context)
+  end,
+  ready = function(context)
+    return berth.container_ready({ name = "db" }, context)
+  end,
+}
+"#;
+
+#[test]
+fn a_definition_with_only_the_name_runs_the_checks_that_the_container_was_created_with() {
+    let ready = r#"{ exec = { "pg_isready", "-U", "metabase" }, tcp = "port" }"#;
+    let fixture = Fixture::new(&NAME_ONLY_READY.replace("READY", ready));
+    let port = closed_port();
+    save_port(&fixture, "db", "port", port);
+    fixture.run(&["up"]);
+    assert_eq!(fixture.port("db", "port"), port);
+    fixture.commands();
+
+    *fixture.docker.exec_failures.borrow_mut() = 1;
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("db: running, not ready\n"), "{out}");
+    let commands = fixture.commands();
+    assert!(commands.contains(&"docker exec c1 pg_isready -U metabase".to_string()), "{commands:#?}");
+
+    // The command now succeeds, and nothing listens on the port.
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("db: running, not ready\n"), "{out}");
+
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("db: running, ready\n"), "{out}");
+}
+
+/// The commands that ran in a container, of `commands`.
+fn execs(commands: &[String]) -> Vec<&str> {
+    commands.iter().map(String::as_str).filter(|command| command.starts_with("docker exec")).collect()
+}
+
+#[test]
+fn the_ready_field_of_a_definition_wins_over_the_check_that_the_container_was_created_with() {
+    let fixture = Fixture::new(POSTGRES);
+    fixture.run(&["up", "--with", "postgres"]);
+    fixture.commands();
+
+    fixture.write("containers.lua", &POSTGRES.replace(r#""pg_isready", "-U", "metabase""#, r#""psql", "-c", "select 1""#));
+    let out = fixture.run(&["status"]);
+
+    assert!(out.contains("postgres: running, ready\n"), "{out}");
+    assert_eq!(execs(&fixture.commands()), ["docker exec c1 psql -c select 1"]);
+
+    // A definition whose ready field is empty has no check.
+    fixture.write("containers.lua", &POSTGRES.replace(r#"{ exec = { "pg_isready", "-U", "metabase" } }"#, "{}"));
+    let out = fixture.run(&["status"]);
+
+    assert!(out.contains("postgres: running, ready\n"), "{out}");
+    assert_eq!(execs(&fixture.commands()), [] as [&str; 0]);
+}
+
+#[test]
+fn a_definition_without_a_ready_field_runs_the_check_that_the_container_was_created_with() {
+    let fixture = Fixture::new(POSTGRES);
+    fixture.run(&["up", "--with", "postgres"]);
+    fixture.commands();
+
+    fixture.write(
+        "containers.lua",
+        &POSTGRES.replace(r#"ready = { exec = { "pg_isready", "-U", "metabase" } },"#, ""),
+    );
+    fixture.run(&["status"]);
+
+    assert_eq!(execs(&fixture.commands()), ["docker exec c1 pg_isready -U metabase"]);
+}
+
+#[test]
+fn up_keeps_a_container_whose_definition_has_another_ready_check() {
+    let fixture = Fixture::new(POSTGRES);
+    fixture.run(&["up", "--with", "postgres"]);
+
+    fixture.write("containers.lua", &POSTGRES.replace(r#"exec = { "pg_isready", "-U", "metabase" }"#, r#"tcp = "port""#));
+    let out = fixture.run(&["up"]);
+
+    assert!(out.ends_with("postgres: unchanged\n"), "{out}");
+    // A start of the container that exists compares it with the definition too.
+    fixture.run(&["stop"]);
+    let out = fixture.run(&["up"]);
+    assert!(out.ends_with("postgres: started\n"), "{out}");
+    assert_eq!(fixture.docker.containers.borrow().len(), 1);
+    assert_eq!(
+        fixture.docker.containers.borrow()[0].labels["berth.ready"],
+        r#"{"exec":["pg_isready","-U","metabase"]}"#
+    );
+}
+
+#[test]
+fn a_container_without_a_recorded_check_is_ready_while_it_runs() {
+    let ready = r#"{ exec = { "pg_isready" } }"#;
+    let fixture = Fixture::new(&NAME_ONLY_READY.replace("READY", ready));
+    fixture.run(&["up"]);
+    // A container that an earlier berth created has no label for the check.
+    fixture.docker.containers.borrow_mut()[0].labels.remove("berth.ready").unwrap();
+    fixture.commands();
+    *fixture.docker.exec_failures.borrow_mut() = 1;
+
+    let out = fixture.run(&["status"]);
+
+    assert!(out.contains("db: running, ready\n"), "{out}");
+    assert_eq!(execs(&fixture.commands()), [] as [&str; 0]);
+}
+
+#[test]
+fn a_ready_hook_fails_for_a_definition_whose_ready_field_is_wrong() {
+    let source = NAME_ONLY_READY
+        .replace("READY", "{}")
+        .replace(r#"berth.container_ready({ name = "db" }, context)"#, r#"berth.container_ready({ name = "db", ready = { exec = "pg_isready" } }, context)"#);
+    let fixture = Fixture::new(&source);
+    fixture.run(&["up"]);
+
+    let out = fixture.run(&["status"]);
+
+    assert!(
+        out.contains(
+            "container db: the field \"ready\" must be a record with \"exec\", a command to run in \
+             the container, which is a list of the program and its arguments, or \"tcp\", the \
+             label of a port of the container, or both"
+        ),
+        "{out}"
+    );
 }
 
 #[test]
