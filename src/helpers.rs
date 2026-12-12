@@ -208,6 +208,16 @@ impl Argument for PortNumber {
     }
 }
 
+/// The value of an argument that a call can leave out or give as nil:
+/// `Some(None)` for such an argument, and else what `read` reads the
+/// argument as. Returns `None` when `read` does.
+fn or_nil<'a, T>(argument: Option<&'a Data>, read: impl FnOnce(&'a Data) -> Option<T>) -> Option<Option<T>> {
+    match argument {
+        None | Some(Data::Null) => Some(None),
+        Some(given) => read(given).map(Some),
+    }
+}
+
 /// A timeout, which a call can leave out: a number of seconds that is more
 /// than 0. The value is `None` when the call gave none.
 struct Timeout;
@@ -217,13 +227,10 @@ impl Argument for Timeout {
     type Value<'a> = Option<Duration>;
 
     fn take(argument: Option<&Data>) -> Option<Option<Duration>> {
-        match argument {
-            None | Some(Data::Null) => Some(None),
-            Some(seconds) => {
-                let timeout = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
-                (!timeout.is_zero()).then_some(Some(timeout))
-            }
-        }
+        or_nil(argument, |seconds| {
+            let timeout = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
+            (!timeout.is_zero()).then_some(timeout)
+        })
     }
 }
 
@@ -236,10 +243,7 @@ impl Argument for HostOrNil {
     type Value<'a> = Option<&'a str>;
 
     fn take(argument: Option<&Data>) -> Option<Option<&str>> {
-        match argument {
-            None | Some(Data::Null) => Some(None),
-            Some(host) => host.as_str().map(Some),
-        }
+        or_nil(argument, Data::as_str)
     }
 }
 
@@ -253,10 +257,7 @@ impl Argument for HostOfUrl {
     type Value<'a> = Option<&'a str>;
 
     fn take(argument: Option<&Data>) -> Option<Option<&str>> {
-        match argument? {
-            Data::Null => Some(None),
-            host => host.as_str().map(Some),
-        }
+        or_nil(Some(argument?), Data::as_str)
     }
 }
 
@@ -269,13 +270,7 @@ impl Argument for PortOrNil {
     type Value<'a> = Option<u16>;
 
     fn take(argument: Option<&Data>) -> Option<Option<u16>> {
-        match argument {
-            None | Some(Data::Null) => Some(None),
-            Some(port) => {
-                let port = u16::try_from(port.as_u64()?).ok()?;
-                (port != 0).then_some(Some(port))
-            }
-        }
+        or_nil(argument, |port| PortNumber::take(Some(port)).filter(|port| *port != 0))
     }
 }
 
@@ -288,10 +283,7 @@ impl Argument for UrlPath {
     type Value<'a> = Option<&'a str>;
 
     fn take(argument: Option<&Data>) -> Option<Option<&str>> {
-        match argument {
-            None | Some(Data::Null) => Some(None),
-            Some(path) => path.as_str().map(Some),
-        }
+        or_nil(argument, Data::as_str)
     }
 }
 
@@ -304,10 +296,7 @@ impl Argument for VariablesOrNil {
     type Value<'a> = Option<&'a serde_json::Map<String, Data>>;
 
     fn take(argument: Option<&Data>) -> Option<Self::Value<'_>> {
-        match argument {
-            None | Some(Data::Null) => Some(None),
-            Some(variables) => variables.as_object().map(Some),
-        }
+        or_nil(argument, Data::as_object)
     }
 }
 
