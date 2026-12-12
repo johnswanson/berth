@@ -3,7 +3,9 @@
 //! description becomes a hook that calls the function.
 //!
 //! Lua code reaches berth's helpers through the global table `berth`, which
-//! has one function for each helper of [`HELPERS`].
+//! has one function for each helper of [`HELPERS`], and the three functions
+//! that [`PROCESS_COMPONENT`], [`CONTAINER_COMPONENT`], and [`REMOVE_ENV`]
+//! define in Lua.
 
 use std::collections::BTreeMap;
 use std::path::Path;

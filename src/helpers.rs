@@ -1,8 +1,18 @@
 //! The helpers: the functions of the table `berth` that Lua code calls.
 //!
-//! [`HELPERS`] declares each helper once: its name, its arguments, and what
-//! it does. The check of the arguments of a call, and the message that says
-//! what the helper takes, come from the declaration.
+//! [`HELPERS`] declares each of its helpers once: its name, its arguments,
+//! and what it does. The check of the arguments of a call, and the message
+//! that says what the helper takes, come from the declaration.
+//!
+//! Three helpers are not in [`HELPERS`]. They are Lua text in `crate::lua`,
+//! because a helper of [`HELPERS`] takes a copy of each argument as plain
+//! data and returns plain data:
+//!
+//! - `berth.process_component` and `berth.container_component` return a
+//!   description whose hooks are Lua functions, which plain data cannot
+//!   hold.
+//! - `berth.remove_env` changes the table that the caller passes, and a
+//!   change of a copy would not reach the caller.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
