@@ -87,7 +87,7 @@ macro_rules! usage_and_options {
 
 usage_and_options! {
 "\
-Usage: berth [--root PATH] COMMAND [OPTIONS]
+Usage: berth [--worktree PATH] COMMAND [OPTIONS]
 
 Commands:
   up      Start the instance of the worktree in the background
@@ -183,11 +183,11 @@ Commands:
 ";
     }
     section "\nOptions:\n", None, saved: false {
-        "root", Takes::Special, "  --root PATH  Act on the worktree at PATH, not the one that contains the
-               current directory. status, stop, and down also act on the
-               instance of a PATH that was deleted
+        "worktree", Takes::Special, "  --worktree PATH  Act on the worktree at PATH, not the one that contains
+                   the current directory. status, stop, and down also act
+                   on the instance of a PATH that was deleted
 ";
-        "help", Takes::Special, "  -h, --help   Print this help
+        "help", Takes::Special, "  -h, --help       Print this help
 ";
     }
 }
@@ -238,20 +238,20 @@ impl Options {
     }
 }
 
-/// The value of the leading `--root` of the command line `args`, when it has
+/// The value of the leading `--worktree` of the command line `args`, when it has
 /// one. Reads only as far as the command, so it needs to know no option that
 /// a component adds.
 pub(crate) fn root_of(args: &[String]) -> Option<PathBuf> {
     let mut parser = lexopt::Parser::from_args(args);
     let mut root = None;
-    while let Ok(Some(lexopt::Arg::Long("root"))) = parser.next() {
+    while let Ok(Some(lexopt::Arg::Long("worktree"))) = parser.next() {
         root = Some(PathBuf::from(parser.value().ok()?));
     }
     root
 }
 
 /// Reads the command line `args`: the command and its options. A leading
-/// `--root` is read past: [`root_of`] gives its value. `specs` are the options that components and the
+/// `--worktree` is read past: [`root_of`] gives its value. `specs` are the options that components and the
 /// port mapper add to `up`.
 pub(crate) fn parse(
     args: &[String],
@@ -265,7 +265,7 @@ pub(crate) fn parse(
     let mut options = Options::default();
     while let Some(arg) = parser.next().map_err(|e| usage_error(e.to_string()))? {
         match arg {
-            Long("root") if subcommand.is_none() => {
+            Long("worktree") if subcommand.is_none() => {
                 parser.value().map_err(|e| usage_error(e.to_string()))?;
             }
             Short('h') | Long("help") => return Ok((Subcommand::Help, options)),

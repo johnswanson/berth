@@ -283,7 +283,7 @@ fn down_takes_the_instance_of_a_deleted_worktree_off_the_list() {
     machine.run(&app, &["up"]);
     std::fs::remove_dir_all(&app).unwrap();
 
-    machine.run_outside(&["--root", app.to_str().unwrap(), "down"]);
+    machine.run_outside(&["--worktree", app.to_str().unwrap(), "down"]);
 
     assert_eq!(machine.run_outside(&["list", "--all"]), "no instances\n");
 }

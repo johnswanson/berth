@@ -208,7 +208,7 @@ when git fails. That is not an error: only `paths` can match such a worktree.
 ### By the path of the worktree
 
 An entry of `paths` is a pattern for the path of the worktree's root: the directory with the `.git` entry, or the
-directory that `--root` names. A pattern must be an absolute path, or start with `~/`. It matches when it equals
+directory that `--worktree` names. A pattern must be an absolute path, or start with `~/`. It matches when it equals
 the whole path, so a pattern for a directory does not match the worktrees below that directory.
 
 - `~` at the start stands for your home directory.
