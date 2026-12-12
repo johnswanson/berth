@@ -501,7 +501,8 @@ fn every_lua_block_of_the_guide_is_text_of_an_example_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sources: Vec<String> = lua_files().iter().map(|file| std::fs::read_to_string(file).unwrap()).collect();
     let mut pages = vec![root.join("README.md")];
-    pages.extend(std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path()));
+    let docs = std::fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path());
+    pages.extend(docs.filter(|path| path.is_file()));
     let mut blocks = 0;
     for page in pages {
         for block in lua_blocks(&std::fs::read_to_string(&page).unwrap()) {
