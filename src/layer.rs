@@ -61,6 +61,9 @@ pub(crate) struct ConfigLayer {
     /// The port mapper file, when the config file names one. It is not
     /// loaded.
     pub port_mapper: Option<PathBuf>,
+    /// The directory of the config file, in which `require` finds the
+    /// modules of the layer's Lua files.
+    pub modules: PathBuf,
     /// The container program, when the config file names one.
     pub container_program: Option<String>,
     /// The values of the table `values` of the config file, by key.
@@ -284,7 +287,7 @@ impl Unloaded {
         let mut files: Vec<ComponentFile> = Vec::new();
         for name in &config.components {
             let path = dir.join(name);
-            match load_file(&path, root, &files) {
+            match load_file(&path, root, dir, &files) {
                 Ok(file) => files.push(file),
                 Err(failure) => {
                     error.get_or_insert(in_file(&path, failure));
@@ -293,6 +296,7 @@ impl Unloaded {
         }
         ConfigLayer {
             port_mapper: config.port_mapper.map(|name| dir.join(name)),
+            modules: dir.to_path_buf(),
             id: self.id,
             files,
             default_options: config.default_options,
@@ -311,10 +315,16 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
 
 /// Loads one component file for the worktree at `root`, and checks its
 /// descriptions beside the components of `loaded`, the earlier files of the
-/// layer.
-fn load_file(path: &Path, root: Option<&Path>, loaded: &[ComponentFile]) -> Result<ComponentFile, Error> {
+/// layer. In the file, `require` loads the modules of the directory
+/// `modules`.
+fn load_file(
+    path: &Path,
+    root: Option<&Path>,
+    modules: &Path,
+    loaded: &[ComponentFile],
+) -> Result<ComponentFile, Error> {
     let mut components: Vec<Component> = Vec::new();
-    for description in &lua::load(path, root)? {
+    for description in &lua::load(path, root, modules)? {
         let same_name = |name: &str| {
             let has = |other: &&ComponentFile| other.components.iter().any(|earlier| earlier.name == name);
             let owner = match loaded.iter().find(has) {

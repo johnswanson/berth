@@ -10,7 +10,7 @@ some are functions, called hooks, that berth calls at set moments. The files of
 larger.
 
 berth runs Lua 5.4 with its standard library, and loads each file into an interpreter of its own, so two files share
-no globals and cannot `require` each other.
+no globals. Two files share code through a [module](#modules) that each loads with `require`.
 
 ## Four examples
 
@@ -350,6 +350,66 @@ Notes on the helpers:
 - **The probes** wait 0.25 seconds unless `timeout` gives another number of seconds. Give the host as an IP address,
   because the timeout does not cover the lookup of a name. `berth.http_status` speaks plain `http://` only (an
   `https://` URL is an error), sends a GET, and follows no redirect.
+
+## Modules
+
+A module is a Lua file that sits in the directory of a config file and that the config file does not list.
+`require("NAME")` in a component file loads the file `NAME.lua` from the directory of the config file that lists
+the component file, and returns what the module returns. The example project `site` has the module
+[`http_server.lua`](../examples/user/projects/site/http_server.lua) beside its `config.toml`. The module returns a
+table with one function, which builds a web server component:
+
+```lua
+local http_server = {}
+
+function http_server.component(name, directory)
+  return {
+    name = name,
+    ports = { "http" },
+```
+
+Both component files of the project load the module.
+[`preview.lua`](../examples/user/projects/site/preview.lua) is:
+
+```lua
+local http_server = require("http_server")
+
+return http_server.component("preview")
+```
+
+And [`docs.lua`](../examples/user/projects/site/docs.lua) is:
+
+```lua
+local http_server = require("http_server")
+
+local docs = http_server.component("docs", "docs")
+docs.on_by_default = false
+return docs
+```
+
+The rules of `require`:
+
+- **It searches one directory**: the directory of the config file, which is the worktree's root for `berth.toml`,
+  the user directory for the global config file, and `projects/NAME` for a project. It does not search the directory
+  of the component file when that is another one, the current directory, the directory of another layer, or the
+  paths that Lua searches by default. So a module of the worktree's root serves the component files that
+  `berth.toml` lists, also those in a directory below the root.
+- **The name is the file's name without `.lua`**, and it has no directory: `require("dev.shared")` and
+  `require("dev/shared")` are errors.
+- **Each component file gets its own copy of a module.** berth runs the module once for each file that requires it,
+  in that file's interpreter. Within one file, a second `require` of the name returns the same value. A change that
+  one file makes to a module's table is not seen by another file.
+- **A module calls the helpers that the file that requires it can call**, under the same rules: a helper that works
+  everywhere works while the module loads, and a helper that works only in a hook works in a function of the module
+  that a hook calls.
+- **A name with no file is an error** of the component file, and its message names the directory: `require("shared"):
+  there is no file shared.lua in /home/you/work/app, the directory of the config file, which is the only directory
+  that require searches`. An error in a module carries the module's name and line, as in `shared.lua:3: unexpected
+  symbol near <eof>`.
+- **`require` of a library of Lua**, such as `require("string")`, returns the library. `require` loads no module
+  that is compiled from C.
+
+A [port mapper](port-mappers.md) file loads a module in the same way.
 
 ## Secrets
 

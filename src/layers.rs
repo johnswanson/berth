@@ -341,7 +341,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Pat
         }
         configuration.instance_dir = layer.instance_dir.or(configuration.instance_dir);
         configuration.container_program = layer.container_program.or(configuration.container_program);
-        mapper_file = layer.port_mapper.or(mapper_file);
+        mapper_file = layer.port_mapper.map(|file| (file, layer.modules)).or(mapper_file);
         configuration.values.extend(layer.values);
     }
 
@@ -357,8 +357,8 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Pat
         ));
         error.get_or_insert(in_file(file, failure));
     }
-    if let Some(file) = mapper_file {
-        let mapper = UserMapper::load(&file, root).and_then(|mapper| {
+    if let Some((file, modules)) = mapper_file {
+        let mapper = UserMapper::load(&file, root, &modules).and_then(|mapper| {
             mapper.check_options(in_effect.iter().copied())?;
             Ok(mapper)
         });

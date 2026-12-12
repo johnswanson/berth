@@ -24,6 +24,9 @@ function reads the worktree's root at `settings.root`, the identity at `settings
 can call the [helpers that work everywhere](components.md#the-helpers), as it loads and in the function. It cannot
 call a helper that works only in a hook.
 
+The file can load a [module](components.md#modules) with `require("NAME")`: the file `NAME.lua` in the directory of
+the config file that names the mapper.
+
 `berth restart NAME` asks the mapper about the ports of NAME only.
 
 For each port, the number is the first of:

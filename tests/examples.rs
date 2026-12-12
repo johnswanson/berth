@@ -278,9 +278,14 @@ impl Fixture {
 /// The mapper files of `examples/`.
 const MAPPERS: [&str; 2] = ["ports-slots.lua", "ports-fixed.lua"];
 
+/// The modules of `examples/`: Lua files that component files load with
+/// `require`, and that no config file lists.
+const MODULES: [&str; 1] = ["user/projects/site/http_server.lua"];
+
 #[test]
-fn every_lua_file_of_the_examples_is_a_component_file_of_a_config_file_or_a_mapper() {
+fn every_lua_file_of_the_examples_is_a_component_file_of_a_config_file_a_mapper_or_a_module() {
     let mut covered: BTreeSet<PathBuf> = MAPPERS.iter().map(|mapper| examples().join("user").join(mapper)).collect();
+    covered.extend(MODULES.iter().map(|module| examples().join(module)));
     for config_file in config_files() {
         let config = table(&config_file);
         let listed = config.get("components").and_then(|components| components.as_array());
@@ -439,6 +444,29 @@ fn the_site_project_applies_to_each_worktree_that_its_paths_match_and_starts_the
             "{worktree}"
         );
     }
+}
+
+#[test]
+fn the_docs_and_the_preview_examples_are_built_by_the_module_that_both_require() {
+    let fixture = Fixture::at("work/site");
+
+    let out = fixture.run(&["up", "--with", "docs"]);
+
+    assert!(out.ends_with("\npreview: started\ndocs: started\n"), "{out}");
+    let root = fixture.root();
+    for (component, directory) in [("docs", root.join("docs")), ("preview", root.clone())] {
+        let port = fixture.port(component, "http")["port"].as_u64().unwrap().to_string();
+        assert_eq!(
+            fixture.containment.command_of(component),
+            [
+                "python3", "-m", "http.server", port.as_str(),
+                "--bind", "127.0.0.1",
+                "--directory", directory.to_str().unwrap(),
+            ],
+            "{component}"
+        );
+    }
+    assert_ne!(fixture.port("docs", "http")["port"], fixture.port("preview", "http")["port"]);
 }
 
 #[test]
