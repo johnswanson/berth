@@ -6,6 +6,7 @@
 # the path, so the second pattern matches ~/work/site-redesign.
 paths = ["~/work/site", "~/work/site-*"]
 
-# The component files. Both load http_server.lua, a module of this
-# directory, with require("http_server"). A module is not listed here.
-components = ["preview.lua", "docs.lua"]
+# The component files. preview.lua and docs.lua both load http_server.lua,
+# a module of this directory, with require("http_server"). A module is not
+# listed here.
+components = ["preview.lua", "docs.lua", "database.lua"]

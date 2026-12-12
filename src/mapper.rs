@@ -30,11 +30,13 @@ pub(crate) struct UserMapper {
 }
 
 impl UserMapper {
-    /// Loads the mapper file `file` and checks its description. In the
-    /// file, `require` loads the modules of the directory `modules`. An
-    /// error does not name the file: the caller adds the name.
-    pub fn load(file: &Path, modules: &Path) -> Result<UserMapper, Error> {
-        UserMapper::check(file, &lua::load_mapper(file, modules)?)
+    /// Loads the mapper file `file` for the worktree at `root`, which is
+    /// `None` when the command runs in no worktree, and checks the file's
+    /// description. In the file, `require` loads the modules of the
+    /// directory `modules`. An error does not name the file: the caller adds
+    /// the name.
+    pub fn load(file: &Path, root: Option<&Path>, modules: &Path) -> Result<UserMapper, Error> {
+        UserMapper::check(file, &lua::load_mapper(file, root, modules)?)
     }
 
     fn check(file: &Path, description: &Description) -> Result<UserMapper, Error> {

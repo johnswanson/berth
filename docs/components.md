@@ -266,16 +266,28 @@ The hook gets each secret as a fingerprint, which changes when the secret does.
 
 ## The helpers
 
-Lua code calls berth through the global table `berth`. Two functions build a component while the file loads. The
-others work only inside a hook: called while the file loads, each fails with `berth.NAME can be called only from a
-hook`.
+Lua code calls berth through the global table `berth`. Its functions are of three kinds:
+
+- Two functions build a component while the file loads.
+- A helper that needs no instance works everywhere: while the file loads, in a hook, and in a
+  [port mapper file](port-mappers.md).
+- A helper that needs the instance works only in a hook. Called while the file loads, or in a port mapper file, it
+  fails with `berth.NAME can be called only from a hook`.
+
+A helper that is called with the wrong arguments fails with a message that says what it takes, such as
+`berth.shell_quote takes a text`.
 
 | While the file loads | Returns |
 |---|---|
 | `berth.process_component(name, command)` | A component that is the one process `command`. |
 | `berth.container_component(definition)` | A component that is one container. |
+| `berth.container_component({ name, port_labels, definition })` | A component that is one container, whose [definition a function computes](#a-definition-computed-from-the-settings) from the settings. |
 
-| In a hook | What it does |
+| Everywhere | Returns |
+|---|---|
+| `berth.shell_quote(text)` | The text in single quotes, which `sh` reads as one word that is the text, whatever characters the text has. |
+
+| Only in a hook | What it does |
 |---|---|
 | `berth.start_process(component, command)` | Starts `command`, a list of the program and its arguments, in the background as a process of the component. Returns the process id. |
 | `berth.has_processes(component)` | Returns whether the component has a process. |
@@ -289,6 +301,10 @@ hook`.
 | `berth.container_check`, `container_start`, `container_stop`, `container_status`, `container_ready`, `container_logs` | The hooks of a container component, for a file that writes its own hooks around them. See [Containers](#containers). |
 
 Notes on the helpers:
+
+- **`berth.shell_quote`** is for a command line that a shell reads, such as the argument of `sh -c`:
+  `{ "sh", "-c", "exec serve --dir " .. berth.shell_quote(dir) }`. A command that is a list of the program and its
+  arguments, without a shell, needs no quotes.
 
 - **A started process** runs in the worktree's root, without input, with its output and errors in the component's
   log file. Its environment is the environment of `berth up`, without the variables that `env_remove` names, then
@@ -349,13 +365,15 @@ The rules of `require`:
 - **Each component file gets its own copy of a module.** berth runs the module once for each file that requires it,
   in that file's interpreter. Within one file, a second `require` of the name returns the same value. A change that
   one file makes to a module's table is not seen by another file.
-- **A module calls the helpers that the file that requires it can call**: `berth.process_component` and
-  `berth.container_component` while the file loads, and the others from a function that a hook calls.
+- **A module calls the helpers that the file that requires it can call**, under the same rules: a helper that works
+  everywhere works while the module loads, and a helper that works only in a hook works in a function of the module
+  that a hook calls.
 - **A name with no file is an error** of the component file, and its message names the directory: `require("shared"):
   there is no file shared.lua in /home/you/work/app, the directory of the config file, which is the only directory
   that require searches`. An error in a module carries the module's name and line, as in `shared.lua:3: unexpected
   symbol near <eof>`.
-- **`require` of a library of Lua**, such as `require("string")`, returns the library. `require` loads no module that is compiled from C.
+- **`require` of a library of Lua**, such as `require("string")`, returns the library. `require` loads no module
+  that is compiled from C.
 
 A [port mapper](port-mappers.md) file loads a module in the same way.
 
@@ -423,11 +441,59 @@ How a container component behaves:
   while it runs, and so is a container that a berth without this rule created, until its definition has `ready`.
 - **`berth logs NAME`** prints the container's own output.
 
-A component that needs a definition computed from the settings writes its own hooks, and calls
-`berth.container_check(definition, settings)` in its configure hook and `berth.container_start`, `container_stop`,
-`container_status`, `container_ready`, and `container_logs`, each with `(definition, context)`, in the hook of the
-same name. `container_stop`, `container_status`, and `container_logs` read only the definition's `name`.
-`container_ready` reads only its `name` and its `ready`, so `{ name = "app-db" }` is enough for all four.
+### A definition computed from the settings
+
+A container whose image, version, or environment depends on the settings has no definition while its file loads.
+For it, `berth.container_component` takes a second form: a table with `name`, `port_labels`, and `definition`, a
+function that takes the settings and returns the rest of the definition.
+[`database.lua`](../examples/user/projects/site/database.lua) runs PostgreSQL or MySQL, as its option says:
+
+```lua
+local database = berth.container_component({
+  name = NAME,
+  port_labels = { "db" },
+  definition = function(settings)
+    return ENGINES[settings.options["site-db"]]
+  end,
+})
+```
+
+| Field of the second form | Meaning |
+|---|---|
+| `name` | Required. The component's name. |
+| `port_labels` | A list of the labels of the container's ports. They are the component's `ports`, which berth needs before any settings exist. Without it, the container has no port. |
+| `definition` | Required. A function that takes the settings and returns a table with the other fields of the definition: `image`, `version`, and the rest. |
+
+What the function returns must not hold `name`, and its `ports` must have exactly the labels of `port_labels`.
+Otherwise the hook that called the function fails with an error that names the component.
+
+berth builds the same hooks as for a whole definition, and they behave as the list above says:
+
+- **`configure` and `start`** call the function, with the settings of the run.
+- **`stop`, `status`, and `logs`** use the name alone and never call the function, so they work when the instance
+  has [no saved settings](#the-context).
+- **`ready`** calls the function and uses the `ready` field of its result. When the function fails, as it can
+  without saved settings, or returns a wrong definition, `ready` uses the check that the container was created
+  with.
+
+In both forms `berth.container_component` returns the component as a table, so the file can set more fields, such
+as `options` or `on_by_default`, and wrap a hook before it returns the table. `database.lua` wraps the configure
+hook to set a variable from the number of the port:
+
+```lua
+local configure = database.configure
+database.configure = function(settings)
+  settings = configure(settings)
+  settings.env.SITE_DB_PORT = tostring(berth.port(NAME, "db"))
+  return settings
+end
+```
+
+A file can also write every hook by hand: call `berth.container_check(definition, settings)` in the configure hook,
+and `berth.container_start`, `container_stop`, `container_status`, `container_ready`, and `container_logs`, each
+with `(definition, context)`, in the hook of the same name. `container_stop`, `container_status`, and
+`container_logs` read only the definition's `name`. `container_ready` reads only its `name` and its `ready`, so
+`{ name = "app-db" }` is enough for all four.
 
 ## Errors and broken files
 

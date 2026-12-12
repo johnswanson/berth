@@ -60,6 +60,7 @@ examples/user/                       a user directory: copy it to ~/.config/bert
   projects/site/preview.lua
   projects/site/docs.lua
   projects/site/http_server.lua      a module that both component files require
+  projects/site/database.lua
 ```
 
 The console examples of the guide come from this setup: `examples/user` copied to `~/.config/berth`, and
@@ -124,11 +125,11 @@ The example project `site`, in `projects/site/config.toml`, is the whole setup o
 
 ```toml
 paths = ["~/work/site", "~/work/site-*"]
-components = ["preview.lua", "docs.lua"]
+components = ["preview.lua", "docs.lua", "database.lua"]
 ```
 
-Its two component files share the [module](components.md#modules) `http_server.lua`, which sits beside the config
-file and is not listed.
+`preview.lua` and `docs.lua` share the [module](components.md#modules) `http_server.lua`, which sits beside the
+config file and is not listed.
 
 ## How the layers combine
 

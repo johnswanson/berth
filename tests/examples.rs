@@ -466,6 +466,26 @@ fn the_docs_and_the_preview_examples_are_built_by_the_module_that_both_require()
 }
 
 #[test]
+fn the_database_example_creates_the_container_of_the_engine_that_its_option_names() {
+    for (engine, image, inside) in [(None, "postgres:17", 5432), (Some("mysql"), "mysql:8.4", 3306)] {
+        let fixture = Fixture::at("work/site");
+        let mut args = vec!["up", "--with", "database"];
+        args.extend(engine.into_iter().flat_map(|engine| ["--site-db", engine]));
+
+        let out = fixture.run(&args);
+
+        assert!(out.contains("\ndatabase: started\n"), "{image}: {out}");
+        let port = fixture.port("database", "db")["port"].as_u64().unwrap();
+        let commands = fixture.docker.commands.borrow();
+        let create = commands.iter().find(|command| command.starts_with("docker create ")).expect("no create");
+        assert!(create.contains(&format!(" --publish 127.0.0.1:{port}:{inside} ")), "{create}");
+        assert!(create.ends_with(&format!(" {image}")), "{create}");
+        let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+        assert_eq!(environment, format!("export SITE_DB_PORT='{port}'\n"));
+    }
+}
+
+#[test]
 fn no_example_project_applies_to_another_worktree_and_up_says_that_nothing_is_configured() {
     let fixture = Fixture::at("work/site/docs");
 

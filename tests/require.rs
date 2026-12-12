@@ -251,6 +251,22 @@ fn a_module_calls_the_helpers_that_the_file_that_requires_it_can_call() {
 }
 
 #[test]
+fn a_module_calls_a_helper_that_works_everywhere_while_it_loads_for_a_component_file_and_for_a_mapper() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"web.lua\"]\nport_mapper = \"ports.lua\"\n");
+    fixture.in_repository("quoted.lua", "return berth.shell_quote(\"it's\")\n");
+    fixture.in_repository("web.lua", "return berth.process_component('web', { (require('quoted')) })\n");
+    fixture.in_repository(
+        "ports.lua",
+        "assert(require('quoted') == [['it'\\''s']])\nreturn { port = function() end }\n",
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), [r"start web: 'it'\''s'"]);
+}
+
+#[test]
 fn a_module_cannot_call_a_hook_helper_while_the_file_loads_as_the_file_cannot() {
     let fixture = Fixture::new();
     fixture.in_repository("berth.toml", "components = [\"web.lua\"]\n");
