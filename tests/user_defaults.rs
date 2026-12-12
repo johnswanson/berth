@@ -220,6 +220,27 @@ fn an_option_resolves_as_the_command_line_over_the_saved_over_the_users_default_
 }
 
 #[test]
+fn a_default_option_whose_value_is_not_among_the_choices_fails_before_any_hook_runs() {
+    let fixture = Fixture::with_config("default_options = [\"--edition\", \"starter\"]\n");
+    let calls = fixture.calls.clone();
+    let components = [fixture
+        .fake("backend")
+        .set("options", json!([{ "name": "edition", "default": "oss", "choices": ["oss", "ee"] }]))
+        .hook("configure", move |_, settings| {
+            calls.borrow_mut().push("configure backend".to_string());
+            Ok(settings.clone())
+        })];
+
+    assert_eq!(fixture.error(&components, &["up"]), "--edition starter: the value must be oss or ee");
+    assert_eq!(fixture.calls(), Vec::<String>::new());
+    assert!(!fixture.root().join(".berth").exists());
+
+    // A value of the command line takes the place of the config file's.
+    fixture.run(&components, &["up", "--edition", "ee"]).unwrap();
+    assert_eq!(fixture.calls(), ["configure backend", "start backend"]);
+}
+
+#[test]
 fn a_default_with_is_in_every_instance_until_a_without_takes_it_off_one_and_that_is_saved() {
     let fixture = Fixture::with_config("default_options = [\"--with\", \"postgres:17\"]\n");
     let components = [fixture.reader(), fixture.fake("web"), opt_in(fixture.fake("postgres"))];
