@@ -285,13 +285,25 @@ fn titled(component: &str, label: &str) -> String {
 /// What a lookup of a hook reads: the instance's ports, and, during a command
 /// that knows the declarations of its run, those declarations. It also says
 /// which components are on.
-#[derive(Default)]
 pub(crate) struct View {
     ports: Ports,
-    /// The names of the components that were on in the last `up` or
-    /// `restart`, for a view without a run.
-    saved_on: Vec<String>,
-    run: Option<Run>,
+    of: Of,
+}
+
+/// What a view is a view of, beside the ports.
+enum Of {
+    /// What the instance saved: the names of the components that were on in
+    /// the last `up` or `restart`.
+    Saved { on: Vec<String> },
+    /// A run, with its declarations.
+    Run(Run),
+}
+
+impl Default for View {
+    /// A view of an instance that has saved nothing.
+    fn default() -> View {
+        View::saved(Ports::default(), Vec::new())
+    }
 }
 
 struct Run {
@@ -306,7 +318,7 @@ impl View {
     /// Its lookups never fail. `on` holds the names of the components that
     /// were on in the last `up` or `restart`.
     pub fn saved(ports: Ports, on: Vec<String>) -> View {
-        View { ports, saved_on: on, run: None }
+        View { ports, of: Of::Saved { on } }
     }
 
     /// A view for a run in which the components named in `components` exist,
@@ -321,7 +333,7 @@ impl View {
                 .map(|declared| (declared.component.to_string(), declared.labels.to_vec()))
                 .collect(),
         };
-        View { ports, saved_on: Vec::new(), run: Some(run) }
+        View { ports, of: Of::Run(run) }
     }
 
     pub fn ports(&self) -> &Ports {
@@ -331,7 +343,7 @@ impl View {
     /// The number of the port `label` of the component `component`, or
     /// `None` when the instance has given that port no number.
     pub fn port(&self, component: &str, label: &str) -> Result<Option<u16>, Error> {
-        if let Some(run) = &self.run {
+        if let Of::Run(run) = &self.of {
             run.check_name("port lookup", component)?;
             if let Some(labels) = run.on.get(component)
                 && !labels.iter().any(|declared| declared == label)
@@ -348,7 +360,7 @@ impl View {
     /// The ports that the component `component` uses in this run, by label:
     /// none for a component that is off.
     pub fn in_use(&self, component: &str) -> Result<BTreeMap<String, u16>, Error> {
-        if let Some(run) = &self.run {
+        if let Of::Run(run) = &self.of {
             run.check_name("ports in use", component)?;
         }
         Ok(self.ports.in_use(component))
@@ -358,19 +370,21 @@ impl View {
     /// when no component has the name. Without a run: whether the component
     /// was on in the last `up` or `restart`.
     pub fn is_on(&self, component: &str) -> Result<bool, Error> {
-        let Some(run) = &self.run else {
-            return Ok(self.saved_on.iter().any(|name| name == component));
-        };
-        run.check_name("is on", component)?;
-        Ok(run.on.contains_key(component))
+        match &self.of {
+            Of::Saved { on } => Ok(on.iter().any(|name| name == component)),
+            Of::Run(run) => {
+                run.check_name("is on", component)?;
+                Ok(run.on.contains_key(component))
+            }
+        }
     }
 
     /// The names of the components that are on in this run, or, without a
     /// run, of those that were on in the last `up` or `restart`.
     pub fn on(&self) -> Vec<&str> {
-        match &self.run {
-            Some(run) => run.on.keys().map(String::as_str).collect(),
-            None => self.saved_on.iter().map(String::as_str).collect(),
+        match &self.of {
+            Of::Saved { on } => on.iter().map(String::as_str).collect(),
+            Of::Run(run) => run.on.keys().map(String::as_str).collect(),
         }
     }
 
@@ -379,7 +393,7 @@ impl View {
     /// and returned. Fails when the hook marked a port that is not a declared
     /// port of `by`.
     pub fn take_marks(&mut self, by: &str, before: &Data, after: &Data) -> Result<(), Error> {
-        let Some(run) = &self.run else { return Ok(()) };
+        let Of::Run(run) = &self.of else { return Ok(()) };
         let earlier = marks(before).unwrap_or_default();
         let marks = marks(after).ok_or_else(|| {
             Error::new(format!(
