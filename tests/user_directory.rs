@@ -725,6 +725,97 @@ fn every_helper_called_with_the_wrong_arguments_is_an_error_that_says_what_the_h
     }
 }
 
+/// A text with a single quote, a space, and a newline, as a Lua string and
+/// as itself.
+const AWKWARD: (&str, &str) = (r#""it's a\nfile name""#, "it's a\nfile name");
+
+/// What `sh` prints for `printf %s WORD`, where `word` is the content of
+/// the file `file` of the worktree, which Lua code wrote.
+fn read_back_by_sh(fixture: &Fixture, file: &str) -> String {
+    let word = std::fs::read_to_string(fixture.worktree.path().join(file)).unwrap();
+    let output = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {word}")).output().unwrap();
+    assert!(output.status.success(), "sh failed for {word}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Lua source that defines `keep(file, text)`, which writes the text to the
+/// file `file` of the fixture's worktree.
+fn keep_function(fixture: &Fixture) -> String {
+    format!(
+        "local function keep(file, text)\n\
+           local out = assert(io.open({:?} .. '/' .. file, 'w'))\n\
+           out:write(text)\n\
+           out:close()\n\
+         end\n",
+        fixture.worktree.path().to_str().unwrap()
+    )
+}
+
+#[test]
+fn shell_quote_returns_a_text_that_sh_reads_back_as_the_original() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let (lua, text) = AWKWARD;
+    fixture.write(
+        "server.lua",
+        &format!(
+            "{}return {{ name = 'server', start = function()\n\
+               keep('quoted', berth.shell_quote({lua}))\n\
+               keep('plain', berth.shell_quote('plain'))\n\
+               keep('empty', berth.shell_quote(''))\n\
+             end }}\n",
+            keep_function(&fixture)
+        ),
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(read_back_by_sh(&fixture, "quoted"), text);
+    assert_eq!(std::fs::read_to_string(fixture.worktree.path().join("plain")).unwrap(), "'plain'");
+    assert_eq!(read_back_by_sh(&fixture, "empty"), "");
+}
+
+#[test]
+fn a_helper_that_needs_no_instance_can_be_called_while_a_file_loads() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let (lua, text) = AWKWARD;
+    fixture.write(
+        "server.lua",
+        &format!(
+            "{}keep('quoted', berth.shell_quote({lua}))\nreturn {{ name = 'server' }}\n",
+            keep_function(&fixture)
+        ),
+    );
+
+    fixture.run(&["status"]).unwrap();
+
+    assert_eq!(read_back_by_sh(&fixture, "quoted"), text);
+}
+
+#[test]
+fn shell_quote_called_with_anything_but_one_text_is_an_error_that_says_what_it_takes() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    for arguments in ["", "7", "{ 'a' }", "nil", "'a', 'b'"] {
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.shell_quote({arguments}) end }}\n"),
+        );
+        assert_eq!(fixture.error(&["up"]), "berth.shell_quote takes a text", "in a hook: {arguments}");
+
+        let server = fixture.write(
+            "server.lua",
+            &format!("berth.shell_quote({arguments})\nreturn {{ name = 'server' }}\n"),
+        );
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!("{}: berth.shell_quote takes a text", server.display()),
+            "while the file loads: {arguments}"
+        );
+    }
+}
+
 /// A fixture whose user directory lists two files that each add the option
 /// `--mode`: `first.lua`, with the component `first`, and `second.lua`, with
 /// the component `second`. Returns the fixture and the error that names the

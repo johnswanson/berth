@@ -2,8 +2,8 @@
 //! evaluates to one description or to a list of descriptions. A function in a
 //! description becomes a hook that calls the function.
 //!
-//! Lua code reaches the engine's helpers through the global table `berth`,
-//! which has one function for each helper of [`HELPERS`].
+//! Lua code reaches berth's helpers through the global table `berth`, which
+//! has one function for each helper of [`HELPERS`].
 
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
 
 use crate::component::{Data, Description, Hook};
 use crate::container::Definition;
-use crate::helpers::{Call, HELPERS};
+use crate::helpers::{Call, HELPERS, Place};
 use crate::Error;
 
 /// Run in each interpreter once the table `berth` exists. Defines
@@ -149,10 +149,12 @@ function error(message, level)
 end
 "#;
 
-/// A new interpreter with the table `berth`, in which each helper fails
-/// until a hook runs. Returns the interpreter and the function that
-/// [`PROCESS_COMPONENT`] returns.
-fn interpreter() -> mlua::Result<(Lua, Function)> {
+/// A new interpreter with the table `berth`, for a file that is loaded for
+/// the worktree at `root`, which is `None` when the command runs in no
+/// worktree. A helper that works everywhere works from the start, and each
+/// other helper fails until a hook runs. Returns the interpreter and the
+/// function that [`PROCESS_COMPONENT`] returns.
+fn interpreter(root: Option<&Path>) -> mlua::Result<(Lua, Function)> {
     let lua = Lua::new();
     lua.load(PRELUDE).set_name("=berth").exec()?;
     let berth = lua.create_table()?;
@@ -162,6 +164,14 @@ fn interpreter() -> mlua::Result<(Lua, Function)> {
                 let message = format!("berth.{} can be called only from a hook", helper.name);
                 lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
                     Err(mlua::Error::runtime(message.clone()))
+                })?
+            }
+            Call::Everywhere(call) => {
+                let place = Place { root: root.map(Path::to_path_buf) };
+                lua.create_function(move |lua, arguments: MultiValue| {
+                    let result = call(&place, &plain(lua, arguments)?)
+                        .map_err(|failure| mlua::Error::external(helper.error(failure)))?;
+                    to_lua(lua, &result)
                 })?
             }
         };
@@ -178,15 +188,16 @@ fn interpreter() -> mlua::Result<(Lua, Function)> {
     Ok((lua, process_component))
 }
 
-/// Evaluates the Lua file at `path` in an interpreter of its own. Returns
-/// the interpreter, the last part of the file's name, and the value that the
-/// file returned. An error does not name the file: the caller adds the name.
-fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
+/// Evaluates the Lua file at `path` in an interpreter of its own, for the
+/// worktree at `root`. Returns the interpreter, the last part of the file's
+/// name, and the value that the file returned. An error does not name the
+/// file: the caller adds the name.
+fn evaluate(path: &Path, root: Option<&Path>) -> Result<(Lua, String, Value), Error> {
     let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
     let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     let evaluate = || -> mlua::Result<(Lua, Value)> {
-        let (lua, _) = interpreter()?;
+        let (lua, _) = interpreter(root)?;
         let value = lua.load(source).set_name(format!("={file}")).eval()?;
         Ok((lua, value))
     };
@@ -199,7 +210,7 @@ fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
 /// returns, without the check of the arguments.
 pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
     let table = || -> mlua::Result<(Lua, Table)> {
-        let (lua, process_component) = interpreter()?;
+        let (lua, process_component) = interpreter(None)?;
         let table = process_component.call((name, command))?;
         Ok((lua, table))
     };
@@ -208,10 +219,12 @@ pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
     made.expect("berth's own Lua text makes the description of a process component")
 }
 
-/// Loads the Lua file at `path`, and returns the descriptions that it defines,
-/// unchecked. An error does not name the file: the caller adds the name.
-pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
-    let (lua, file, value) = evaluate(path)?;
+/// Loads the Lua file at `path` for the worktree at `root`, which is `None`
+/// when the command runs in no worktree, and returns the descriptions that
+/// the file defines, unchecked. An error does not name the file: the caller
+/// adds the name.
+pub(crate) fn load(path: &Path, root: Option<&Path>) -> Result<Vec<Description>, Error> {
+    let (lua, file, value) = evaluate(path, root)?;
 
     let Value::Table(table) = value else {
         return Err(Error::new(format!(
@@ -239,14 +252,15 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
     Ok(descriptions)
 }
 
-/// Loads the Lua file at `path`, which defines a port mapper, and returns the
-/// mapper's description, unchecked. A function of the description becomes a
-/// hook that takes a record with `settings`, `component`, and `label`, and
-/// calls the function with those three values. The functions of the table
-/// `berth` cannot be called from it. An error does not name the file: the
-/// caller adds the name.
-pub(crate) fn load_mapper(path: &Path) -> Result<Description, Error> {
-    let (lua, file, value) = evaluate(path)?;
+/// Loads the Lua file at `path`, which defines a port mapper, for the
+/// worktree at `root`, which is `None` when the command runs in no worktree.
+/// Returns the mapper's description, unchecked. A function of the
+/// description becomes a hook that takes a record with `settings`,
+/// `component`, and `label`, and calls the function with those three values.
+/// Of the functions of the table `berth`, it can call those that work
+/// everywhere. An error does not name the file: the caller adds the name.
+pub(crate) fn load_mapper(path: &Path, root: Option<&Path>) -> Result<Description, Error> {
+    let (lua, file, value) = evaluate(path, root)?;
     match value {
         Value::Table(table) => description(&lua, &file, &table, "port mapper", mapper_function),
         other => Err(Error::new(format!(
@@ -300,7 +314,7 @@ fn description(
 
 /// A hook that calls `function` with the hook's argument, and returns what
 /// `function` returns. While `function` runs, the functions of the table
-/// `berth` call the helpers.
+/// `berth` that work only in a hook call their helpers.
 fn hook(lua: Lua, file: &str, field: &str, function: Function) -> Hook {
     let (file, field) = (file.to_string(), field.to_string());
     Hook::new(move |helpers, argument| {
@@ -309,13 +323,11 @@ fn hook(lua: Lua, file: &str, field: &str, function: Function) -> Hook {
             let berth: Table = lua.globals().get("berth")?;
             lua.scope(|scope| {
                 for helper in HELPERS {
-                    let Call::InHook(call) = helper.call;
+                    let Call::InHook(call) = helper.call else {
+                        continue;
+                    };
                     let function = scope.create_function(move |lua, arguments: MultiValue| {
-                        let arguments = arguments
-                            .into_iter()
-                            .map(|argument| lua.from_value(argument))
-                            .collect::<mlua::Result<Vec<Data>>>()?;
-                        let result = call(helpers, &arguments)
+                        let result = call(helpers, &plain(lua, arguments)?)
                             .map_err(|failure| mlua::Error::external(helper.error(failure)))?;
                         to_lua(lua, &result)
                     })?;
@@ -355,6 +367,11 @@ fn mapper_function(lua: Lua, file: &str, field: &str, function: Function) -> Hoo
             ))
         })
     })
+}
+
+/// The arguments of a Lua call as plain data.
+fn plain(lua: &Lua, arguments: MultiValue) -> mlua::Result<Vec<Data>> {
+    arguments.into_iter().map(|argument| lua.from_value(argument)).collect()
 }
 
 /// Plain data as a Lua value. Nothing becomes `nil`.

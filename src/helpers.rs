@@ -4,6 +4,7 @@
 //! it does. The check of the arguments of a call, and the message that says
 //! what the helper takes, come from the declaration.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::json;
@@ -29,6 +30,21 @@ pub(crate) enum Call {
     /// the arguments of the Lua call, as plain data, and returns the result
     /// of the Lua call.
     InHook(fn(&Helpers<'_>, &[Data]) -> Result<Data, Failure>),
+    /// The helper needs no instance, so it can be called everywhere: while
+    /// a file loads, in a hook, and in the function of a port mapper. The
+    /// function takes the arguments of the Lua call, as plain data, and
+    /// returns the result of the Lua call.
+    Everywhere(fn(&Place, &[Data]) -> Result<Data, Failure>),
+}
+
+/// What a helper that works everywhere knows about the Lua file that calls
+/// it.
+pub(crate) struct Place {
+    /// The canonical path of the root of the worktree that the file was
+    /// loaded for, against which a helper resolves a relative path. `None`
+    /// when the command runs in no worktree.
+    #[expect(dead_code, reason = "the first reader is the file helpers of mb-2hj.3")]
+    pub(crate) root: Option<PathBuf>,
 }
 
 /// Why a call of a helper failed.
@@ -192,32 +208,42 @@ impl Argument for Timeout {
     }
 }
 
-/// Declares [`HELPERS`]. Each declaration has this form:
+/// Declares [`HELPERS`]. Each declaration has one of these forms:
 ///
 /// ```text
 /// /// What the helper does and returns.
 /// hook NAME(HELPERS, ARGUMENT: KIND, ...) { BODY }
+///
+/// /// What the helper does and returns.
+/// everywhere NAME(PLACE, ARGUMENT: KIND, ...) { BODY }
 /// ```
 ///
-/// `hook` says that the helper can be called only while a hook runs. `NAME`
-/// is the name in the table `berth`. `HELPERS` names the [`Helpers`] of the
-/// running hook in `BODY`. Each `KIND` is a type with [`Argument`], and
-/// `ARGUMENT` names its value in `BODY`. `BODY` is the result of the Lua
-/// call, a `Result<Data, Failure>`, so `?` passes an [`Error`] on.
+/// `hook` says that the helper can be called only while a hook runs, and
+/// `HELPERS` names the [`Helpers`] of the running hook in `BODY`.
+/// `everywhere` says that the helper needs no instance and can be called
+/// everywhere, and `PLACE` names the [`Place`] of the calling file in
+/// `BODY`.
+///
+/// `NAME` is the name in the table `berth`. Each `KIND` is a type with
+/// [`Argument`], and `ARGUMENT` names its value in `BODY`. `BODY` is the
+/// result of the Lua call, a `Result<Data, Failure>`, so `?` passes an
+/// [`Error`] on.
 ///
 /// A call fails with [`Helper::usage`] when an argument is not of its kind,
 /// and when the call gives more arguments than the declaration has.
 macro_rules! helpers {
+    (@hook) => { Call::InHook };
+    (@everywhere) => { Call::Everywhere };
     ($(
         $(#[$doc:meta])*
-        hook $name:ident($helpers:ident $(, $argument:ident: $kind:ty)* $(,)?) $body:block
+        $where:ident $name:ident($given:ident $(, $argument:ident: $kind:ty)* $(,)?) $body:block
     )*) => {
         /// Every helper, in the order of the declarations.
         pub(crate) const HELPERS: &[Helper] = &[$(
             Helper {
                 name: stringify!($name),
                 takes: &[$((<$kind as Argument>::PHRASE, <$kind as Argument>::NOTE)),*],
-                call: Call::InHook(|$helpers, arguments| {
+                call: helpers!(@$where)(|$given, arguments| {
                     let mut arguments = arguments.iter();
                     $(
                         let Some($argument) = <$kind as Argument>::take(arguments.next()) else {
@@ -235,6 +261,15 @@ macro_rules! helpers {
 }
 
 helpers! {
+    /// `berth.shell_quote(text)`. Returns the text in single quotes, which
+    /// `sh` reads as one word that is the text.
+    everywhere shell_quote(_place, text: Text) {
+        // Nothing is special to `sh` within single quotes, and a single
+        // quote cannot stand there. So each single quote of the text closes
+        // the quotes, stands escaped, and opens them again.
+        Ok(json!(format!("'{}'", text.replace('\'', r"'\''"))))
+    }
+
     /// `berth.listens(host, port [, timeout])`: whether something accepts a
     /// TCP connection on the port within the timeout, a number of seconds
     /// that is 0.25 when absent. Returns true or false, and raises an error

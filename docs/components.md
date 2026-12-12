@@ -269,16 +269,27 @@ The hook gets each secret as a fingerprint, which changes when the secret does.
 
 ## The helpers
 
-Lua code calls berth through the global table `berth`. Two functions build a component while the file loads. The
-others work only inside a hook: called while the file loads, each fails with `berth.NAME can be called only from a
-hook`.
+Lua code calls berth through the global table `berth`. Its functions are of three kinds:
+
+- Two functions build a component while the file loads.
+- A helper that needs no instance works everywhere: while the file loads, in a hook, and in a
+  [port mapper file](port-mappers.md).
+- A helper that needs the instance works only in a hook. Called while the file loads, or in a port mapper file, it
+  fails with `berth.NAME can be called only from a hook`.
+
+A helper that is called with the wrong arguments fails with a message that says what it takes, such as
+`berth.shell_quote takes a text`.
 
 | While the file loads | Returns |
 |---|---|
 | `berth.process_component(name, command)` | A component that is the one process `command`. |
 | `berth.container_component(definition)` | A component that is one container. |
 
-| In a hook | What it does |
+| Everywhere | Returns |
+|---|---|
+| `berth.shell_quote(text)` | The text in single quotes, which `sh` reads as one word that is the text, whatever characters the text has. |
+
+| Only in a hook | What it does |
 |---|---|
 | `berth.start_process(component, command)` | Starts `command`, a list of the program and its arguments, in the background as a process of the component. Returns the process id. |
 | `berth.has_processes(component)` | Returns whether the component has a process. |
@@ -293,6 +304,10 @@ hook`.
 | `berth.container_check`, `container_start`, `container_stop`, `container_status`, `container_ready`, `container_logs` | The hooks of a container component, for a file that writes its own hooks around them. See [Containers](#containers). |
 
 Notes on the helpers:
+
+- **`berth.shell_quote`** is for a command line that a shell reads, such as the argument of `sh -c`:
+  `{ "sh", "-c", "exec serve --dir " .. berth.shell_quote(dir) }`. A command that is a list of the program and its
+  arguments, without a shell, needs no quotes.
 
 - **A started process** runs in the worktree's root, without input, with its output and errors in the component's
   log file. Its environment is the environment of `berth up`, without the variables that `env_remove` names, then
