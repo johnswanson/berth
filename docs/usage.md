@@ -20,6 +20,7 @@ repository at `~/work/app`, and the example user directory, whose project `app` 
 | `berth restart NAME` | Stops and starts the component NAME with the saved options, and leaves the others alone. |
 | `berth stop` | Stops every process of the instance, and keeps its files. |
 | `berth down` | Stops the instance and deletes its directory: saved options, ports, logs, and data. |
+| `berth list` | Lists the instances of the worktree's repository, and with `--all` every instance. |
 
 `berth --help` prints the commands and their options, then the options that the components add, the components
 under the files that define them, and your projects with whether each applies to the worktree. A command that fails prints `berth: MESSAGE` to its errors and exits with the status 1. berth never reads its input,
@@ -125,6 +126,46 @@ removes its container and the container's data), removes the memory limit, and d
 instance ran.
 
 [What stop and down guarantee](#what-stop-and-down-guarantee) says which processes they find.
+
+### list
+
+`berth list` prints one line for each instance of the repository of the worktree: the identity of the instance, the
+path of its worktree, and `running:` with the names of its components, or `stopped`. A repository is the worktrees
+that share one git directory: a main checkout and its linked worktrees. Two separate clones of one remote are two
+repositories.
+
+```console
+$ berth list
+app-5156402c      ~/work/app      running: db, web
+app-fix-0c1d2e3f  ~/work/app-fix  stopped
+app-old-9f8e7d6c  ~/work/app-old  stopped (the worktree is deleted)
+```
+
+An instance is listed from its first `up` until `down`, so the list shows the instances that you have not removed
+yet. A stopped instance stays listed. So does an instance whose worktree was deleted, which the line marks, and an
+instance whose directory was deleted by hand. The lines are in the order of the worktrees' paths.
+
+`berth list --all` lists the instances of every repository. Plain `berth list` fails outside a worktree, and
+`berth list --all` works in any directory.
+
+`list` runs no hook of a component. It counts an instance as running when the instance has a process, or when the
+instance saved the state of a component that was started and not stopped. So `list` can say `running` of a
+component whose container was stopped by hand, where `status`, which asks the component, says `stopped`.
+
+`berth list --json` prints the same instances as one JSON array. Each object has the fields `identity`, `root`
+(the path of the worktree), `instance_dir`, `state` (`running` or `stopped`), `components` (the names of the
+components that run), and `processes` (each with `pid` and `component`):
+
+```sh
+berth list --all --json | jq -r '.[] | select(.state == "stopped") | .root'
+```
+
+berth reads the list from a record that it keeps outside the worktrees: one file for each instance, in
+`berth/instances` under `$XDG_STATE_HOME` when that holds an absolute path, else under `~/.local/state`. `up`
+writes the file and `down` removes it; no other command changes the record. An instance that was started by a
+version of berth without the record is listed after its next `up`. When `up` cannot write the file, it starts the
+instance and then fails with the reason. When the environment has neither `XDG_STATE_HOME` nor `HOME`, `up` records
+nothing, and `list` fails and says so.
 
 ## Saved options
 

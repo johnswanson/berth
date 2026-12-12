@@ -20,12 +20,14 @@ use crate::options::{OptionSet, Spec, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
+use crate::record::Record;
 use crate::state::{self, State};
-use crate::worktree::{INSTANCE_DIR, ignore_instance_dir};
+use crate::worktree::{INSTANCE_DIR, ignore_instance_dir, repository_git_dir};
 use crate::{Error, help, identity_for_root, memory};
 
 mod containers;
 mod down;
+mod list;
 mod logs;
 mod status;
 
@@ -143,6 +145,30 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         // may be why an option is unknown.
         Err(error) => return Err(checked.err().or(config.error).unwrap_or(error)),
     };
+    // `list` reads the record and no configuration, so a broken file of a
+    // layer does not make it fail.
+    if subcommand == Subcommand::List {
+        let repository = match (options.all, root) {
+            (true, _) => None,
+            (false, None) => {
+                return Err(Error::new(
+                    "the current directory is not in a git worktree, so it has no repository whose \
+                     instances to list: berth list --all lists every instance",
+                ));
+            }
+            (false, Some(root)) => {
+                let root = root?;
+                Some(repository_git_dir(&root).ok_or_else(|| {
+                    Error::new(format!(
+                        "{} is not the root of a git worktree, so it has no repository whose \
+                         instances to list: berth list --all lists every instance",
+                        root.display()
+                    ))
+                })?)
+            }
+        };
+        return list::list(repository.as_deref(), options.json, invocation.env, invocation.containment, invocation.out);
+    }
     // Each list is checked alone, so that an error names its file. An option
     // of a component that was replaced is read, so that its value is not
     // taken for a word of its own, and then left out. A later layer's value
@@ -233,7 +259,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
             let name = options.component.as_deref().expect("parse requires the name");
             instance.restart(&components, name, invocation.out)
         }
-        Subcommand::Help => unreachable!("handled above"),
+        Subcommand::List | Subcommand::Help => unreachable!("handled above"),
     };
     // Every error of a command leaves here, so no message holds a secret.
     let result = result.map_err(|e| Error::new(instance.environment.borrow().redact(&e.to_string())));
@@ -600,7 +626,7 @@ impl Instance<'_> {
     }
 
     fn state_file(&self) -> PathBuf {
-        self.dir.join("state.json")
+        state::file_in(&self.dir)
     }
 
     /// The file that receives the output of the processes of the component
@@ -937,6 +963,9 @@ impl Instance<'_> {
                 ),
             )?;
         }
+        // The instance exists from here on, so the record gets it before a
+        // start can fail.
+        let recorded = self.record();
         if let Some(warning) = self.containment.warning() {
             print(out, &format!("warning: {warning}\n"))?;
         }
@@ -953,7 +982,20 @@ impl Instance<'_> {
         if options.wait {
             self.wait_until_ready(&run.ordered, timeout, &run.settings, &run.state, &since)?;
         }
-        Ok(())
+        recorded.map_err(|e| Error::new(format!("the instance is up, and berth list will not show it: {e}")))
+    }
+
+    /// Writes the instance into the record of instances, which `list`
+    /// reads. Does nothing when the environment does not say where the
+    /// record is.
+    fn record(&self) -> Result<(), Error> {
+        let record = Record {
+            identity: self.identity.clone(),
+            root: self.root.clone(),
+            instance_dir: self.dir.clone(),
+            git_dir: repository_git_dir(&self.root),
+        };
+        record.write(self.env)
     }
 
     /// Carries out `plan`: stops the processes of the components that are

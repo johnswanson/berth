@@ -83,6 +83,15 @@ fn git_ignores(root: &Path, path: &Path, env: &BTreeMap<String, String>) -> bool
 /// Returns the path of the exclude file that git reads for the worktree at
 /// `root`, which for a linked worktree lies in the main repository.
 fn exclude_file(root: &Path) -> Option<PathBuf> {
+    Some(shared_git_dir(root)?.join("info").join("exclude"))
+}
+
+/// Returns the git directory that the worktree at `root` shares with the
+/// other worktrees of its repository: for a main checkout its `.git`
+/// directory, and for a linked worktree that of the main checkout. The path
+/// is as the files of git give it, and so is not canonical. Returns `None`
+/// when `root` has no `.git` entry that names a git directory.
+fn shared_git_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git
@@ -91,9 +100,17 @@ fn exclude_file(root: &Path) -> Option<PathBuf> {
         let pointer = std::fs::read_to_string(&dot_git).ok()?;
         root.join(pointer.lines().next()?.strip_prefix("gitdir:")?.trim())
     };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+    Some(match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(relative) => git_dir.join(relative.trim()),
         Err(_) => git_dir,
-    };
-    Some(common_dir.join("info").join("exclude"))
+    })
+}
+
+/// Returns the git directory of the repository of the worktree at `root`,
+/// as a canonical path: two worktrees are of one repository when they have
+/// the same one. Returns `None` when `root` is not the root of a git
+/// worktree.
+pub(crate) fn repository_git_dir(root: &Path) -> Option<PathBuf> {
+    let shared = shared_git_dir(root)?;
+    Some(shared.canonicalize().unwrap_or(shared))
 }

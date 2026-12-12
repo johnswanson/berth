@@ -23,6 +23,7 @@ mod projects;
 mod remotes;
 mod order;
 mod ready;
+mod record;
 mod state;
 mod versions;
 mod worktree;

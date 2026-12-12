@@ -82,6 +82,12 @@ impl State {
     }
 }
 
+/// The file that holds the state of the instance whose directory is
+/// `instance_dir`.
+pub(crate) fn file_in(instance_dir: &Path) -> std::path::PathBuf {
+    instance_dir.join("state.json")
+}
+
 /// Reads the JSON value in `file`, or `None` when there is no such file.
 pub(crate) fn load(file: &Path) -> Result<Option<Data>, Error> {
     let Some(text) = crate::files::read_if_present(file)? else { return Ok(None) };

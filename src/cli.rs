@@ -16,6 +16,7 @@ pub(crate) enum Subcommand {
     Down,
     Logs,
     Restart,
+    List,
     Help,
 }
 
@@ -101,6 +102,10 @@ Commands:
   restart NAME
           Stop and start the component NAME, with the options that the
           instance saved, and leave the other components as they are
+  list    List the instances of the repository of the worktree, one line for
+          each: its identity, its worktree, and running with the names of
+          its components, or stopped. An instance is listed from its first
+          up until down, also when its worktree is deleted
 "
     section "\nOptions of up, which the instance saves for the next up:\n", Some(Subcommand::Up), saved: true {
         "with", Takes::Value(|options, value| options.saved.add_with(value)), "  --with NAME[:VERSION]  Turn on the component NAME
@@ -166,6 +171,17 @@ Commands:
                          component stops
 ";
     }
+    section "\nOptions of list:\n", Some(Subcommand::List), saved: false {
+        "all", Takes::Nothing(|options| options.all = true), "  --all                  List the instances of every repository. Works
+                         outside a worktree
+";
+        "json", Takes::Nothing(|options| options.json = true), "  --json                 Print one JSON array with one object for each
+                         instance, with the fields identity, root,
+                         instance_dir, state (running or stopped), components
+                         (the names of those that run), and processes (each
+                         with pid and component)
+";
+    }
     section "\nOptions:\n", None, saved: false {
         "root", Takes::Special, "  --root PATH  Act on the worktree at PATH, not the one that contains the
                current directory. status, stop, and down also act on the
@@ -199,8 +215,10 @@ pub(crate) struct Options {
     pub tail: Option<usize>,
     /// Whether `logs` got `--follow`.
     pub follow: bool,
-    /// Whether `status` got `--json`.
+    /// Whether `status` or `list` got `--json`.
     pub json: bool,
+    /// Whether `list` got `--all`.
+    pub all: bool,
     /// The options for one run that were given, by name.
     one_run: Vec<&'static str>,
 }
@@ -288,6 +306,7 @@ pub(crate) fn parse(
                     Some("down") => Subcommand::Down,
                     Some("logs") => Subcommand::Logs,
                     Some("restart") => Subcommand::Restart,
+                    Some("list") => Subcommand::List,
                     _ => return Err(usage_error(format!("unknown command {word:?}"))),
                 });
             }

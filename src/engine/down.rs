@@ -5,7 +5,7 @@ use std::io::Write;
 use serde_json::json;
 
 use super::{Instance, STOP_GRACE, all_in_order, print};
-use crate::Error;
+use crate::{Error, record};
 use crate::component::{Component, Data};
 use crate::state::State;
 
@@ -44,9 +44,10 @@ impl Instance<'_> {
 
     /// Removes the instance: stops it as [`Instance::stop_all`] does, with
     /// each stop hook told that `down` is removing the instance, then removes
-    /// the memory limit and deletes the instance directory. When a stop hook
-    /// fails, the directory is kept, so that the next `down` gives the hooks
-    /// the saved settings and state again.
+    /// the memory limit, deletes the instance directory, and removes the
+    /// instance from the record of instances. When a stop hook fails, the
+    /// directory and the record are kept, so that the next `down` gives the
+    /// hooks the saved settings and state again.
     pub(super) fn down(&self, components: &[Component], out: &mut dyn Write) -> Result<(), Error> {
         self.stop_all(components, true)?;
         self.containment.limit_memory(&self.identity, None)?;
@@ -56,6 +57,7 @@ impl Instance<'_> {
             }
             _ => {}
         }
+        record::remove(&self.identity, self.env)?;
         print(out, &format!("removed {}: deleted {}\n", self.identity, self.dir.display()))
     }
 }
