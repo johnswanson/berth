@@ -113,7 +113,8 @@ output.
 ### restart
 
 `berth restart NAME` stops and starts one component with the options that the instance saved. It takes no options
-and does not wait for readiness. It fails for a component that is off or that only configures.
+and does not wait for readiness. It fails for a component that is off or that only configures. For a component that its `on_with` field turned off,
+the error names the other component.
 
 ### stop and down
 
@@ -252,6 +253,7 @@ instance keeps:
 |---|---|
 | `options.json` | The saved options. |
 | `ports.json` | Every port that the instance has given out. |
+| `selection.json` | The names of the components that were on in the last `up` or `restart`. |
 | `settings.json` | The settings of the last `up` or `restart`, with `[secret NAME]` in place of each secret. |
 | `state.json` | What each running component's start returned. `stop` removes it. |
 | `env` | The [environment file](#the-environment-file). |
@@ -278,6 +280,7 @@ components set for the instance's processes, as lines that a shell sources.
 
 ```console
 $ cat .berth/env
+export API_HOST='staging.example.com'
 export APP_ENV='development'
 export APP_URL='http://127.0.0.1:20300'
 $ . .berth/env
@@ -294,6 +297,7 @@ The built-in component `mise` is off unless `berth up --with mise` turns it on. 
 ```toml
 # >>> berth: the environment of this worktree's instance. berth rewrites and removes this block. >>>
 [env]
+API_HOST = "staging.example.com"
 APP_ENV = "development"
 APP_URL = "http://127.0.0.1:20300"
 # <<< berth <<<

@@ -134,6 +134,7 @@ text_arguments! {
     ComponentName: "a component's name";
     PortLabel: "a port's label";
     Text: "a text";
+    ValueKey: "a key of the table [values]";
     Host: "a host";
     Url: "a URL of the form http://HOST[:PORT][/PATH], without a user name",
         with the note "https is not supported";
@@ -478,10 +479,22 @@ helpers! {
         Ok(json!(helpers.ports_in_use(component)?))
     }
 
+    /// `berth.is_on(component)`, for a configure hook and every later hook.
+    /// Returns true or false: whether the component is on.
+    hook is_on(helpers, component: ComponentName) {
+        Ok(json!(helpers.is_on(component)?))
+    }
+
     /// `berth.mark_port_unused(settings, component, label)`. Returns the
     /// settings with the port marked unused for the run.
     hook mark_port_unused(helpers, settings: Settings, component: ComponentName, label: PortLabel) {
         Ok(helpers.mark_port_unused(settings, component, label))
+    }
+
+    /// `berth.required_value(settings, key)`. Returns the value of the key
+    /// in the settings' values, and fails when the values have no such key.
+    hook required_value(helpers, settings: Settings, key: ValueKey) {
+        Ok(helpers.required_value(settings, key)?)
     }
 
     /// `berth.has_processes(component)`. Returns true or false.

@@ -91,10 +91,126 @@ return process_component
 /// `status`, `ready`, and `logs`. The file can change the table before it
 /// returns it. Each hook calls the `berth.container_*` function of its name
 /// with the definition, so a file can also write its own hooks around those
-/// functions, with a definition that it computes from the settings.
+/// functions.
+///
+/// In its second form, the argument is a table with `definition`, a function
+/// that takes the settings and returns a definition without `name`; `name`,
+/// text, the name of the component; and `port_labels`, a list of the labels
+/// of the definition's ports, which is empty when absent. The description is
+/// the same, with these differences: `configure` and `start` call the
+/// function with the settings and fail, with an error that names the
+/// component, when the result holds `name` or when its `ports` have other
+/// labels than `port_labels`; `stop`, `status`, and `logs` pass a definition
+/// that holds only the name; and `ready` passes that definition too when the
+/// function or the check of its result fails.
 const CONTAINER_COMPONENT: &str = r#"
 local check = ...
+local function noun(value)
+  if value == nil then
+    return "nothing"
+  elseif type(value) == "string" then
+    return "text"
+  end
+  return "a " .. type(value)
+end
+-- The labels of the list `labels`, each in quotes, with commas between them.
+local function quoted(labels)
+  local texts = {}
+  for index, label in ipairs(labels) do
+    texts[index] = '"' .. label .. '"'
+  end
+  return table.concat(texts, ", ")
+end
+local function computed_component(form)
+  local usage = "berth.container_component takes a container definition, or a table with "
+    .. '"name", the name of the component, "port_labels", a list of the labels of the '
+    .. 'container\'s ports, and "definition", a function that takes the settings and returns '
+    .. "the rest of the container definition"
+  local name = form.name
+  local port_labels = form.port_labels or {}
+  if type(name) ~= "string" or name == "" or type(port_labels) ~= "table"
+    or type(form.definition) ~= "function" then
+    error(usage)
+  end
+  for field in pairs(form) do
+    if field ~= "name" and field ~= "port_labels" and field ~= "definition" then
+      error(usage)
+    end
+  end
+  local listed = {}
+  for key, label in pairs(port_labels) do
+    if type(key) ~= "number" or type(label) ~= "string" then
+      error(usage)
+    end
+    listed[#listed + 1] = label
+  end
+  table.sort(listed)
+  local returned = 'component ' .. name .. ': the function "definition" of berth.container_component '
+  -- The whole definition of a run with `settings`. Fails when the function
+  -- returns a name, or ports with other labels than `port_labels`.
+  local function definition(settings)
+    local rest = form.definition(settings)
+    if type(rest) ~= "table" then
+      error(returned .. "must return a table, the container definition without its name, and "
+        .. "it returned " .. noun(rest))
+    end
+    if rest.name ~= nil then
+      error(returned .. 'returned a definition with the field "name", and the container has '
+        .. "the name of its component")
+    end
+    local labels = {}
+    for label in pairs(type(rest.ports) == "table" and rest.ports or {}) do
+      labels[#labels + 1] = tostring(label)
+    end
+    table.sort(labels)
+    if table.concat(labels, "\n") ~= table.concat(listed, "\n") then
+      local ports = "no port"
+      if #labels > 0 then
+        ports = (#labels == 1 and "the port " or "the ports ") .. quoted(labels)
+      end
+      error(returned .. "returned a definition with " .. ports .. ', and "port_labels" lists '
+        .. (#listed == 0 and "nothing" or quoted(listed)) .. ": the two must have the same labels")
+    end
+    local made = { name = name }
+    for field, value in pairs(rest) do
+      made[field] = value
+    end
+    return made
+  end
+  return {
+    name = name,
+    on_by_default = false,
+    ports = port_labels,
+    configure = function(settings)
+      berth.container_check(definition(settings), settings)
+      return settings
+    end,
+    restart_value = function(settings)
+      return { container = name }
+    end,
+    start = function(context)
+      return berth.container_start(definition(context.settings), context)
+    end,
+    stop = function(context)
+      berth.container_stop({ name = name }, context)
+    end,
+    status = function(context)
+      return berth.container_status({ name = name }, context)
+    end,
+    ready = function(context)
+      -- The function fails when the instance has no saved settings.
+      local made, computed = pcall(definition, context.settings)
+      return berth.container_ready(made and computed or { name = name }, context)
+    end,
+    logs = function(context)
+      berth.container_logs({ name = name }, context)
+    end,
+  }
+end
 function berth.container_component(definition)
+  if type(definition) == "table" and definition.definition ~= nil then
+    return computed_component(definition)
+  end
   check(definition)
   local labels = {}
   for label in pairs(definition.ports or {}) do
@@ -238,16 +354,54 @@ fn interpreter(root: Option<&Path>) -> mlua::Result<(Lua, Function)> {
     Ok((lua, process_component))
 }
 
+/// Makes `require(NAME)` in `lua` load the file `NAME.lua` of the directory
+/// `modules`, and nothing else: no path of Lua's own is searched. `NAME` is
+/// the name of the file without `.lua` and without a directory. As in every
+/// Lua, `require` runs a module once for each interpreter and then returns
+/// the same value, and gives the module its name and its path as arguments.
+fn require_from(lua: &Lua, modules: &Path) -> mlua::Result<()> {
+    let modules = modules.to_path_buf();
+    let searcher = lua.create_function(move |lua, name: String| {
+        if name.is_empty() || name.contains(['.', '/', '\\']) {
+            return Err(mlua::Error::runtime(format!(
+                "require(\"{name}\"): the name of a module is the name of a file in {} without \
+                 \".lua\", and it has no directory",
+                modules.display()
+            )));
+        }
+        let file = format!("{name}.lua");
+        let path = modules.join(&file);
+        let source = std::fs::read(&path).map_err(|e| {
+            mlua::Error::runtime(match e.kind() {
+                std::io::ErrorKind::NotFound => format!(
+                    "require(\"{name}\"): there is no file {file} in {}, the directory of the \
+                     config file, which is the only directory that require searches",
+                    modules.display()
+                ),
+                _ => format!("require(\"{name}\"): {}: {e}", path.display()),
+            })
+        })?;
+        let loader = lua.load(source).set_name(format!("={file}")).into_function()?;
+        Ok((loader, path.to_string_lossy().into_owned()))
+    })?;
+    let package: Table = lua.globals().get("package")?;
+    package.set("searchers", [searcher])?;
+    package.set("path", "")?;
+    package.set("cpath", "")
+}
+
 /// Evaluates the Lua file at `path` in an interpreter of its own, for the
-/// worktree at `root`. Returns the interpreter, the last part of the file's
-/// name, and the value that the file returned. An error does not name the
-/// file: the caller adds the name.
-fn evaluate(path: &Path, root: Option<&Path>) -> Result<(Lua, String, Value), Error> {
+/// worktree at `root`. In the interpreter, `require` loads the modules of
+/// the directory `modules`. Returns the interpreter, the last part of the
+/// file's name, and the value that the file returned. An error does not name
+/// the file: the caller adds the name.
+fn evaluate(path: &Path, root: Option<&Path>, modules: &Path) -> Result<(Lua, String, Value), Error> {
     let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
     let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     let evaluate = || -> mlua::Result<(Lua, Value)> {
         let (lua, _) = interpreter(root)?;
+        require_from(&lua, modules)?;
         let value = lua.load(source).set_name(format!("={file}")).eval()?;
         Ok((lua, value))
     };
@@ -271,10 +425,11 @@ pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
 
 /// Loads the Lua file at `path` for the worktree at `root`, which is `None`
 /// when the command runs in no worktree, and returns the descriptions that
-/// the file defines, unchecked. An error does not name the file: the caller
-/// adds the name.
-pub(crate) fn load(path: &Path, root: Option<&Path>) -> Result<Vec<Description>, Error> {
-    let (lua, file, value) = evaluate(path, root)?;
+/// the file defines, unchecked. In the file, `require(NAME)` loads the file
+/// `NAME.lua` of the directory `modules`. An error does not name the file:
+/// the caller adds the name.
+pub(crate) fn load(path: &Path, root: Option<&Path>, modules: &Path) -> Result<Vec<Description>, Error> {
+    let (lua, file, value) = evaluate(path, root, modules)?;
 
     let Value::Table(table) = value else {
         return Err(Error::new(format!(
@@ -308,9 +463,11 @@ pub(crate) fn load(path: &Path, root: Option<&Path>) -> Result<Vec<Description>,
 /// description becomes a hook that takes a record with `settings`,
 /// `component`, and `label`, and calls the function with those three values.
 /// Of the functions of the table `berth`, it can call those that work
-/// everywhere. An error does not name the file: the caller adds the name.
-pub(crate) fn load_mapper(path: &Path, root: Option<&Path>) -> Result<Description, Error> {
-    let (lua, file, value) = evaluate(path, root)?;
+/// everywhere. In the file, `require(NAME)` loads the file `NAME.lua` of the
+/// directory `modules`. An error does not name the file: the caller adds the
+/// name.
+pub(crate) fn load_mapper(path: &Path, root: Option<&Path>, modules: &Path) -> Result<Description, Error> {
+    let (lua, file, value) = evaluate(path, root, modules)?;
     match value {
         Value::Table(table) => description(&lua, &file, &table, "port mapper", mapper_function),
         other => Err(Error::new(format!(
