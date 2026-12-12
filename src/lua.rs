@@ -178,15 +178,53 @@ fn interpreter() -> mlua::Result<(Lua, Function)> {
     Ok((lua, process_component))
 }
 
-/// Evaluates the Lua file at `path` in an interpreter of its own. Returns
-/// the interpreter, the last part of the file's name, and the value that the
+/// Makes `require(NAME)` in `lua` load the file `NAME.lua` of the directory
+/// `modules`, and nothing else: no path of Lua's own is searched. `NAME` is
+/// the name of the file without `.lua` and without a directory. As in every
+/// Lua, `require` runs a module once for each interpreter and then returns
+/// the same value, and gives the module its name and its path as arguments.
+fn require_from(lua: &Lua, modules: &Path) -> mlua::Result<()> {
+    let modules = modules.to_path_buf();
+    let searcher = lua.create_function(move |lua, name: String| {
+        if name.is_empty() || name.contains(['.', '/', '\\']) {
+            return Err(mlua::Error::runtime(format!(
+                "require(\"{name}\"): the name of a module is the name of a file in {} without \
+                 \".lua\", and it has no directory",
+                modules.display()
+            )));
+        }
+        let file = format!("{name}.lua");
+        let path = modules.join(&file);
+        let source = std::fs::read(&path).map_err(|e| {
+            mlua::Error::runtime(match e.kind() {
+                std::io::ErrorKind::NotFound => format!(
+                    "require(\"{name}\"): there is no file {file} in {}, the directory of the \
+                     config file, which is the only directory that require searches",
+                    modules.display()
+                ),
+                _ => format!("require(\"{name}\"): {}: {e}", path.display()),
+            })
+        })?;
+        let loader = lua.load(source).set_name(format!("={file}")).into_function()?;
+        Ok((loader, path.to_string_lossy().into_owned()))
+    })?;
+    let package: Table = lua.globals().get("package")?;
+    package.set("searchers", [searcher])?;
+    package.set("path", "")?;
+    package.set("cpath", "")
+}
+
+/// Evaluates the Lua file at `path` in an interpreter of its own, in which
+/// `require` loads the modules of the directory `modules`. Returns the
+/// interpreter, the last part of the file's name, and the value that the
 /// file returned. An error does not name the file: the caller adds the name.
-fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
+fn evaluate(path: &Path, modules: &Path) -> Result<(Lua, String, Value), Error> {
     let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
     let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     let evaluate = || -> mlua::Result<(Lua, Value)> {
         let (lua, _) = interpreter()?;
+        require_from(&lua, modules)?;
         let value = lua.load(source).set_name(format!("={file}")).eval()?;
         Ok((lua, value))
     };
@@ -209,9 +247,11 @@ pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
 }
 
 /// Loads the Lua file at `path`, and returns the descriptions that it defines,
-/// unchecked. An error does not name the file: the caller adds the name.
-pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
-    let (lua, file, value) = evaluate(path)?;
+/// unchecked. In the file, `require(NAME)` loads the file `NAME.lua` of the
+/// directory `modules`. An error does not name the file: the caller adds the
+/// name.
+pub(crate) fn load(path: &Path, modules: &Path) -> Result<Vec<Description>, Error> {
+    let (lua, file, value) = evaluate(path, modules)?;
 
     let Value::Table(table) = value else {
         return Err(Error::new(format!(
@@ -243,10 +283,11 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Description>, Error> {
 /// mapper's description, unchecked. A function of the description becomes a
 /// hook that takes a record with `settings`, `component`, and `label`, and
 /// calls the function with those three values. The functions of the table
-/// `berth` cannot be called from it. An error does not name the file: the
-/// caller adds the name.
-pub(crate) fn load_mapper(path: &Path) -> Result<Description, Error> {
-    let (lua, file, value) = evaluate(path)?;
+/// `berth` cannot be called from it. In the file, `require(NAME)` loads the
+/// file `NAME.lua` of the directory `modules`. An error does not name the
+/// file: the caller adds the name.
+pub(crate) fn load_mapper(path: &Path, modules: &Path) -> Result<Description, Error> {
+    let (lua, file, value) = evaluate(path, modules)?;
     match value {
         Value::Table(table) => description(&lua, &file, &table, "port mapper", mapper_function),
         other => Err(Error::new(format!(

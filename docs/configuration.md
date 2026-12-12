@@ -58,6 +58,8 @@ examples/user/                       a user directory: copy it to ~/.config/bert
   projects/app/ticker.lua
   projects/site/config.toml          a project that matches by path
   projects/site/preview.lua
+  projects/site/docs.lua
+  projects/site/http_server.lua      a module that both component files require
 ```
 
 The console examples of the guide come from this setup: `examples/user` copied to `~/.config/berth`, and
@@ -84,7 +86,8 @@ Notes on the fields:
 
 - A file name in `components` or `port_mapper` is a path from the directory of the config file that names it: the
   worktree's root for `berth.toml`, the user directory for the global config file, and `projects/NAME` for a
-  project.
+  project. In a file that is named there, `require("NAME")` loads the [module](components.md#modules) `NAME.lua`
+  from that same directory.
 - `default_options` takes only the options that `up` saves: `--wait` and `--timeout` are errors there. An option
   that no component of any layer declares is an error that names the config file. An option that only a
   [replaced component](#how-the-layers-combine) declared is skipped.
@@ -121,8 +124,11 @@ The example project `site`, in `projects/site/config.toml`, is the whole setup o
 
 ```toml
 paths = ["~/work/site", "~/work/site-*"]
-components = ["preview.lua"]
+components = ["preview.lua", "docs.lua"]
 ```
+
+Its two component files share the [module](components.md#modules) `http_server.lua`, which sits beside the config
+file and is not listed.
 
 ## How the layers combine
 

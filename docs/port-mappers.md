@@ -22,6 +22,9 @@ run. So `settings` are [the settings](components.md#the-settings) as they are be
 function reads the worktree's root at `settings.root`, the identity at `settings.identity`, and the options at
 `settings.options`. It cannot call a `berth.*` helper.
 
+The file can load a [module](components.md#modules) with `require("NAME")`: the file `NAME.lua` in the directory of
+the config file that names the mapper.
+
 `berth restart NAME` asks the mapper about the ports of NAME only.
 
 For each port, the number is the first of:
