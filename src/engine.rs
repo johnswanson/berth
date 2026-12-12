@@ -734,11 +734,30 @@ impl Instance<'_> {
     }
 
     /// Selects the components of a run of `up` or `restart` whose saved
-    /// options are `saved`.
+    /// options are `saved`. Fails, before any hook runs, when an option has
+    /// a value that is not among its choices.
     fn select<'c>(&self, components: &'c [Component], saved: &OptionSet) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
-        let mut options = declared_defaults(&specs).under(&self.defaults.merged).under(saved);
-        check_choices(&specs, &options)?;
+        check_choices(&specs, &self.options_over_defaults(&specs, saved))?;
+        self.select_unchecked(components, saved)
+    }
+
+    /// The options of a run whose saved options are `saved`: `saved` over
+    /// the default options of the layers, over the defaults that `specs`
+    /// declare.
+    fn options_over_defaults(&self, specs: &[&Spec], saved: &OptionSet) -> OptionSet {
+        declared_defaults(specs).under(&self.defaults.merged).under(saved)
+    }
+
+    /// Selects the components that a run of `up` whose saved options are
+    /// `saved` would run, without the check of the choices, so that `status`
+    /// works when a saved value is no longer among the choices.
+    fn select_unchecked<'c>(
+        &self,
+        components: &'c [Component],
+        saved: &OptionSet,
+    ) -> Result<Selection<'c>, Error> {
+        let mut options = self.options_over_defaults(&specs_of(components, self.mapper), saved);
         // Hooks read the limit from the containment settings.
         let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,

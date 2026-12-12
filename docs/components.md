@@ -176,8 +176,12 @@ berth: --app-env production: the value must be development or test
 
 berth checks the value from every source: the command line, the saved options, the `default_options` of a config
 file, and `default`. A failed check changes nothing in the instance. A saved value that the choices no longer hold
-fails in the same way, until `berth up` gives the option an accepted value. `berth up --help` lists the values on
-the option's line, after `help`:
+fails in the same way, until `berth up` gives the option an accepted value.
+
+`berth up` and `berth restart` check the value. `berth status`, `berth stop`, `berth down`, and `berth logs` do
+not: with a saved value that the choices no longer hold, they still show the state of the instance and stop it.
+
+`berth up --help` lists the values on the option's line, after `help`:
 
 ```
   --app-env ENV  Set the variable APP_ENV to ENV (values: development, test) (default: development) [app-env]

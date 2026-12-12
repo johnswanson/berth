@@ -352,6 +352,49 @@ fn a_saved_value_that_is_no_longer_among_the_choices_fails_before_any_hook_runs(
 }
 
 #[test]
+fn with_a_saved_value_outside_the_choices_up_and_restart_fail_and_status_stop_down_and_logs_work() {
+    let fixture = Fixture::new();
+    let backend = |edition: Data| {
+        let (logs, stop) = (fixture.calls.clone(), fixture.calls.clone());
+        with_choices(&fixture, edition)
+            .hook("logs", move |_, _| {
+                logs.borrow_mut().push("logs backend".to_string());
+                Ok(Data::Null)
+            })
+            .hook("stop", move |_, _| {
+                stop.borrow_mut().push("stop backend".to_string());
+                Ok(Data::Null)
+            })
+    };
+    fixture.run(&[backend(json!({}))], &["up", "--edition", "starter"]).unwrap();
+    fixture.calls();
+    let components = [backend(json!({"choices": ["oss", "ee"]}))];
+
+    for command in [&["up"][..], &["restart", "backend"]] {
+        let error = fixture.run(&components, command).unwrap_err();
+        assert_eq!(error.to_string(), "--edition starter: the value must be oss or ee", "{command:?}");
+        assert_eq!(fixture.calls(), Vec::<String>::new(), "{command:?}");
+    }
+
+    let status = fixture.run(&components, &["status"]).unwrap();
+    assert!(status.contains("backend"), "{status}");
+    let status = fixture.run(&components, &["status", "--json"]).unwrap();
+    let status: Data = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["components"]["backend"]["on"], true);
+    fixture.calls();
+
+    fixture.run(&components, &["logs", "backend"]).unwrap();
+    assert_eq!(fixture.calls(), ["logs backend"]);
+
+    fixture.run(&components, &["stop"]).unwrap();
+    assert_eq!(fixture.calls(), ["stop backend"]);
+
+    fixture.run(&components, &["down"]).unwrap();
+    assert_eq!(fixture.calls(), ["stop backend"]);
+    assert!(!fixture.root().join(".berth").exists());
+}
+
+#[test]
 fn a_declared_default_that_is_not_among_the_choices_fails_before_any_hook_runs() {
     let fixture = Fixture::new();
     let components = [with_choices(&fixture, json!({"default": "starter", "choices": ["oss", "ee"]}))];

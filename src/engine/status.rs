@@ -94,7 +94,7 @@ impl Instance<'_> {
         let settings = self.saved_or_bare_settings()?;
         let state = State::load(&self.state_file())?;
         let ports = self.ports.borrow().ports().to_data();
-        let on = self.select(components, &OptionSet::load(&self.options_file())?)?.on;
+        let on = self.select_unchecked(components, &OptionSet::load(&self.options_file())?)?.on;
 
         let mut records = serde_json::Map::new();
         for component in all_in_order(components)? {
