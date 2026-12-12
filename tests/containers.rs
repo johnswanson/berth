@@ -755,6 +755,26 @@ fn a_container_without_a_recorded_check_is_ready_while_it_runs() {
 }
 
 #[test]
+fn a_container_whose_recorded_check_cannot_be_read_is_ready_while_it_runs() {
+    let ready = r#"{ exec = { "pg_isready" } }"#;
+    let fixture = Fixture::new(&NAME_ONLY_READY.replace("READY", ready));
+    fixture.run(&["up"]);
+    // Text that is not JSON, JSON that is not a record, a check of the wrong
+    // form, and a check that the field "ready" does not have.
+    for label in ["pg_isready", "7", r#"{"exec":"pg_isready"}"#, r#"{"exec":["pg_isready"],"http":"/"}"#] {
+        let recorded = fixture.docker.containers.borrow_mut()[0].labels.insert("berth.ready".into(), label.into());
+        assert!(recorded.is_some());
+        fixture.commands();
+        *fixture.docker.exec_failures.borrow_mut() = 1;
+
+        let out = fixture.run(&["status"]);
+
+        assert!(out.contains("db: running, ready\n"), "{label}: {out}");
+        assert_eq!(execs(&fixture.commands()), [] as [&str; 0], "{label}");
+    }
+}
+
+#[test]
 fn a_ready_hook_fails_for_a_definition_whose_ready_field_is_wrong() {
     let source = NAME_ONLY_READY
         .replace("READY", "{}")
