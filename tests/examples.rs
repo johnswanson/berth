@@ -278,9 +278,14 @@ impl Fixture {
 /// The mapper files of `examples/`.
 const MAPPERS: [&str; 2] = ["ports-slots.lua", "ports-fixed.lua"];
 
+/// The modules of `examples/`: Lua files that component files load with
+/// `require`, and that no config file lists.
+const MODULES: [&str; 1] = ["user/projects/site/http_server.lua"];
+
 #[test]
-fn every_lua_file_of_the_examples_is_a_component_file_of_a_config_file_or_a_mapper() {
+fn every_lua_file_of_the_examples_is_a_component_file_of_a_config_file_a_mapper_or_a_module() {
     let mut covered: BTreeSet<PathBuf> = MAPPERS.iter().map(|mapper| examples().join("user").join(mapper)).collect();
+    covered.extend(MODULES.iter().map(|module| examples().join(module)));
     for config_file in config_files() {
         let config = table(&config_file);
         let listed = config.get("components").and_then(|components| components.as_array());
@@ -374,6 +379,8 @@ fn up_starts_the_processes_of_the_examples_and_writes_the_environment() {
     );
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
     assert!(environment.contains("export APP_ENV='development'\n"), "{environment}");
+    // The value of the global config file wins over the repository's.
+    assert!(environment.contains("export API_HOST='staging.example.com'\n"), "{environment}");
     assert!(environment.contains(&format!("export APP_URL='http://127.0.0.1:{port}'\n")), "{environment}");
     let status = fixture.run(&["status"]);
     assert!(status.contains(&format!("\n  url: http://127.0.0.1:{port}/\n")), "{status}");
@@ -399,6 +406,8 @@ fn the_example_repository_alone_starts_its_own_components() {
         fixture.containment.command_of("ticker"),
         ["sh", "-c", "while true; do date; sleep 1; done"]
     );
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(environment.contains("export API_HOST='api.example.com'\n"), "{environment}");
 }
 
 #[test]
@@ -438,6 +447,49 @@ fn the_site_project_applies_to_each_worktree_that_its_paths_match_and_starts_the
 }
 
 #[test]
+fn the_docs_and_the_preview_examples_are_built_by_the_module_that_both_require() {
+    let fixture = Fixture::at("work/site");
+
+    let out = fixture.run(&["up", "--with", "docs"]);
+
+    assert!(out.ends_with("\npreview: started\ndocs: started\n"), "{out}");
+    let root = fixture.root();
+    for (component, directory) in [("docs", root.join("docs")), ("preview", root.clone())] {
+        let port = fixture.port(component, "http")["port"].as_u64().unwrap().to_string();
+        assert_eq!(
+            fixture.containment.command_of(component),
+            [
+                "python3", "-m", "http.server", port.as_str(),
+                "--bind", "127.0.0.1",
+                "--directory", directory.to_str().unwrap(),
+            ],
+            "{component}"
+        );
+    }
+    assert_ne!(fixture.port("docs", "http")["port"], fixture.port("preview", "http")["port"]);
+}
+
+#[test]
+fn the_database_example_creates_the_container_of_the_engine_that_its_option_names() {
+    for (engine, image, inside) in [(None, "postgres:17", 5432), (Some("mysql"), "mysql:8.4", 3306)] {
+        let fixture = Fixture::at("work/site");
+        let mut args = vec!["up", "--with", "database"];
+        args.extend(engine.into_iter().flat_map(|engine| ["--site-db", engine]));
+
+        let out = fixture.run(&args);
+
+        assert!(out.contains("\ndatabase: started\n"), "{image}: {out}");
+        let port = fixture.port("database", "db")["port"].as_u64().unwrap();
+        let commands = fixture.docker.commands.borrow();
+        let create = commands.iter().find(|command| command.starts_with("docker create ")).expect("no create");
+        assert!(create.contains(&format!(" --publish 127.0.0.1:{port}:{inside} ")), "{create}");
+        assert!(create.ends_with(&format!(" {image}")), "{create}");
+        let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+        assert_eq!(environment, format!("export SITE_DB_PORT='{port}'\n"));
+    }
+}
+
+#[test]
 fn no_example_project_applies_to_another_worktree_and_up_says_that_nothing_is_configured() {
     let fixture = Fixture::at("work/site/docs");
 
@@ -464,7 +516,7 @@ fn the_app_env_example_sets_no_url_while_web_is_off() {
     fixture.run(&["up", "--without", "web"]);
 
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
-    assert_eq!(environment, "export APP_ENV='development'\n");
+    assert_eq!(environment, "export API_HOST='staging.example.com'\nexport APP_ENV='development'\n");
 }
 
 #[test]
@@ -477,7 +529,7 @@ fn the_app_env_example_sets_the_variable_to_a_value_among_its_choices_and_reject
 
     fixture.run(&["up", "--without", "web", "--app-env", "test"]);
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
-    assert_eq!(environment, "export APP_ENV='test'\n");
+    assert_eq!(environment, "export API_HOST='staging.example.com'\nexport APP_ENV='test'\n");
 }
 
 #[test]
@@ -491,6 +543,19 @@ fn the_cache_example_creates_a_redis_container_on_the_port_of_its_slot() {
     let create = commands.iter().find(|command| command.starts_with("docker create ")).expect("no create");
     assert!(create.contains(" --publish 127.0.0.1:20310:6379 "), "{create}");
     assert!(create.ends_with(" redis:7-alpine"), "{create}");
+}
+
+#[test]
+fn the_app_env_example_sets_the_url_of_the_cache_only_while_the_cache_is_on() {
+    let fixture = Fixture::new();
+
+    fixture.run(&["up", "--with", "cache", "--slot", "3"]);
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(environment.contains("export CACHE_URL='redis://127.0.0.1:20310'\n"), "{environment}");
+
+    fixture.run(&["up", "--without", "cache"]);
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(!environment.contains("CACHE_URL"), "{environment}");
 }
 
 /// The Lua code blocks of the Markdown text `page`, each without the

@@ -239,6 +239,51 @@ fn a_lua_configure_hook_reads_and_sets_both_environments_and_the_removals() {
 }
 
 #[test]
+fn remove_env_appends_names_and_prefixes_to_the_removals_and_a_process_then_lacks_those_variables() {
+    let fixture = Fixture::new()
+        .inherit("PATH", "/bin")
+        .inherit("KEPT", "kept")
+        .inherit("FIRST", "1")
+        .inherit("JAVA_OPTS", "-Xmx1g")
+        .inherit("MB_DB_HOST", "elsewhere")
+        .inherit("MB_SITE_NAME", "caller")
+        .inherit("LAST", "9")
+        .lua(
+            "return {\n\
+               { name = 'settings',\n\
+                 configure = function(settings)\n\
+                   table.insert(settings.env_remove.names, 'FIRST')\n\
+                   local returned = table.pack(berth.remove_env(settings, {\n\
+                     names = { 'JAVA_OPTS', 'XDG_CONFIG_HOME' },\n\
+                     prefixes = { 'MB_' },\n\
+                   }))\n\
+                   berth.remove_env(settings, { names = { 'LAST' } })\n\
+                   berth.remove_env(settings, {})\n\
+                   settings.env.RETURNED = tostring(returned.n)\n\
+                   settings.env.NAMES = table.concat(settings.env_remove.names, ' ')\n\
+                   settings.env.PREFIXES = table.concat(settings.env_remove.prefixes, ' ')\n\
+                   return settings\n\
+                 end },\n\
+               { name = 'server', after = { 'settings' },\n\
+                 start = function() return { pid = berth.start_process('server', { 'serve' }) } end },\n\
+             }\n",
+        );
+
+    fixture.run(&[], &["up"]).unwrap();
+
+    assert_eq!(
+        fixture.started().env,
+        map(&[
+            ("PATH", "/bin"),
+            ("KEPT", "kept"),
+            ("RETURNED", "0"),
+            ("NAMES", "FIRST JAVA_OPTS XDG_CONFIG_HOME LAST"),
+            ("PREFIXES", "MB_"),
+        ])
+    );
+}
+
+#[test]
 fn a_configure_hook_that_leaves_a_wrong_environment_is_an_error_that_names_the_component_and_starts_nothing() {
     type Change = fn(&mut Data);
     let cases: [(Change, &str); 7] = [
@@ -376,7 +421,7 @@ fn a_secret_is_in_no_saved_file_but_the_environment_file() {
     let files = files_under(&fixture.instance_dir());
     let names: Vec<&str> =
         files.iter().map(|(path, _)| path.file_name().unwrap().to_str().unwrap()).collect();
-    assert_eq!(names.len(), 5, "the saved files are {names:?}");
+    assert_eq!(names.len(), 6, "the saved files are {names:?}");
     for (path, content) in &files {
         let is_environment_file = path == &fixture.instance_dir().join("env");
         assert_eq!(content.contains(SECRET), is_environment_file, "{}", path.display());

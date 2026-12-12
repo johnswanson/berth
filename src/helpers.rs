@@ -150,6 +150,7 @@ text_arguments! {
     PortLabel: "a port's label";
     Text: "a text";
     FilePath: "a path";
+    ValueKey: "a key of the table [values]";
     Host: "a host";
     Url: "a URL of the form http://HOST[:PORT][/PATH], without a user name",
         with the note "https is not supported";
@@ -220,6 +221,107 @@ impl Argument for Timeout {
                 (!timeout.is_zero()).then_some(Some(timeout))
             }
         }
+    }
+}
+
+/// A host, or nil, which a call can also leave out. The value is `None` for
+/// nil.
+struct HostOrNil;
+
+impl Argument for HostOrNil {
+    const PHRASE: &'static str = "a host or nil";
+    type Value<'a> = Option<&'a str>;
+
+    fn take(argument: Option<&Data>) -> Option<Option<&str>> {
+        match argument {
+            None | Some(Data::Null) => Some(None),
+            Some(host) => host.as_str().map(Some),
+        }
+    }
+}
+
+/// The number of a port from 1 to 65535, or nil, which a call can also
+/// leave out. The value is `None` for nil.
+struct PortOrNil;
+
+impl Argument for PortOrNil {
+    const PHRASE: &'static str = "a port from 1 to 65535 or nil";
+    type Value<'a> = Option<u16>;
+
+    fn take(argument: Option<&Data>) -> Option<Option<u16>> {
+        match argument {
+            None | Some(Data::Null) => Some(None),
+            Some(port) => {
+                let port = u16::try_from(port.as_u64()?).ok()?;
+                (port != 0).then_some(Some(port))
+            }
+        }
+    }
+}
+
+/// The path of a URL, which a call can leave out. The value is `None` when
+/// the call gave none.
+struct UrlPath;
+
+impl Argument for UrlPath {
+    const PHRASE: &'static str = "optionally a path";
+    type Value<'a> = Option<&'a str>;
+
+    fn take(argument: Option<&Data>) -> Option<Option<&str>> {
+        match argument {
+            None | Some(Data::Null) => Some(None),
+            Some(path) => path.as_str().map(Some),
+        }
+    }
+}
+
+/// A table from the names of variables to their values, or nil, which a call
+/// can also leave out. The value is `None` for nil.
+struct VariablesOrNil;
+
+impl Argument for VariablesOrNil {
+    const PHRASE: &'static str = "a table of variables or nil";
+    type Value<'a> = Option<&'a serde_json::Map<String, Data>>;
+
+    fn take(argument: Option<&Data>) -> Option<Self::Value<'_>> {
+        match argument {
+            None | Some(Data::Null) => Some(None),
+            Some(variables) => variables.as_object().map(Some),
+        }
+    }
+}
+
+/// The variables that `berth.env_subset` chooses. Each field is empty when
+/// the call gave none.
+struct Chosen<'a> {
+    /// A variable whose name starts with one of these is chosen.
+    prefixes: Vec<&'a str>,
+    /// A variable with one of these names is chosen.
+    names: Vec<&'a str>,
+    /// A variable with one of these names is not chosen.
+    except: Vec<&'a str>,
+}
+
+impl Argument for Chosen<'_> {
+    const PHRASE: &'static str =
+        "a table that can have the fields prefixes, names, and except, each a list of texts";
+    type Value<'a> = Chosen<'a>;
+
+    fn take(argument: Option<&Data>) -> Option<Chosen<'_>> {
+        let table = argument?.as_object()?;
+        if table.keys().any(|field| !["prefixes", "names", "except"].contains(&field.as_str())) {
+            return None;
+        }
+        let texts = |field: &str| -> Option<Vec<&str>> {
+            match table.get(field) {
+                None | Some(Data::Null) => Some(Vec::new()),
+                Some(Data::Array(texts)) => texts.iter().map(Data::as_str).collect(),
+                // An empty Lua table arrives as a record without fields.
+                Some(Data::Object(empty)) if empty.is_empty() => Some(Vec::new()),
+                Some(_) => None,
+            }
+        };
+        Some(Chosen { prefixes: texts("prefixes")?, names: texts("names")?, except: texts("except")? })
     }
 }
 
@@ -322,6 +424,73 @@ helpers! {
         Ok(json!(place.resolve(path)?.to_string_lossy()))
     }
 
+    /// `berth.dns_label(text)`. Returns the text as a DNS label: in lower
+    /// case, with one hyphen for each run of characters outside a-z and
+    /// 0-9, without a hyphen at either end, and cut to 63 characters.
+    /// Returns nothing when no character remains.
+    everywhere dns_label(_place, text: Text) {
+        let mut label = String::new();
+        for character in text.chars().map(|character| character.to_ascii_lowercase()) {
+            if character.is_ascii_lowercase() || character.is_ascii_digit() {
+                label.push(character);
+            } else if !label.is_empty() && !label.ends_with('-') {
+                label.push('-');
+            }
+        }
+        // Every character of the label is one byte.
+        label.truncate(63);
+        let label = label.trim_end_matches('-');
+        Ok(if label.is_empty() { Data::Null } else { json!(label) })
+    }
+
+    /// `berth.connect_host(host)`. Returns the address at which a client
+    /// reaches a server that listens on `host`: `127.0.0.1` for nil, the
+    /// empty text, `0.0.0.0`, and `::`, and every other host unchanged.
+    everywhere connect_host(_place, host: HostOrNil) {
+        Ok(json!(match host {
+            None | Some("" | "0.0.0.0" | "::") => "127.0.0.1",
+            Some(host) => host,
+        }))
+    }
+
+    /// `berth.http_url(host, port [, path])`. Returns the URL
+    /// `http://HOST:PORT/PATH`, with brackets around a host that is an IPv6
+    /// address, and with nothing after the port when the call gives no
+    /// path. Returns nothing when the port is nil.
+    everywhere http_url(_place, host: Host, port: PortOrNil, path: UrlPath) {
+        let Some(port) = port else {
+            return Ok(Data::Null);
+        };
+        // Only an IPv6 address has a colon, and a URL has it in brackets.
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let path = match path {
+            None => String::new(),
+            Some(path) if path.starts_with('/') => path.to_string(),
+            Some(path) => format!("/{path}"),
+        };
+        Ok(json!(format!("http://{host}:{port}{path}")))
+    }
+
+    /// `berth.env_subset(variables, chosen)`: `chosen` is a table that can
+    /// have `prefixes`, `names`, and `except`, each a list of texts. Returns
+    /// a new table with each entry of `variables` whose name starts with one
+    /// of the prefixes or is one of the names, and is not one of `except`.
+    /// The table is empty when `variables` is nil.
+    everywhere env_subset(_place, variables: VariablesOrNil, chosen: Chosen<'_>) {
+        let variables = variables.into_iter().flatten();
+        let subset = variables.filter(|(name, _)| {
+            let name = name.as_str();
+            let matches = chosen.names.contains(&name)
+                || chosen.prefixes.iter().any(|prefix| name.starts_with(prefix));
+            matches && !chosen.except.contains(&name)
+        });
+        Ok(Data::Object(subset.map(|(name, value)| (name.clone(), value.clone())).collect()))
+    }
+
     /// `berth.listens(host, port [, timeout])`: whether something accepts a
     /// TCP connection on the port within the timeout, a number of seconds
     /// that is 0.25 when absent. Returns true or false, and raises an error
@@ -363,10 +532,22 @@ helpers! {
         Ok(json!(helpers.ports_in_use(component)?))
     }
 
+    /// `berth.is_on(component)`, for a configure hook and every later hook.
+    /// Returns true or false: whether the component is on.
+    hook is_on(helpers, component: ComponentName) {
+        Ok(json!(helpers.is_on(component)?))
+    }
+
     /// `berth.mark_port_unused(settings, component, label)`. Returns the
     /// settings with the port marked unused for the run.
     hook mark_port_unused(helpers, settings: Settings, component: ComponentName, label: PortLabel) {
         Ok(helpers.mark_port_unused(settings, component, label))
+    }
+
+    /// `berth.required_value(settings, key)`. Returns the value of the key
+    /// in the settings' values, and fails when the values have no such key.
+    hook required_value(helpers, settings: Settings, key: ValueKey) {
+        Ok(helpers.required_value(settings, key)?)
     }
 
     /// `berth.has_processes(component)`. Returns true or false.

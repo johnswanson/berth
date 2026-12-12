@@ -7,7 +7,7 @@
 local NAME = "web"
 
 local function url()
-  return "http://127.0.0.1:" .. berth.port(NAME, "http") .. "/"
+  return berth.http_url("127.0.0.1", berth.port(NAME, "http"), "/")
 end
 
 return {

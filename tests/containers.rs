@@ -1343,3 +1343,216 @@ fn a_fetch_program_that_is_not_installed_is_named_in_the_error() {
     assert!(error.starts_with("cannot run curl: "), "{error}");
     assert!(!error.contains("container_program"), "{error}");
 }
+
+/// A container component of the second form: its image and its version come
+/// from the option `--app-db`.
+const COMPUTED: &str = r#"
+local component = berth.container_component({
+  name = "app-db",
+  port_labels = { "port" },
+  definition = function(settings)
+    local image, version = string.match(settings.options["app-db"], "^(%w+):(.+)$")
+    return {
+      image = image,
+      version = version,
+      ports = { port = 5432 },
+      ready = { exec = { "pg_isready" } },
+    }
+  end,
+})
+component.on_by_default = true
+component.options = { { name = "app-db", default = "postgres:17" } }
+return component
+"#;
+
+#[test]
+fn a_component_with_a_computed_definition_creates_the_container_of_the_image_that_an_option_names() {
+    let fixture = Fixture::new(COMPUTED);
+
+    let out = fixture.run(&["up", "--app-db", "mysql:8.4"]);
+
+    assert_eq!(out, "app-db: started\n");
+    let port = fixture.port("app-db", "port");
+    let commands = fixture.commands();
+    let create = commands.iter().find(|command| command.starts_with("docker create")).unwrap();
+    assert!(create.contains(" --label berth.component=app-db "), "{create}");
+    assert!(create.ends_with(&format!(" --publish 127.0.0.1:{port}:5432 mysql:8.4")), "{create}");
+    assert_eq!(commands.last().unwrap(), "docker start c1");
+    assert!(fixture.docker.containers.borrow()[0].running);
+}
+
+#[test]
+fn the_ports_of_a_component_with_a_computed_definition_are_its_port_labels() {
+    let fixture = Fixture::new(&COMPUTED.replace(r#"{ "port" }"#, r#"{ "port", "admin" }"#).replace(
+        "ports = { port = 5432 }",
+        "ports = { port = 5432, admin = 8080 }",
+    ));
+
+    fixture.run(&["up"]);
+
+    let (port, admin) = (fixture.port("app-db", "port"), fixture.port("app-db", "admin"));
+    let commands = fixture.commands();
+    let create = commands.iter().find(|command| command.starts_with("docker create")).unwrap();
+    assert!(
+        create.contains(&format!(" --publish 127.0.0.1:{admin}:8080 --publish 127.0.0.1:{port}:5432 ")),
+        "{create}"
+    );
+}
+
+#[test]
+fn a_computed_definition_whose_ports_have_other_labels_than_the_port_labels_fails() {
+    for (ports, port_labels, returned, listed) in [
+        ("{ port = 5432, admin = 8080 }", r#"{ "port" }"#, "the ports \"admin\", \"port\"", "\"port\""),
+        ("{ db = 5432 }", r#"{ "port" }"#, "the port \"db\"", "\"port\""),
+        ("nil", r#"{ "port" }"#, "no port", "\"port\""),
+        ("{ port = 5432 }", "nil", "the port \"port\"", "nothing"),
+    ] {
+        let fixture = Fixture::new(
+            &COMPUTED
+                .replace("ports = { port = 5432 }", &format!("ports = {ports}"))
+                .replace(r#"port_labels = { "port" }"#, &format!("port_labels = {port_labels}")),
+        );
+
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "component app-db: the function \"definition\" of berth.container_component \
+                 returned a definition with {returned}, and \"port_labels\" lists {listed}: the \
+                 two must have the same labels"
+            )
+        );
+        assert!(fixture.commands().is_empty(), "the container program ran");
+    }
+}
+
+#[test]
+fn a_computed_definition_that_holds_a_name_fails() {
+    let fixture = Fixture::new(&COMPUTED.replace("image = image,", "name = \"other\", image = image,"));
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        "component app-db: the function \"definition\" of berth.container_component returned a \
+         definition with the field \"name\", and the container has the name of its component"
+    );
+    assert!(fixture.commands().is_empty(), "the container program ran");
+}
+
+#[test]
+fn a_definition_function_that_returns_no_table_fails() {
+    let fixture = Fixture::new(&COMPUTED.replace("return {\n      image", "return \"postgres\", {\n      image"));
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        "component app-db: the function \"definition\" of berth.container_component must return \
+         a table, the container definition without its name, and it returned text"
+    );
+}
+
+impl Fixture {
+    /// A fixture whose instance ran `berth ARGS` with the component file
+    /// `source`, and then lost its instance directory, and with it the saved
+    /// settings.
+    fn without_saved_settings(source: &str, args: &[&str]) -> Fixture {
+        let fixture = Fixture::new(source);
+        fixture.run(args);
+        std::fs::remove_dir_all(fixture.root().join(".berth")).unwrap();
+        fixture.commands();
+        fixture
+    }
+}
+
+#[test]
+fn status_stop_logs_and_down_of_a_computed_definition_work_without_saved_settings() {
+    let fixture = Fixture::without_saved_settings(COMPUTED, &["up", "--app-db", "mysql:8.4"]);
+
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("app-db: running, ready\n"), "{out}");
+    assert!(out.contains("image: mysql:8.4\n"), "{out}");
+
+    *fixture.docker.log.borrow_mut() = vec!["ready for connections\n".to_string()];
+    assert_eq!(fixture.run(&["logs", "app-db"]), "ready for connections\n");
+
+    fixture.run(&["stop"]);
+    assert!(!fixture.docker.containers.borrow()[0].running);
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("app-db: stopped\n"), "{out}");
+
+    fixture.run(&["down"]);
+    assert!(fixture.docker.containers.borrow().is_empty());
+}
+
+#[test]
+fn ready_of_a_computed_definition_runs_the_recorded_check_when_the_function_fails_without_settings() {
+    let fixture = Fixture::without_saved_settings(COMPUTED, &["up"]);
+    *fixture.docker.exec_failures.borrow_mut() = 1;
+
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("app-db: running, not ready\n"), "{out}");
+    assert_eq!(execs(&fixture.commands()), ["docker exec c1 pg_isready"]);
+
+    let out = fixture.run(&["status"]);
+    assert!(out.contains("app-db: running, ready\n"), "{out}");
+}
+
+#[test]
+fn ready_of_a_computed_definition_runs_the_check_that_the_function_returns() {
+    let fixture = Fixture::new(COMPUTED);
+    fixture.run(&["up"]);
+    fixture.commands();
+
+    fixture.write("containers.lua", &COMPUTED.replace(r#"{ "pg_isready" }"#, r#"{ "psql", "-c", "select 1" }"#));
+    let out = fixture.run(&["status"]);
+
+    assert!(out.contains("app-db: running, ready\n"), "{out}");
+    assert_eq!(execs(&fixture.commands()), ["docker exec c1 psql -c select 1"]);
+}
+
+#[test]
+fn a_file_can_wrap_the_configure_hook_of_a_computed_definition_and_set_a_variable_from_the_port() {
+    let wrapped = COMPUTED.replace(
+        "return component",
+        r#"
+        local configure = component.configure
+        component.configure = function(settings)
+          settings = configure(settings)
+          settings.env.APP_DB_PORT = tostring(berth.port("app-db", "port"))
+          return settings
+        end
+        return component
+        "#,
+    );
+    let fixture = Fixture::new(&wrapped);
+
+    fixture.run(&["up"]);
+
+    let port = fixture.port("app-db", "port");
+    let env = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert_eq!(env, format!("export APP_DB_PORT='{port}'\n"));
+    // The wrapped hook still refuses a change of the container that exists.
+    let error = fixture.error(&["up", "--app-db", "mysql:8.4"]);
+    assert!(error.contains("was created with the image postgres, and this run asks for the image mysql"), "{error}");
+}
+
+#[test]
+fn a_computed_definition_with_a_wrong_form_fails_as_the_file_loads() {
+    for form in [
+        r#"{ port_labels = { "port" }, definition = function() return {} end }"#,
+        r#"{ name = "app-db", port_labels = "port", definition = function() return {} end }"#,
+        r#"{ name = "app-db", port_labels = { port = 5432 }, definition = function() return {} end }"#,
+        r#"{ name = "app-db", definition = { image = "postgres" } }"#,
+        r#"{ name = "app-db", image = "postgres", definition = function() return {} end }"#,
+    ] {
+        let fixture = Fixture::new(&format!("return berth.container_component({form})"));
+        let file = fixture.config_home.path().join("berth/containers.lua");
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!(
+                "{}: berth.container_component takes a container definition, or a table with \
+                 \"name\", the name of the component, \"port_labels\", a list of the labels of the \
+                 container's ports, and \"definition\", a function that takes the settings and \
+                 returns the rest of the container definition",
+                file.display()
+            )
+        );
+    }
+}

@@ -221,7 +221,7 @@ fn an_unknown_field_of_berth_toml_is_an_error_that_names_the_file_and_the_field(
         fixture.error(&["up"]),
         format!(
             "{}: unknown field \"componets\" (the fields are: components, container_program, \
-             default_options, instance_dir, port_mapper)",
+             default_options, instance_dir, port_mapper, values)",
             config.display()
         )
     );
@@ -529,7 +529,7 @@ fn a_broken_berth_toml_follows_the_rules_for_a_broken_file() {
     fixture.in_user_directory("mine.lua", &process("mine", ""));
     let error = format!(
         "{}: unknown field \"files\" (the fields are: components, container_program, \
-         default_options, instance_dir, port_mapper)",
+         default_options, instance_dir, port_mapper, values)",
         config.display()
     );
 

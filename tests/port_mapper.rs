@@ -675,6 +675,63 @@ fn a_mapper_file_can_call_a_helper_that_needs_no_instance_as_it_loads_and_in_its
 }
 
 #[test]
+fn a_mapper_file_can_call_the_text_and_table_helpers_as_it_loads_and_in_its_function() {
+    let fixture = Fixture::new();
+    let dir = fixture.worktree.path().to_str().unwrap().to_string();
+    fixture.mapper(&format!(
+        "local function results(file)\n\
+         local out = assert(io.open({dir:?} .. '/' .. file, 'w'))\n\
+         local removals = {{}}\n\
+         berth.remove_env(removals, {{ names = {{ 'TOKEN' }} }})\n\
+         local subset = berth.env_subset({{ MB_A = '1', OTHER = '2' }}, {{ prefixes = {{ 'MB_' }} }})\n\
+         out:write(table.concat({{\n\
+           berth.dns_label('My Project'),\n\
+           berth.connect_host('0.0.0.0'),\n\
+           berth.http_url('::1', 3000, '/status'),\n\
+           subset.MB_A .. tostring(subset.OTHER),\n\
+           removals.env_remove.names[1],\n\
+         }}, ' '))\n\
+         out:close()\n\
+         end\n\
+         results('loading')\n\
+         return {{ port = function(settings, component, label)\n\
+           results('asked')\n\
+           return 3000\n\
+         end }}\n"
+    ));
+
+    fixture.up(&[fixture.fake("backend", &["web"])], &[]);
+
+    for file in ["loading", "asked"] {
+        assert_eq!(
+            std::fs::read_to_string(fixture.worktree.path().join(file)).unwrap(),
+            "my-project 127.0.0.1 http://[::1]:3000/status 1nil TOKEN",
+            "{file}"
+        );
+    }
+
+    for (call, takes) in [
+        ("dns_label(7)", "a text"),
+        ("connect_host(7)", "a host or nil"),
+        ("http_url(7)", "a host, a port from 1 to 65535 or nil, and optionally a path"),
+        (
+            "env_subset(7)",
+            "a table of variables or nil and a table that can have the fields prefixes, names, and except, \
+             each a list of texts",
+        ),
+        (
+            "remove_env(7)",
+            "the settings and a table that can have the fields names and prefixes, each a list of texts",
+        ),
+    ] {
+        fixture.mapper(&format!("return {{ port = function() return berth.{call} end }}\n"));
+        let error = fixture.error(&[fixture.fake("backend", &["web"])], &["up"]);
+        let helper = call.split_once('(').unwrap().0;
+        assert!(error.ends_with(&format!("berth.{helper} takes {takes}")), "{error}");
+    }
+}
+
+#[test]
 fn a_mapper_file_can_call_the_file_helpers_as_it_loads_and_in_its_function() {
     let fixture = Fixture::new();
     let root = fixture.worktree.path();

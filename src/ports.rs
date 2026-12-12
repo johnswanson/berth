@@ -282,11 +282,15 @@ fn titled(component: &str, label: &str) -> String {
     format!("port \"{label}\" of the component {component}")
 }
 
-/// What a port lookup reads: the instance's ports, and, during a command that
-/// knows the declarations of its run, those declarations.
+/// What a lookup of a hook reads: the instance's ports, and, during a command
+/// that knows the declarations of its run, those declarations. It also says
+/// which components are on.
 #[derive(Default)]
 pub(crate) struct View {
     ports: Ports,
+    /// The names of the components that were on in the last `up` or
+    /// `restart`, for a view without a run.
+    saved_on: Vec<String>,
     run: Option<Run>,
 }
 
@@ -299,9 +303,10 @@ struct Run {
 
 impl View {
     /// A view for a command that does not know the declarations of a run.
-    /// Its lookups never fail.
-    pub fn saved(ports: Ports) -> View {
-        View { ports, run: None }
+    /// Its lookups never fail. `on` holds the names of the components that
+    /// were on in the last `up` or `restart`.
+    pub fn saved(ports: Ports, on: Vec<String>) -> View {
+        View { ports, saved_on: on, run: None }
     }
 
     /// A view for a run in which the components named in `components` exist,
@@ -316,7 +321,7 @@ impl View {
                 .map(|declared| (declared.component.to_string(), declared.labels.to_vec()))
                 .collect(),
         };
-        View { ports, run: Some(run) }
+        View { ports, saved_on: Vec::new(), run: Some(run) }
     }
 
     pub fn ports(&self) -> &Ports {
@@ -347,6 +352,26 @@ impl View {
             run.check_name("ports in use", component)?;
         }
         Ok(self.ports.in_use(component))
+    }
+
+    /// Whether the component `component` is on in this run, which fails
+    /// when no component has the name. Without a run: whether the component
+    /// was on in the last `up` or `restart`.
+    pub fn is_on(&self, component: &str) -> Result<bool, Error> {
+        let Some(run) = &self.run else {
+            return Ok(self.saved_on.iter().any(|name| name == component));
+        };
+        run.check_name("is on", component)?;
+        Ok(run.on.contains_key(component))
+    }
+
+    /// The names of the components that are on in this run, or, without a
+    /// run, of those that were on in the last `up` or `restart`.
+    pub fn on(&self) -> Vec<&str> {
+        match &self.run {
+            Some(run) => run.on.keys().map(String::as_str).collect(),
+            None => self.saved_on.iter().map(String::as_str).collect(),
+        }
     }
 
     /// Takes in the marks that the configure hook of the component `by`
@@ -803,7 +828,7 @@ mod tests {
     #[test]
     fn a_lookup_outside_a_run_returns_the_saved_port_or_nothing() {
         let run = view();
-        let saved = View::saved(run.ports().clone());
+        let saved = View::saved(run.ports().clone(), Vec::new());
 
         assert_eq!(saved.port("backend", "web").unwrap(), run.port("backend", "web").unwrap());
         assert_eq!(saved.port("backend", "wbe").unwrap(), None);
@@ -829,7 +854,7 @@ mod tests {
 
     #[test]
     fn outside_a_run_the_ports_in_use_are_those_that_the_last_up_used() {
-        let saved = View::saved(view().ports().clone());
+        let saved = View::saved(view().ports().clone(), Vec::new());
 
         assert_eq!(saved.in_use("backend").unwrap().keys().collect::<Vec<_>>(), ["repl", "web"]);
         assert_eq!(saved.in_use("db").unwrap(), BTreeMap::new());

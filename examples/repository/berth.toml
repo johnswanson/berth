@@ -13,3 +13,9 @@ default_options = ["--web-dir", "public"]
 
 # The instance directory, as a path from the root of the worktree.
 instance_dir = ".berth"
+
+# Free-form values that hooks read at `settings.values`. berth checks none of
+# them. A more personal config file can set a key again, and then its value
+# wins. berth saves the values in clear, so keep a secret out of this table.
+[values]
+api_host = "api.example.com"

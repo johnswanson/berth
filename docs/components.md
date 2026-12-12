@@ -10,7 +10,7 @@ some are functions, called hooks, that berth calls at set moments. The files of
 larger.
 
 berth runs Lua 5.4 with its standard library, and loads each file into an interpreter of its own, so two files share
-no globals and cannot `require` each other.
+no globals. Two files share code through a [module](#modules) that each loads with `require`.
 
 ## Four examples
 
@@ -34,15 +34,15 @@ environment of every process of the instance:
 ```lua
   configure = function(settings)
     settings.env.APP_ENV = settings.options["app-env"]
+    settings.env.API_HOST = berth.required_value(settings, "api_host")
 
-    -- Empty while "web" is off.
-    local port = berth.ports_in_use("web").http
-    if port then
-      settings.env.APP_URL = "http://127.0.0.1:" .. port
-    end
+    -- "web" has no port in use while it is off. The URL is then nil, and
+    -- the variable stays unset.
+    settings.env.APP_URL = berth.http_url("127.0.0.1", berth.ports_in_use("web").http)
 ```
 
 A configure hook takes the settings and returns them, changed. [Settings](#the-settings) lists what they hold.
+`berth.required_value` reads one of the [values of the config files](configuration.md#values).
 
 ### An option, a port, and a readiness check
 
@@ -122,6 +122,7 @@ Only `name` is required. A field that this table does not list is an error.
 | `on_by_default` | true or false | False turns the component off unless `--with NAME` names it. True when absent. |
 | `on` | hook | Takes the options and returns true or false: whether the component is on. Replaces `on_by_default` and `--with`. `--without NAME` still turns the component off. |
 | `off_message` | text | The error of `berth restart NAME` when the `on` hook turned the component off. |
+| `on_with` | name | The component is on exactly when the named component is. Replaces `on_by_default` and `--with`. `--without NAME` still turns the component off. A component cannot have both `on` and `on_with`. |
 | `options` | list of records | The options that the component adds to `berth up`. |
 | `ports` | list of labels | The ports that the component has. berth gives each a number. |
 | `configure` | hook | Takes the settings and returns them, changed. |
@@ -196,6 +197,7 @@ The settings are one record that the configure hooks build in turn, and that eve
 | `containment` | `implementation`, which is `"kernel-enforced"` or `"best-effort"`, and `memory_limit`, in bytes, absent when there is no limit. A configure hook can set or remove `memory_limit`. |
 | `env` | Variable names to texts: the environment that every process of the instance gets. |
 | `secret_env` | The same, for [secrets](#secrets). |
+| `values` | The [values of the config files](configuration.md#values), by key. An empty table when no config file sets one. |
 | `env_remove` | `names` and `prefixes`, two lists of texts: the variables of the caller's environment that no process of the instance gets, by exact name and by the start of the name. |
 
 A configure hook can add fields of its own, as `web.lua` adds `web_dir`. Give a field a name that no other
@@ -227,14 +229,16 @@ therefore must not assume a field that a configure hook adds.
 2. **Options.** berth lays the command line over the saved options, over the config files' defaults, over the
    declared defaults, and rejects a value that is not among the option's `choices`.
 3. **Selection.** Each component is on or off: `--without`, then the `on` hook, then `--with` and `on_by_default`.
+   A component with `on_with` is on when the component that it names is on, unless `--without` names the component
+   itself.
 4. **Order.** The components that are on are ordered by `after` and `before`. Components that neither field orders
    keep the order of the layers, of their config file, and of their file. A cycle is an error.
 5. **Ports.** Each declared port of each component that is on gets its number.
 6. **Configure.** The configure hooks run, in order, each on the settings that the one before returned.
 7. **Plan.** berth calls each status hook and each restart value hook, decides what to start, restart, and stop, and
    checks that the ports of what it is about to start are free.
-8. **Save.** berth saves the options, the settings, the ports, and the environment file, and applies the memory
-   limit.
+8. **Save.** berth saves the options, the selection, the settings, the ports, and the environment file, and
+   applies the memory limit.
 9. **Stop.** berth stops each running component that is now off or that must restart: its stop hook, then the
    processes that remain.
 10. **Start.** The start hooks run, in order. Before a component starts, berth waits until each component that it
@@ -246,6 +250,27 @@ start hook sees what every component configured.
 
 `before` lets a component place itself ahead of one that does not know it: a component that sets what `web` reads
 lists `"web"` in its `before` field. An `after` or a `before` that names no loaded component is an error.
+
+### A component that is on with another
+
+The field `on_with = "web"` pairs a component with `web` without an `on` hook: the component is on exactly when
+`web` is. It suits a component that configures what `web` reads, and a worker that is of use only beside `web`.
+
+Say that the component `worker` has `on_with = "web"`. Then `berth up --without web` turns both off, and
+`berth up --without worker` turns only `worker` off. `--with worker` does not turn `worker` on while `web` is off.
+`web` can have an `on_with` field of its own: then both follow the component that the last field names. An
+`on_with` that names no loaded component is an error, and so are `on_with` fields that form a cycle. `on_with`
+decides only whether the component is on: give `after` or `before` as well when the order matters.
+
+A hook that acts differently while another component is on asks `berth.is_on`, as the configure hook of
+[`app-env.lua`](../examples/repository/berth/app-env.lua) does:
+
+```lua
+    -- "cache" is off unless `berth up --with cache` turns it on.
+    if berth.is_on("cache") then
+      settings.env.CACHE_URL = "redis://127.0.0.1:" .. berth.port("cache", "redis")
+    end
+```
 
 ### When a rerun restarts a component
 
@@ -281,6 +306,7 @@ A helper that is called with the wrong arguments fails with a message that says 
 |---|---|
 | `berth.process_component(name, command)` | A component that is the one process `command`. |
 | `berth.container_component(definition)` | A component that is one container. |
+| `berth.container_component({ name, port_labels, definition })` | A component that is one container, whose [definition a function computes](#a-definition-computed-from-the-settings) from the settings. |
 
 | Everywhere | Returns |
 |---|---|
@@ -290,15 +316,22 @@ A helper that is called with the wrong arguments fails with a message that says 
 | `berth.read_file(path)` | The text of the file, or nil when there is no file. Fails for a file that exists and cannot be read. |
 | `berth.write_file(path, text)` | Nothing. Puts the text in place of the file's content in one step, and makes the file when there is none. Fails with the path and the reason when it cannot write. |
 | `berth.absolute_path(path)` | An absolute path unchanged, and a relative path joined to the worktree's root. |
+| `berth.dns_label(text)` | The text as a DNS label: in lower case, with one hyphen in place of each run of characters outside a-z and 0-9, with no hyphen at either end, and cut to 63 characters. Nil when no character remains. |
+| `berth.connect_host(host)` | The address at which a client reaches a server that listens on `host`: `"127.0.0.1"` for nil, `""`, `"0.0.0.0"`, and `"::"`, and every other host unchanged. |
+| `berth.http_url(host, port [, path])` | The text `http://HOST:PORT/PATH`, with an IPv6 address in brackets. Nil when `port` is nil. |
+| `berth.env_subset(variables, { prefixes = {...}, names = {...}, except = {...} })` | A new table with each entry of `variables` whose name starts with one of `prefixes` or is one of `names`, and is not one of `except`. Empty when `variables` is nil. |
+| `berth.remove_env(settings, { names = {...}, prefixes = {...} })` | Nothing. It appends the entries to `settings.env_remove.names` and `settings.env_remove.prefixes`. |
 
 | Only in a hook | What it does |
 |---|---|
 | `berth.start_process(component, command)` | Starts `command`, a list of the program and its arguments, in the background as a process of the component. Returns the process id. |
 | `berth.has_processes(component)` | Returns whether the component has a process. |
 | `berth.stop_processes(component)` | Stops the component's processes. Succeeds when there are none. |
+| `berth.is_on(component)` | Returns whether the component is on. For a configure hook and every later hook. |
 | `berth.port(component, label)` | Returns the number of the port, or nil when the instance has given that port no number. |
 | `berth.ports_in_use(component)` | Returns a table from each label of a port that the component uses in this run to its number. Empty for a component that is off. |
 | `berth.mark_port_unused(settings, component, label)` | For a configure hook: returns the settings with one of the component's own ports marked unused for the run. The port keeps its number, and `up` does not check that it is free. |
+| `berth.required_value(settings, key)` | Returns `settings.values[key]`, one of the [values of the config files](configuration.md#values). Fails when no config file sets the key, with an error that names the key and the global config file. |
 | `berth.listens(host, port [, timeout])` | Returns whether a TCP connection to the port succeeds. |
 | `berth.http_status(url [, timeout])` | Returns the status code of an HTTP GET, or nil when no answer came. |
 | `berth.print(text)` | For a logs hook: prints the text as output of `berth logs`. |
@@ -309,6 +342,26 @@ Notes on the helpers:
 - **`berth.shell_quote`** is for a command line that a shell reads, such as the argument of `sh -c`:
   `{ "sh", "-c", "exec serve --dir " .. berth.shell_quote(dir) }`. A command that is a list of the program and its
   arguments, without a shell, needs no quotes.
+- **`berth.dns_label`** makes a valid host name from any text, such as the name of the worktree's directory:
+  `berth.dns_label("My_Project (2)")` is `"my-project-2"`.
+- **`berth.connect_host`** is for a probe or a status URL of a server whose listen address is a setting. A server
+  that listens on `0.0.0.0` or `::` accepts connections on every interface, and a client cannot connect to those
+  two addresses themselves: `berth.listens(berth.connect_host(settings.listen_host), port)`. Do not pass the
+  result to the server as the address to listen on.
+- **`berth.http_url`** takes the port that `berth.port` or `berth.ports_in_use` returned, so a port without a
+  number gives nil and no half-built URL: `berth.http_url("127.0.0.1", berth.port(NAME, "http"), "/health")`.
+  Without `path`, the URL ends after the port. A path without a `/` at its start gets one. A port that is not nil
+  must be a whole number from 1 to 65535.
+- **`berth.env_subset`** picks the variables that one component reads, for example as its restart value, so that
+  a change of another variable does not restart it:
+  `berth.env_subset(settings.env, { prefixes = { "APP_" }, names = { "PATH" }, except = { "APP_DEBUG" } })`. Each
+  of the three fields can be absent. A table without `prefixes` and `names` matches nothing. `except` holds whole
+  names.
+- **`berth.remove_env`** is for a configure hook. It changes the settings that it is given:
+  `berth.remove_env(settings, { names = { "JAVA_OPTS" }, prefixes = { "MB_" } })`. Each of the two fields can be
+  absent.
+- **There is no helper that sets a variable only when nothing set it.** A variable's value is always a text, so
+  Lua's `or` does it in one line: `settings.env.APP_ENV = settings.env.APP_ENV or "development"`.
 
 - **A relative path** that a file helper gets is below the worktree's root, whatever directory berth was called
   from: `berth.read_file("config/dev.json")` reads the same file from every directory of the worktree. The five file
@@ -332,9 +385,74 @@ Notes on the helpers:
 - **`berth.port` during `up` and `restart`** fails for a name that no component has, and for a label that a
   component that is on does not declare. The error lists the valid names or labels, so a misspelling in a component
   is caught. In the other commands it returns the saved number or nil.
+- **`berth.is_on` during `up` and `restart`** answers for the run, and fails for a name that no component has. In
+  `status`, `stop`, `down`, and `logs` it answers from the saved selection: whether the component was on in the
+  last `up` or `restart`. There it returns false for a name that no component has, and for every name when the
+  instance has saved no selection. An `on` hook cannot call it, because the selection is not settled while the
+  `on` hooks run: use `on_with` there.
 - **The probes** wait 0.25 seconds unless `timeout` gives another number of seconds. Give the host as an IP address,
   because the timeout does not cover the lookup of a name. `berth.http_status` speaks plain `http://` only (an
   `https://` URL is an error), sends a GET, and follows no redirect.
+
+## Modules
+
+A module is a Lua file that sits in the directory of a config file and that the config file does not list.
+`require("NAME")` in a component file loads the file `NAME.lua` from the directory of the config file that lists
+the component file, and returns what the module returns. The example project `site` has the module
+[`http_server.lua`](../examples/user/projects/site/http_server.lua) beside its `config.toml`. The module returns a
+table with one function, which builds a web server component:
+
+```lua
+local http_server = {}
+
+function http_server.component(name, directory)
+  return {
+    name = name,
+    ports = { "http" },
+```
+
+Both component files of the project load the module.
+[`preview.lua`](../examples/user/projects/site/preview.lua) is:
+
+```lua
+local http_server = require("http_server")
+
+return http_server.component("preview")
+```
+
+And [`docs.lua`](../examples/user/projects/site/docs.lua) is:
+
+```lua
+local http_server = require("http_server")
+
+local docs = http_server.component("docs", "docs")
+docs.on_by_default = false
+return docs
+```
+
+The rules of `require`:
+
+- **It searches one directory**: the directory of the config file, which is the worktree's root for `berth.toml`,
+  the user directory for the global config file, and `projects/NAME` for a project. It does not search the directory
+  of the component file when that is another one, the current directory, the directory of another layer, or the
+  paths that Lua searches by default. So a module of the worktree's root serves the component files that
+  `berth.toml` lists, also those in a directory below the root.
+- **The name is the file's name without `.lua`**, and it has no directory: `require("dev.shared")` and
+  `require("dev/shared")` are errors.
+- **Each component file gets its own copy of a module.** berth runs the module once for each file that requires it,
+  in that file's interpreter. Within one file, a second `require` of the name returns the same value. A change that
+  one file makes to a module's table is not seen by another file.
+- **A module calls the helpers that the file that requires it can call**, under the same rules: a helper that works
+  everywhere works while the module loads, and a helper that works only in a hook works in a function of the module
+  that a hook calls.
+- **A name with no file is an error** of the component file, and its message names the directory: `require("shared"):
+  there is no file shared.lua in /home/you/work/app, the directory of the config file, which is the only directory
+  that require searches`. An error in a module carries the module's name and line, as in `shared.lua:3: unexpected
+  symbol near <eof>`.
+- **`require` of a library of Lua**, such as `require("string")`, returns the library. `require` loads no module
+  that is compiled from C.
+
+A [port mapper](port-mappers.md) file loads a module in the same way.
 
 ## Secrets
 
@@ -351,8 +469,7 @@ to the instance's processes under another name, and removes the caller's variabl
     if token ~= nil and token ~= "" then
       settings.secret_env.API_TOKEN = token
     end
-    local names = settings.env_remove.names
-    names[#names + 1] = TOKEN_SOURCE
+    berth.remove_env(settings, { names = { TOKEN_SOURCE } })
 ```
 
 Rules for a secret:
@@ -400,11 +517,59 @@ How a container component behaves:
   while it runs, and so is a container that a berth without this rule created, until its definition has `ready`.
 - **`berth logs NAME`** prints the container's own output.
 
-A component that needs a definition computed from the settings writes its own hooks, and calls
-`berth.container_check(definition, settings)` in its configure hook and `berth.container_start`, `container_stop`,
-`container_status`, `container_ready`, and `container_logs`, each with `(definition, context)`, in the hook of the
-same name. `container_stop`, `container_status`, and `container_logs` read only the definition's `name`.
-`container_ready` reads only its `name` and its `ready`, so `{ name = "app-db" }` is enough for all four.
+### A definition computed from the settings
+
+A container whose image, version, or environment depends on the settings has no definition while its file loads.
+For it, `berth.container_component` takes a second form: a table with `name`, `port_labels`, and `definition`, a
+function that takes the settings and returns the rest of the definition.
+[`database.lua`](../examples/user/projects/site/database.lua) runs PostgreSQL or MySQL, as its option says:
+
+```lua
+local database = berth.container_component({
+  name = NAME,
+  port_labels = { "db" },
+  definition = function(settings)
+    return ENGINES[settings.options["site-db"]]
+  end,
+})
+```
+
+| Field of the second form | Meaning |
+|---|---|
+| `name` | Required. The component's name. |
+| `port_labels` | A list of the labels of the container's ports. They are the component's `ports`, which berth needs before any settings exist. Without it, the container has no port. |
+| `definition` | Required. A function that takes the settings and returns a table with the other fields of the definition: `image`, `version`, and the rest. |
+
+What the function returns must not hold `name`, and its `ports` must have exactly the labels of `port_labels`.
+Otherwise the hook that called the function fails with an error that names the component.
+
+berth builds the same hooks as for a whole definition, and they behave as the list above says:
+
+- **`configure` and `start`** call the function, with the settings of the run.
+- **`stop`, `status`, and `logs`** use the name alone and never call the function, so they work when the instance
+  has [no saved settings](#the-context).
+- **`ready`** calls the function and uses the `ready` field of its result. When the function fails, as it can
+  without saved settings, or returns a wrong definition, `ready` uses the check that the container was created
+  with.
+
+In both forms `berth.container_component` returns the component as a table, so the file can set more fields, such
+as `options` or `on_by_default`, and wrap a hook before it returns the table. `database.lua` wraps the configure
+hook to set a variable from the number of the port:
+
+```lua
+local configure = database.configure
+database.configure = function(settings)
+  settings = configure(settings)
+  settings.env.SITE_DB_PORT = tostring(berth.port(NAME, "db"))
+  return settings
+end
+```
+
+A file can also write every hook by hand: call `berth.container_check(definition, settings)` in the configure hook,
+and `berth.container_start`, `container_stop`, `container_status`, `container_ready`, and `container_logs`, each
+with `(definition, context)`, in the hook of the same name. `container_stop`, `container_status`, and
+`container_logs` read only the definition's `name`. `container_ready` reads only its `name` and its `ready`, so
+`{ name = "app-db" }` is enough for all four.
 
 ## Errors and broken files
 
@@ -427,7 +592,7 @@ first error with the file's path:
 
 ```console
 $ berth up
-berth: /home/you/work/app/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, options, ports, configure, restart_value, start, ready, status, stop, logs)
+berth: /home/you/work/app/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, on_with, options, ports, configure, restart_value, start, ready, status, stop, logs)
 ```
 
 `up`, `status`, `logs`, and `restart` then do nothing. `stop` and `down` still stop the instance with the components
