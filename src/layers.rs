@@ -10,6 +10,7 @@ use crate::Error;
 use crate::component::Component;
 use crate::files;
 use crate::layer::{self, ConfigLayer, Kind, LayerId, Unloaded, Values, in_file};
+use crate::lua::LuaFile;
 use crate::mapper::UserMapper;
 use crate::options::Spec;
 use crate::projects::{self, Applies, Project};
@@ -358,7 +359,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Pat
         error.get_or_insert(in_file(file, failure));
     }
     if let Some((file, modules)) = mapper_file {
-        let mapper = UserMapper::load(&file, root, &modules).and_then(|mapper| {
+        let mapper = UserMapper::load(LuaFile { path: &file, root, modules: &modules }).and_then(|mapper| {
             mapper.check_options(in_effect.iter().copied())?;
             Ok(mapper)
         });

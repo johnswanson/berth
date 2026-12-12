@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::component::{Component, Data};
-use crate::{Error, lua};
+use crate::lua::{self, LuaFile};
+use crate::Error;
 
 /// Which of the layers a config file is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,7 +288,7 @@ impl Unloaded {
         let mut files: Vec<ComponentFile> = Vec::new();
         for name in &config.components {
             let path = dir.join(name);
-            match load_file(&path, root, dir, &files) {
+            match load_file(LuaFile { path: &path, root, modules: dir }, &files) {
                 Ok(file) => files.push(file),
                 Err(failure) => {
                     error.get_or_insert(in_file(&path, failure));
@@ -313,18 +314,11 @@ pub(crate) fn in_file(file: &Path, error: Error) -> Error {
     Error::new(format!("{}: {error}", file.display()))
 }
 
-/// Loads one component file for the worktree at `root`, and checks its
-/// descriptions beside the components of `loaded`, the earlier files of the
-/// layer. In the file, `require` loads the modules of the directory
-/// `modules`.
-fn load_file(
-    path: &Path,
-    root: Option<&Path>,
-    modules: &Path,
-    loaded: &[ComponentFile],
-) -> Result<ComponentFile, Error> {
+/// Loads the component file `file`, and checks its descriptions beside the
+/// components of `loaded`, the earlier files of the layer.
+fn load_file(file: LuaFile, loaded: &[ComponentFile]) -> Result<ComponentFile, Error> {
     let mut components: Vec<Component> = Vec::new();
-    for description in &lua::load(path, root, modules)? {
+    for description in &lua::load(file)? {
         let same_name = |name: &str| {
             let has = |other: &&ComponentFile| other.components.iter().any(|earlier| earlier.name == name);
             let owner = match loaded.iter().find(has) {
@@ -336,5 +330,5 @@ fn load_file(
         let earlier = loaded.iter().flat_map(|other| &other.components).chain(&components);
         components.push(Component::check_beside(description, earlier, same_name)?);
     }
-    Ok(ComponentFile { path: path.to_path_buf(), components })
+    Ok(ComponentFile { path: file.path.to_path_buf(), components })
 }

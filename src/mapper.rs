@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::component::{Component, Data, Description, Field, Hook, Kind};
 use crate::options::Spec;
-use crate::{Error, lua};
+use crate::lua::{self, LuaFile};
+use crate::Error;
 
 /// Every field that the description of a port mapper may have.
 ///
@@ -30,13 +31,10 @@ pub(crate) struct UserMapper {
 }
 
 impl UserMapper {
-    /// Loads the mapper file `file` for the worktree at `root`, which is
-    /// `None` when the command runs in no worktree, and checks the file's
-    /// description. In the file, `require` loads the modules of the
-    /// directory `modules`. An error does not name the file: the caller adds
-    /// the name.
-    pub fn load(file: &Path, root: Option<&Path>, modules: &Path) -> Result<UserMapper, Error> {
-        UserMapper::check(file, &lua::load_mapper(file, root, modules)?)
+    /// Loads the mapper file `file`, and checks the file's description. An
+    /// error does not name the file: the caller adds the name.
+    pub fn load(file: LuaFile) -> Result<UserMapper, Error> {
+        UserMapper::check(file.path, &lua::load_mapper(file)?)
     }
 
     fn check(file: &Path, description: &Description) -> Result<UserMapper, Error> {

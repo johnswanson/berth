@@ -15,6 +15,19 @@ use crate::container::Definition;
 use crate::helpers::{Call, HELPERS, Place};
 use crate::Error;
 
+/// A Lua file that a config file names, as berth loads it.
+#[derive(Clone, Copy)]
+pub(crate) struct LuaFile<'a> {
+    /// The path of the file.
+    pub path: &'a Path,
+    /// The root of the worktree that the file is loaded for, or `None` when
+    /// the command runs in no worktree.
+    pub root: Option<&'a Path>,
+    /// The directory of the config file that names the file. In the file,
+    /// `require(NAME)` loads the file `NAME.lua` of this directory.
+    pub modules: &'a Path,
+}
+
 /// Run in each interpreter once the table `berth` exists. Defines
 /// `berth.process_component(name, command)`, which a file calls as it loads:
 /// it returns the description of a component that is the one process
@@ -390,23 +403,21 @@ fn require_from(lua: &Lua, modules: &Path) -> mlua::Result<()> {
     package.set("cpath", "")
 }
 
-/// Evaluates the Lua file at `path` in an interpreter of its own, for the
-/// worktree at `root`. In the interpreter, `require` loads the modules of
-/// the directory `modules`. Returns the interpreter, the last part of the
-/// file's name, and the value that the file returned. An error does not name
-/// the file: the caller adds the name.
-fn evaluate(path: &Path, root: Option<&Path>, modules: &Path) -> Result<(Lua, String, Value), Error> {
-    let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
+/// Evaluates the Lua file `file` in an interpreter of its own. Returns the
+/// interpreter, the last part of the file's name, and the value that the
+/// file returned. An error does not name the file: the caller adds the name.
+fn evaluate(file: LuaFile) -> Result<(Lua, String, Value), Error> {
+    let source = std::fs::read(file.path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
-    let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned();
     let evaluate = || -> mlua::Result<(Lua, Value)> {
-        let (lua, _) = interpreter(root)?;
-        require_from(&lua, modules)?;
-        let value = lua.load(source).set_name(format!("={file}")).eval()?;
+        let (lua, _) = interpreter(file.root)?;
+        require_from(&lua, file.modules)?;
+        let value = lua.load(source).set_name(format!("={name}")).eval()?;
         Ok((lua, value))
     };
     let (lua, value) = evaluate().map_err(|e| Error::new(message_of(&e)))?;
-    Ok((lua, file, value))
+    Ok((lua, name, value))
 }
 
 /// The description of a component that is the one process `command`, a
@@ -423,13 +434,11 @@ pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
     made.expect("berth's own Lua text makes the description of a process component")
 }
 
-/// Loads the Lua file at `path` for the worktree at `root`, which is `None`
-/// when the command runs in no worktree, and returns the descriptions that
-/// the file defines, unchecked. In the file, `require(NAME)` loads the file
-/// `NAME.lua` of the directory `modules`. An error does not name the file:
-/// the caller adds the name.
-pub(crate) fn load(path: &Path, root: Option<&Path>, modules: &Path) -> Result<Vec<Description>, Error> {
-    let (lua, file, value) = evaluate(path, root, modules)?;
+/// Loads the Lua file `file`, and returns the descriptions that the file
+/// defines, unchecked. An error does not name the file: the caller adds the
+/// name.
+pub(crate) fn load(file: LuaFile) -> Result<Vec<Description>, Error> {
+    let (lua, file, value) = evaluate(file)?;
 
     let Value::Table(table) = value else {
         return Err(Error::new(format!(
@@ -457,17 +466,14 @@ pub(crate) fn load(path: &Path, root: Option<&Path>, modules: &Path) -> Result<V
     Ok(descriptions)
 }
 
-/// Loads the Lua file at `path`, which defines a port mapper, for the
-/// worktree at `root`, which is `None` when the command runs in no worktree.
-/// Returns the mapper's description, unchecked. A function of the
-/// description becomes a hook that takes a record with `settings`,
-/// `component`, and `label`, and calls the function with those three values.
-/// Of the functions of the table `berth`, it can call those that work
-/// everywhere. In the file, `require(NAME)` loads the file `NAME.lua` of the
-/// directory `modules`. An error does not name the file: the caller adds the
-/// name.
-pub(crate) fn load_mapper(path: &Path, root: Option<&Path>, modules: &Path) -> Result<Description, Error> {
-    let (lua, file, value) = evaluate(path, root, modules)?;
+/// Loads the Lua file `file`, which defines a port mapper. Returns the
+/// mapper's description, unchecked. A function of the description becomes a
+/// hook that takes a record with `settings`, `component`, and `label`, and
+/// calls the function with those three values. Of the functions of the table
+/// `berth`, it can call those that work everywhere. An error does not name
+/// the file: the caller adds the name.
+pub(crate) fn load_mapper(file: LuaFile) -> Result<Description, Error> {
+    let (lua, file, value) = evaluate(file)?;
     match value {
         Value::Table(table) => description(&lua, &file, &table, "port mapper", mapper_function),
         other => Err(Error::new(format!(
