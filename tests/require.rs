@@ -1,6 +1,6 @@
 //! `require` in a component file and in a port mapper file: it loads a module
-//! from the directory of the config file that lists the file, and from
-//! nowhere else. The tests go through the engine's entry point. Every test
+//! from the directory of the config file that lists the file or from a
+//! directory below it, and from nowhere else. The tests go through the engine's entry point. Every test
 //! here has its own temporary worktree and its own temporary configuration
 //! home, and no test starts a process.
 
@@ -340,20 +340,131 @@ fn a_module_in_the_directory_of_another_layer_is_not_found() {
 }
 
 #[test]
-fn a_name_with_a_directory_is_not_the_name_of_a_module() {
+fn a_dotted_name_loads_a_file_of_a_subdirectory_for_a_component_file_and_for_a_port_mapper_file() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"berth/web.lua\"]\nport_mapper = \"berth/ports.lua\"\n");
+    // The module of the root has the plain name, and is another module.
+    fixture.in_repository("shared.lua", "return { http = 1, word = 'of the root' }\n");
+    fixture.in_repository("berth/shared.lua", "return { http = 4100, word = 'of berth' }\n");
+    fixture.in_repository(
+        "berth/web.lua",
+        "local web = berth.process_component('web', { require('berth.shared').word })\n\
+         web.ports = { 'http' }\n\
+         return web\n",
+    );
+    fixture.in_repository(
+        "berth/ports.lua",
+        "local numbers = require('berth.shared')\n\
+         return { port = function(settings, component, label) return numbers[label] end }\n",
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start web: of berth"]);
+    assert_eq!(fixture.saved("ports.json")["web"]["http"]["port"], 4100);
+}
+
+#[test]
+fn a_name_of_three_parts_loads_a_file_two_directories_down() {
     let fixture = Fixture::new();
     fixture.in_repository("berth.toml", "components = [\"web.lua\"]\n");
+    fixture.in_repository("berth/lib/commands.lua", "return { web = { 'serve', '--deep' } }\n");
+    fixture.in_repository(
+        "web.lua",
+        "return berth.process_component('web', require('berth.lib.commands').web)\n",
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start web: serve --deep"]);
+}
+
+#[test]
+fn a_module_of_a_subdirectory_requires_a_module_by_its_name_from_the_directory_of_the_config_file() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"berth/web.lua\"]\n");
+    fixture.in_repository("words.lua", "return { 'of', 'the', 'root' }\n");
+    fixture.in_repository("berth/words.lua", "return { 'of', 'berth' }\n");
+    // `words` is the module of the root, although berth/words.lua sits beside
+    // the module that requires it.
+    fixture.in_repository(
+        "berth/commands.lua",
+        "local command = { 'serve' }\n\
+         for _, word in ipairs(require('words')) do command[#command + 1] = word end\n\
+         for _, word in ipairs(require('berth.words')) do command[#command + 1] = word end\n\
+         return { web = command }\n",
+    );
+    fixture.in_repository(
+        "berth/web.lua",
+        "return berth.process_component('web', require('berth.commands').web)\n",
+    );
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.calls(), ["start web: serve of the root of berth"]);
+}
+
+#[test]
+fn require_of_a_dotted_name_with_no_file_fails_and_names_the_path_that_was_searched() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"berth/web.lua\"]\n");
+    // The last part of the name is the name of a file of the root, and of a
+    // file beside the component file in another directory.
+    fixture.in_repository("shared.lua", "return {}\n");
     fixture.in_repository("dev/shared.lua", "return {}\n");
-    for name in ["dev.shared", "dev/shared", "../shared", ""] {
-        let file = fixture.in_repository("web.lua", &format!("require('{name}')\nreturn {{ name = 'web' }}\n"));
+    let file = fixture.in_repository("berth/web.lua", "require('berth.shared')\nreturn { name = 'web' }\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: require(\"berth.shared\"): there is no file berth/shared.lua in {}, the directory of the \
+             config file, which is the only directory that require searches",
+            file.display(),
+            fixture.root().display()
+        )
+    );
+}
+
+#[test]
+fn a_name_that_is_not_parts_with_dots_between_them_is_an_error_and_loads_no_file_outside_the_directory() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = []\n");
+    // The config file's directory is the user directory, and each of these
+    // files is outside it or is reached by a path that a name cannot be.
+    let user_directory = fixture.config_home.path().join("berth");
+    let outside = write(&fixture.config_home.path().join("outside.lua"), "error('loaded outside.lua')\n");
+    fixture.in_user_directory("config.toml", "components = [\"web.lua\"]\n");
+    fixture.in_user_directory("dev/shared.lua", "error('loaded dev/shared.lua')\n");
+    fixture.in_user_directory("a/b.lua", "error('loaded a/b.lua')\n");
+    fixture.in_user_directory("a.lua", "error('loaded a.lua')\n");
+    let absolute = outside.with_extension("");
+    let absolute = absolute.to_str().unwrap();
+    for name in [
+        "../outside",
+        "..outside",
+        "dev...outside",
+        "dev/../../outside",
+        absolute,
+        "/outside",
+        "dev/shared",
+        "dev\\shared",
+        "a..b",
+        ".a",
+        "a.",
+        "..",
+        ".",
+        "",
+    ] {
+        let file = fixture.in_user_directory("web.lua", &format!("require([[{name}]])\nreturn {{ name = 'web' }}\n"));
 
         assert_eq!(
             fixture.error(&["up"]),
             format!(
-                "{}: require(\"{name}\"): the name of a module is the name of a file in {} without \".lua\", \
-                 and it has no directory",
+                "{}: require(\"{name}\"): the name of a module is the path of a file from {} without \".lua\", \
+                 with a dot in the place of each \"/\", as \"berth.shared\" is the name of berth/shared.lua: no \
+                 part between the dots is empty, and no part has a slash or a backslash",
                 file.display(),
-                fixture.root().display()
+                user_directory.display()
             )
         );
     }
@@ -369,6 +480,16 @@ fn an_error_in_a_module_names_the_file_that_requires_it_and_the_line_of_the_modu
     assert_eq!(
         fixture.error(&["up"]),
         format!("{}: shared.lua:3: unexpected symbol near <eof>", file.display())
+    );
+
+    // A module of a subdirectory is named by its path from the config file's
+    // directory.
+    fixture.in_repository("berth/shared.lua", "local x = 1\nreturn x +\n");
+    fixture.in_repository("web.lua", "require('berth.shared')\nreturn { name = 'web' }\n");
+
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!("{}: berth/shared.lua:3: unexpected symbol near <eof>", file.display())
     );
 }
 

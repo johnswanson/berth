@@ -25,7 +25,8 @@ can call the [helpers that work everywhere](components.md#the-helpers), as it lo
 call a helper that works only in a hook.
 
 The file can load a [module](components.md#modules) with `require("NAME")`: the file `NAME.lua` in the directory of
-the config file that names the mapper.
+the config file that names the mapper. A dotted name, such as `require("lib.numbers")`, loads a file of a directory
+below it, here `lib/numbers.lua`.
 
 `berth restart NAME` asks the mapper about the ports of NAME only.
 

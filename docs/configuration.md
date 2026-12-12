@@ -89,7 +89,7 @@ Notes on the fields:
 - A file name in `components` or `port_mapper` is a path from the directory of the config file that names it: the
   worktree's root for `berth.toml`, the user directory for the global config file, and `projects/NAME` for a
   project. In a file that is named there, `require("NAME")` loads the [module](components.md#modules) `NAME.lua`
-  from that same directory.
+  from that same directory, and `require("DIR.NAME")` loads `DIR/NAME.lua` from it.
 - `default_options` takes only the options that `up` saves: `--wait` and `--timeout` are errors there. An option
   that no component of any layer declares is an error that names the config file. An option that only a
   [replaced component](#how-the-layers-combine) declared is skipped.

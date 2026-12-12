@@ -28,7 +28,8 @@ pub(crate) struct LuaFile<'a> {
     /// the command runs in no worktree.
     pub root: Option<&'a Path>,
     /// The directory of the config file that names the file. In the file,
-    /// `require(NAME)` loads the file `NAME.lua` of this directory.
+    /// `require(NAME)` loads the file `NAME.lua` of this directory, and a
+    /// dotted name loads a file of a directory below it.
     pub modules: &'a Path,
     /// The environment of the command, which says where the user directory
     /// is.
@@ -374,22 +375,28 @@ fn interpreter(place: Place) -> mlua::Result<(Lua, Function)> {
     Ok((lua, process_component))
 }
 
-/// Makes `require(NAME)` in `lua` load the file `NAME.lua` of the directory
-/// `modules`, and nothing else: no path of Lua's own is searched. `NAME` is
-/// the name of the file without `.lua` and without a directory. As in every
+/// Makes `require(NAME)` in `lua` load a file below the directory `modules`,
+/// and nothing else: no path of Lua's own is searched. `NAME` is the path of
+/// the file from `modules`, without `.lua` and with a dot in the place of
+/// each `/`: `shared` is `shared.lua`, and `berth.shared` is
+/// `berth/shared.lua`. A name with an empty part, a slash, or a backslash is
+/// an error, so no name is the path of a file outside `modules`. As in every
 /// Lua, `require` runs a module once for each interpreter and then returns
 /// the same value, and gives the module its name and its path as arguments.
 fn require_from(lua: &Lua, modules: &Path) -> mlua::Result<()> {
     let modules = modules.to_path_buf();
     let searcher = lua.create_function(move |lua, name: String| {
-        if name.is_empty() || name.contains(['.', '/', '\\']) {
+        // No part is `..`, because a part holds no dot.
+        if name.split('.').any(|part| part.is_empty() || part.contains(['/', '\\'])) {
             return Err(mlua::Error::runtime(format!(
-                "require(\"{name}\"): the name of a module is the name of a file in {} without \
-                 \".lua\", and it has no directory",
+                "require(\"{name}\"): the name of a module is the path of a file from {} without \
+                 \".lua\", with a dot in the place of each \"/\", as \"berth.shared\" is the name of \
+                 berth/shared.lua: no part between the dots is empty, and no part has a slash or a \
+                 backslash",
                 modules.display()
             )));
         }
-        let file = format!("{name}.lua");
+        let file = format!("{}.lua", name.replace('.', "/"));
         let path = modules.join(&file);
         let source = std::fs::read(&path).map_err(|e| {
             mlua::Error::runtime(match e.kind() {
