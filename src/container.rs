@@ -162,15 +162,19 @@ impl Ready {
     /// `name` and `ready` are read.
     pub(crate) fn of(definition: &Data) -> Result<Option<Ready>, Error> {
         let name = name_of(definition)?;
-        let Some(field) = definition.get("ready") else { return Ok(None) };
-        match Ready::read(field) {
-            Some(ready) => Ok(Some(ready)),
-            None => Err(Error::new(format!(
+        definition.get("ready").map(|field| Ready::checked(&name, field)).transpose()
+    }
+
+    /// Reads the `ready` field `field` of the definition of the container
+    /// `name`. Fails when [`Ready::read`] cannot read it.
+    fn checked(name: &str, field: &Data) -> Result<Ready, Error> {
+        Ready::read(field).ok_or_else(|| {
+            Error::new(format!(
                 "container {name}: the field \"ready\" must be a record with \"exec\", a \
                  command to run in the container, which is a list of the program and its \
                  arguments, or \"tcp\", the label of a port of the container, or both"
-            ))),
-        }
+            ))
+        })
     }
 
     /// The value of the label that records the check: a JSON record with
@@ -302,16 +306,7 @@ impl Definition {
                         )
                     })?;
                 }
-                "ready" => {
-                    definition.ready = Ready::read(value).ok_or_else(|| {
-                        fail(
-                            "the field \"ready\" must be a record with \"exec\", a command to \
-                             run in the container, which is a list of the program and its \
-                             arguments, or \"tcp\", the label of a port of the container, or both"
-                                .to_string(),
-                        )
-                    })?;
-                }
+                "ready" => definition.ready = Ready::checked(&name, value)?,
                 _ => {
                     return Err(fail(format!("unknown field \"{field}\" (the fields are: {FIELDS})")));
                 }
