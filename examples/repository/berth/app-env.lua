@@ -2,6 +2,9 @@
 -- in the environment of every process of the instance. The variables are
 -- also in the instance's environment file, which a shell can source.
 --
+-- `berth up --app-env test` sets APP_ENV to test. berth rejects a value
+-- that is not among the `choices` of the option.
+--
 -- Reads a port of the component "web", so load it together with web.lua.
 
 -- The variable of the caller's environment that holds the secret.
@@ -9,9 +12,18 @@ local TOKEN_SOURCE = "EXAMPLE_API_TOKEN"
 
 return {
   name = "app-env",
+  options = {
+    {
+      name = "app-env",
+      value = "ENV",
+      default = "development",
+      choices = { "development", "test" },
+      help = "Set the variable APP_ENV to ENV",
+    },
+  },
 
   configure = function(settings)
-    settings.env.APP_ENV = "development"
+    settings.env.APP_ENV = settings.options["app-env"]
 
     -- Empty while "web" is off.
     local port = berth.ports_in_use("web").http

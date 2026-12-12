@@ -16,7 +16,7 @@ use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
 use crate::layer::{LayerId, in_file};
 use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
-use crate::options::{OptionSet, Spec, declared_defaults};
+use crate::options::{OptionSet, Spec, check_choices, declared_defaults};
 use crate::order::{OnCycle, order};
 use crate::ports::{self, Declared, DefaultMapper, Mapper, Ports, Question, View};
 use crate::ready::{Awaited, Clock, SystemClock, wait_until_ready};
@@ -693,6 +693,7 @@ impl Instance<'_> {
     fn select<'c>(&self, components: &'c [Component], saved: &OptionSet) -> Result<Selection<'c>, Error> {
         let specs = specs_of(components, self.mapper);
         let mut options = declared_defaults(&specs).under(&self.defaults.merged).under(saved);
+        check_choices(&specs, &options)?;
         // Hooks read the limit from the containment settings.
         let limit = match options.values.remove(memory::OPTION) {
             Some(value) => memory::parse(&value)?,

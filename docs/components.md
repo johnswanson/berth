@@ -33,7 +33,7 @@ environment of every process of the instance:
 
 ```lua
   configure = function(settings)
-    settings.env.APP_ENV = "development"
+    settings.env.APP_ENV = settings.options["app-env"]
 
     -- Empty while "web" is off.
     local port = berth.ports_in_use("web").http
@@ -141,9 +141,39 @@ exactly one value, and the value is always text.
 | `value` | What `--help` calls the value. `VALUE` when absent. |
 | `default` | The value when the option was never given. Without it, the options have no field for an option that was never given. |
 | `help` | One line for `--help`. |
+| `choices` | A list of texts with at least one entry: the values that the option accepts. Without it, the option accepts every value. |
 
 A hook reads the value at `settings.options[NAME]`, as in `settings.options["web-dir"]`. An option cannot have the
 name of one of berth's own options, or of an option that another component adds.
+
+With `choices`, berth checks the value before any hook runs, so no hook needs a check of its own.
+[`app-env.lua`](../examples/repository/berth/app-env.lua) declares the two values of its option:
+
+```lua
+  options = {
+    {
+      name = "app-env",
+      value = "ENV",
+      default = "development",
+      choices = { "development", "test" },
+      help = "Set the variable APP_ENV to ENV",
+    },
+  },
+```
+
+```console
+$ berth up --app-env production
+berth: --app-env production: the value must be development or test
+```
+
+berth checks the value from every source: the command line, the saved options, the `default_options` of a config
+file, and `default`. A failed check changes nothing in the instance. A saved value that the choices no longer hold
+fails in the same way, until `berth up` gives the option an accepted value. `berth up --help` lists the values on
+the option's line, after `help`:
+
+```
+  --app-env ENV  Set the variable APP_ENV to ENV (values: development, test) (default: development) [app-env]
+```
 
 ### The settings
 
@@ -188,7 +218,7 @@ therefore must not assume a field that a configure hook adds.
    the mapper file, drops each component that a more personal layer replaces, and checks every component against
    the fields above.
 2. **Options.** berth lays the command line over the saved options, over the config files' defaults, over the
-   declared defaults.
+   declared defaults, and rejects a value that is not among the option's `choices`.
 3. **Selection.** Each component is on or off: `--without`, then the `on` hook, then `--with` and `on_by_default`.
 4. **Order.** The components that are on are ordered by `after` and `before`. Components that neither field orders
    keep the order of the layers, of their config file, and of their file. A cycle is an error.
