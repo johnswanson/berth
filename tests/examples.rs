@@ -493,6 +493,19 @@ fn the_cache_example_creates_a_redis_container_on_the_port_of_its_slot() {
     assert!(create.ends_with(" redis:7-alpine"), "{create}");
 }
 
+#[test]
+fn the_app_env_example_sets_the_url_of_the_cache_only_while_the_cache_is_on() {
+    let fixture = Fixture::new();
+
+    fixture.run(&["up", "--with", "cache", "--slot", "3"]);
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(environment.contains("export CACHE_URL='redis://127.0.0.1:20310'\n"), "{environment}");
+
+    fixture.run(&["up", "--without", "cache"]);
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(!environment.contains("CACHE_URL"), "{environment}");
+}
+
 /// The Lua code blocks of the Markdown text `page`, each without the
 /// indentation that its fence has.
 fn lua_blocks(page: &str) -> Vec<String> {

@@ -74,6 +74,8 @@ pub(crate) fn of_setup(
         let mut said = Vec::new();
         if component.on.is_some() {
             said.push("on or off as its own rule decides".to_string());
+        } else if let Some(other) = &component.on_with {
+            said.push(format!("on when {other} is on"));
         } else if !component.on_by_default {
             said.push(format!("off unless --with {name} turns it on"));
         }

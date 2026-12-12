@@ -113,7 +113,8 @@ output.
 ### restart
 
 `berth restart NAME` stops and starts one component with the options that the instance saved. It takes no options
-and does not wait for readiness. It fails for a component that is off or that only configures.
+and does not wait for readiness. It fails for a component that is off or that only configures. For a component that its `on_with` field turned off,
+the error names the other component.
 
 ### stop and down
 
@@ -252,6 +253,7 @@ instance keeps:
 |---|---|
 | `options.json` | The saved options. |
 | `ports.json` | Every port that the instance has given out. |
+| `selection.json` | The names of the components that were on in the last `up` or `restart`. |
 | `settings.json` | The settings of the last `up` or `restart`, with `[secret NAME]` in place of each secret. |
 | `state.json` | What each running component's start returned. `stop` removes it. |
 | `env` | The [environment file](#the-environment-file). |

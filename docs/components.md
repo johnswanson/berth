@@ -122,6 +122,7 @@ Only `name` is required. A field that this table does not list is an error.
 | `on_by_default` | true or false | False turns the component off unless `--with NAME` names it. True when absent. |
 | `on` | hook | Takes the options and returns true or false: whether the component is on. Replaces `on_by_default` and `--with`. `--without NAME` still turns the component off. |
 | `off_message` | text | The error of `berth restart NAME` when the `on` hook turned the component off. |
+| `on_with` | name | The component is on exactly when the named component is. Replaces `on_by_default` and `--with`. `--without NAME` still turns the component off. A component cannot have both `on` and `on_with`. |
 | `options` | list of records | The options that the component adds to `berth up`. |
 | `ports` | list of labels | The ports that the component has. berth gives each a number. |
 | `configure` | hook | Takes the settings and returns them, changed. |
@@ -227,14 +228,16 @@ therefore must not assume a field that a configure hook adds.
 2. **Options.** berth lays the command line over the saved options, over the config files' defaults, over the
    declared defaults, and rejects a value that is not among the option's `choices`.
 3. **Selection.** Each component is on or off: `--without`, then the `on` hook, then `--with` and `on_by_default`.
+   A component with `on_with` is on when the component that it names is on, unless `--without` names the component
+   itself.
 4. **Order.** The components that are on are ordered by `after` and `before`. Components that neither field orders
    keep the order of the layers, of their config file, and of their file. A cycle is an error.
 5. **Ports.** Each declared port of each component that is on gets its number.
 6. **Configure.** The configure hooks run, in order, each on the settings that the one before returned.
 7. **Plan.** berth calls each status hook and each restart value hook, decides what to start, restart, and stop, and
    checks that the ports of what it is about to start are free.
-8. **Save.** berth saves the options, the settings, the ports, and the environment file, and applies the memory
-   limit.
+8. **Save.** berth saves the options, the selection, the settings, the ports, and the environment file, and
+   applies the memory limit.
 9. **Stop.** berth stops each running component that is now off or that must restart: its stop hook, then the
    processes that remain.
 10. **Start.** The start hooks run, in order. Before a component starts, berth waits until each component that it
@@ -246,6 +249,27 @@ start hook sees what every component configured.
 
 `before` lets a component place itself ahead of one that does not know it: a component that sets what `web` reads
 lists `"web"` in its `before` field. An `after` or a `before` that names no loaded component is an error.
+
+### A component that is on with another
+
+The field `on_with = "web"` pairs a component with `web` without an `on` hook: the component is on exactly when
+`web` is. It suits a component that configures what `web` reads, and a worker that is of use only beside `web`.
+
+Say that the component `worker` has `on_with = "web"`. Then `berth up --without web` turns both off, and
+`berth up --without worker` turns only `worker` off. `--with worker` does not turn `worker` on while `web` is off.
+`web` can have an `on_with` field of its own: then both follow the component that the last field names. An
+`on_with` that names no loaded component is an error, and so are `on_with` fields that form a cycle. `on_with`
+decides only whether the component is on: give `after` or `before` as well when the order matters.
+
+A hook that acts differently while another component is on asks `berth.is_on`, as the configure hook of
+[`app-env.lua`](../examples/repository/berth/app-env.lua) does:
+
+```lua
+    -- "cache" is off unless `berth up --with cache` turns it on.
+    if berth.is_on("cache") then
+      settings.env.CACHE_URL = "redis://127.0.0.1:" .. berth.port("cache", "redis")
+    end
+```
 
 ### When a rerun restarts a component
 
@@ -280,6 +304,7 @@ hook`.
 | `berth.start_process(component, command)` | Starts `command`, a list of the program and its arguments, in the background as a process of the component. Returns the process id. |
 | `berth.has_processes(component)` | Returns whether the component has a process. |
 | `berth.stop_processes(component)` | Stops the component's processes. Succeeds when there are none. |
+| `berth.is_on(component)` | Returns whether the component is on. For a configure hook and every later hook. |
 | `berth.port(component, label)` | Returns the number of the port, or nil when the instance has given that port no number. |
 | `berth.ports_in_use(component)` | Returns a table from each label of a port that the component uses in this run to its number. Empty for a component that is off. |
 | `berth.mark_port_unused(settings, component, label)` | For a configure hook: returns the settings with one of the component's own ports marked unused for the run. The port keeps its number, and `up` does not check that it is free. |
@@ -297,6 +322,11 @@ Notes on the helpers:
 - **`berth.port` during `up` and `restart`** fails for a name that no component has, and for a label that a
   component that is on does not declare. The error lists the valid names or labels, so a misspelling in a component
   is caught. In the other commands it returns the saved number or nil.
+- **`berth.is_on` during `up` and `restart`** answers for the run, and fails for a name that no component has. In
+  `status`, `stop`, `down`, and `logs` it answers from the saved selection: whether the component was on in the
+  last `up` or `restart`. There it returns false for a name that no component has, and for every name when the
+  instance has saved no selection. An `on` hook cannot call it, because the selection is not settled while the
+  `on` hooks run: use `on_with` there.
 - **The probes** wait 0.25 seconds unless `timeout` gives another number of seconds. Give the host as an IP address,
   because the timeout does not cover the lookup of a name. `berth.http_status` speaks plain `http://` only (an
   `https://` URL is an error), sends a GET, and follows no redirect.
@@ -392,7 +422,7 @@ first error with the file's path:
 
 ```console
 $ berth up
-berth: /home/you/work/app/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, options, ports, configure, restart_value, start, ready, status, stop, logs)
+berth: /home/you/work/app/berth/c.lua: component x: unknown field "colour" (the fields are: name, after, before, on_by_default, on, off_message, on_with, options, ports, configure, restart_value, start, ready, status, stop, logs)
 ```
 
 `up`, `status`, `logs`, and `restart` then do nothing. `stop` and `down` still stop the instance with the components

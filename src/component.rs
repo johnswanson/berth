@@ -92,6 +92,9 @@ impl From<Hook> for Field {
 ///   component is on, in place of `on_by_default` and `--with`.
 /// - `off_message`, text: the error of `restart NAME` when the `on` hook
 ///   turned the component off.
+/// - `on_with`, the name of another component: this component is on exactly
+///   when that one is, in place of `on_by_default` and `--with`. A
+///   description cannot have both `on` and `on_with`.
 /// - `options`, a list of option specifications: each adds an option
 ///   `--NAME VALUE` to `up`, which the instance saves. A specification is a
 ///   record with `name`, text, required, and three optional texts: `value`,
@@ -281,6 +284,7 @@ const FIELDS: &[(&str, Kind)] = &[
     ("on_by_default", Kind::Boolean),
     ("on", Kind::Function),
     ("off_message", Kind::Text),
+    ("on_with", Kind::Text),
     ("options", Kind::Options),
     ("ports", Kind::List { of: "labels" }),
     ("configure", Kind::Function),
@@ -340,6 +344,8 @@ pub(crate) struct Component {
     pub on_by_default: bool,
     pub on: Option<Hook>,
     pub off_message: Option<String>,
+    /// The name of the component that this one is on with.
+    pub on_with: Option<String>,
     pub options: Vec<Spec>,
     /// The labels of the ports that the component declares.
     pub ports: Vec<String>,
@@ -383,6 +389,16 @@ impl Component {
             Some(Field::Data(field)) => Spec::list(&format!("component {name}"), field)?,
             _ => Vec::new(),
         };
+        let on_with = match description.get("on_with") {
+            Some(Field::Data(Data::String(other))) => Some(other.clone()),
+            _ => None,
+        };
+        if on_with.is_some() && description.get("on").is_some() {
+            return Err(Error::new(format!(
+                "component {name}: the fields \"on\" and \"on_with\" both decide whether the \
+                 component is on: give one of them"
+            )));
+        }
         let ports = description.names_field("ports");
         for (index, label) in ports.iter().enumerate() {
             if ports[..index].contains(label) {
@@ -408,6 +424,7 @@ impl Component {
                 Some(Field::Data(Data::String(message))) => Some(message.clone()),
                 _ => None,
             },
+            on_with,
             configure: description.hook_field("configure"),
             restart_value: description.hook_field("restart_value"),
             start: description.hook_field("start"),
@@ -468,14 +485,18 @@ impl Component {
         Ok(components)
     }
 
-    /// Finds the first of `components` with an `after` or a `before` field
-    /// that names none of them. Returns the component, the field, and the
-    /// name.
-    pub(crate) fn unknown_order_name<'a>(
+    /// Finds the first of `components` with an `after`, a `before`, or an
+    /// `on_with` field that names none of them. Returns the component, the
+    /// field, and the name.
+    pub(crate) fn unknown_component_name<'a>(
         components: &[&'a Component],
     ) -> Option<(&'a Component, &'static str, &'a str)> {
         components.iter().find_map(|component| {
-            let fields = [("after", &component.after), ("before", &component.before)];
+            let fields = [
+                ("after", component.after.as_slice()),
+                ("before", component.before.as_slice()),
+                ("on_with", component.on_with.as_slice()),
+            ];
             fields.into_iter().find_map(|(field, names)| {
                 let unknown = |name: &&String| !components.iter().any(|other| &other.name == *name);
                 names.iter().find(unknown).map(|name| (*component, field, name.as_str()))
@@ -483,11 +504,11 @@ impl Component {
         })
     }
 
-    /// Fails when an `after` or a `before` field of one of `components`
-    /// names no component of them.
-    pub(crate) fn check_order_names(components: &[Component]) -> Result<(), Error> {
+    /// Fails when an `after`, a `before`, or an `on_with` field of one of
+    /// `components` names no component of them.
+    pub(crate) fn check_component_names(components: &[Component]) -> Result<(), Error> {
         let Some((component, field, name)) =
-            Component::unknown_order_name(&components.iter().collect::<Vec<_>>())
+            Component::unknown_component_name(&components.iter().collect::<Vec<_>>())
         else {
             return Ok(());
         };

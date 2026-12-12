@@ -376,7 +376,7 @@ fn a_secret_is_in_no_saved_file_but_the_environment_file() {
     let files = files_under(&fixture.instance_dir());
     let names: Vec<&str> =
         files.iter().map(|(path, _)| path.file_name().unwrap().to_str().unwrap()).collect();
-    assert_eq!(names.len(), 5, "the saved files are {names:?}");
+    assert_eq!(names.len(), 6, "the saved files are {names:?}");
     for (path, content) in &files {
         let is_environment_file = path == &fixture.instance_dir().join("env");
         assert_eq!(content.contains(SECRET), is_environment_file, "{}", path.display());

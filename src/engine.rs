@@ -1,6 +1,6 @@
 //! The engine: parses a command line and carries the command out.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -143,9 +143,9 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         config = layers::load(root_of_layers, invocation.env, built_in);
         let components = std::mem::take(&mut config.components);
         // With a broken file, a name can be that of a component of the
-        // file. The order ignores such a name.
+        // file. The order and the selection ignore such a name.
         if config.error.is_none() {
-            Component::check_order_names(&components)?;
+            Component::check_component_names(&components)?;
         }
         Ok(components)
     });
@@ -244,6 +244,7 @@ pub fn run(invocation: Invocation) -> Result<(), Error> {
         port_is_free,
         mapper: mapper.as_ref(),
         ports: RefCell::default(),
+        selecting: Cell::new(false),
         containers,
         container_program: config.container_program.take().unwrap_or_else(|| container::DEFAULT_PROGRAM.to_string()),
         config_layers: &config.layers,
@@ -385,6 +386,24 @@ impl Helpers<'_> {
     /// command, returns the ports that the component used in the last `up`.
     pub fn ports_in_use(&self, component: &str) -> Result<BTreeMap<String, u16>, Error> {
         self.instance.ports.borrow().in_use(component)
+    }
+
+    /// Whether the component `component` is on.
+    ///
+    /// During `up` and `restart`, the answer is that of the run, and the
+    /// call fails when no component has the name. In every other command,
+    /// returns whether the component was on in the last `up` or `restart`,
+    /// which is false for an instance that has saved no selection. Fails in
+    /// an `on` hook, which runs before a run has settled which components
+    /// are on.
+    pub fn is_on(&self, component: &str) -> Result<bool, Error> {
+        if self.instance.selecting.get() {
+            return Err(Error::new(
+                "berth.is_on: an \"on\" hook cannot ask whether a component is on, because the run has \
+                 not settled that yet: to be on with another component, use the field \"on_with\"",
+            ));
+        }
+        self.instance.ports.borrow().is_on(component)
     }
 
     /// `settings` with the port `label` of the component `component` marked
@@ -559,8 +578,12 @@ struct Instance<'a> {
     port_is_free: &'a dyn Fn(u16) -> bool,
     /// The user's port mapper, when the config file names one.
     mapper: Option<&'a UserMapper>,
-    /// What the port lookups of the hooks read.
+    /// What the lookups of the hooks read: the ports, and which components
+    /// are on.
     ports: RefCell<View>,
+    /// Whether the command is settling which components are on, and so is
+    /// calling the `on` hooks.
+    selecting: Cell<bool>,
     /// Runs the commands of the container program.
     containers: &'a dyn Runner,
     /// The container program, such as `docker`.
@@ -575,12 +598,21 @@ impl Instance<'_> {
         self.dir.join("ports.json")
     }
 
-    /// Makes the port lookups read the ports that the instance saved. A file
-    /// that cannot be read holds no ports here, so that a command that needs
-    /// no port still works.
+    /// The file that holds the saved selection: the names of the components
+    /// that were on in the last `up` or `restart`, as `{"on": [NAME, ...]}`.
+    fn selection_file(&self) -> PathBuf {
+        self.dir.join("selection.json")
+    }
+
+    /// Makes the lookups of the hooks read the ports and the selection that
+    /// the instance saved. A file that cannot be read holds no ports and no
+    /// selection here, so that a command that needs neither still works.
     fn read_saved_ports(&self) {
         let saved = Ports::load(&self.ports_file()).unwrap_or_default();
-        *self.ports.borrow_mut() = View::saved(saved);
+        let selection = state::load(&self.selection_file()).ok().flatten().unwrap_or_default();
+        let on = selection["on"].as_array().into_iter().flatten();
+        let on = on.filter_map(Data::as_str).map(str::to_string).collect();
+        *self.ports.borrow_mut() = View::saved(saved, on);
     }
 
     /// Gives every declared port of `ordered`, the components that are on, a
@@ -665,7 +697,8 @@ impl Instance<'_> {
         hook.call(&Helpers { instance: self, output: HookOutput::None }, argument)
     }
 
-    /// Whether `component` is on for a run with `options`.
+    /// Whether `component`, which has no `on_with` field, is on for a run
+    /// with `options`.
     fn is_on(&self, component: &Component, options: &OptionSet) -> Result<bool, Error> {
         if options.without.contains(&component.name) {
             return Ok(false);
@@ -834,13 +867,55 @@ impl Instance<'_> {
     }
 
     /// The components of `components` that are on for a run with `options`.
+    /// Fails when `on_with` fields form a cycle.
     fn components_on<'c>(&self, components: &'c [Component], options: &OptionSet) -> Result<Vec<&'c Component>, Error> {
-        let mut on = Vec::new();
-        for component in components {
-            if self.is_on(component, options)? {
-                on.push(component);
-            }
+        let mut settled = BTreeMap::new();
+        self.selecting.set(true);
+        let all = components.iter().try_for_each(|component| {
+            self.settle(component, components, options, &mut settled, &mut Vec::new()).map(|_| ())
+        });
+        self.selecting.set(false);
+        all?;
+        Ok(components.iter().filter(|component| settled[component.name.as_str()]).collect())
+    }
+
+    /// Settles whether `component`, one of `components`, is on for a run
+    /// with `options`, and records the answer in `settled`. A component with
+    /// an `on_with` field is on when the component that the field names is
+    /// on and `--without` does not name the component itself. It is off when
+    /// the field names none of `components`. `followed` holds the components
+    /// whose `on_with` fields led to `component`.
+    fn settle<'c>(
+        &self,
+        component: &'c Component,
+        components: &'c [Component],
+        options: &OptionSet,
+        settled: &mut BTreeMap<&'c str, bool>,
+        followed: &mut Vec<&'c str>,
+    ) -> Result<bool, Error> {
+        let name = component.name.as_str();
+        if let Some(on) = settled.get(name) {
+            return Ok(*on);
         }
+        let on = match &component.on_with {
+            None => self.is_on(component, options)?,
+            Some(named) => {
+                followed.push(name);
+                if let Some(start) = followed.iter().position(|earlier| earlier == named) {
+                    return Err(Error::new(format!(
+                        "the \"on_with\" fields of these components form a cycle: {}",
+                        followed[start..].join(", ")
+                    )));
+                }
+                let named_is_on = match components.iter().find(|other| other.name == *named) {
+                    Some(other) => self.settle(other, components, options, settled, followed)?,
+                    None => false,
+                };
+                followed.pop();
+                named_is_on && !options.without.contains(&component.name)
+            }
+        };
+        settled.insert(name, on);
         Ok(on)
     }
 
@@ -921,6 +996,7 @@ impl Instance<'_> {
         self.save(&self.options_file(), &options.to_data())?;
         self.save(&self.settings_file(), settings)?;
         self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
+        self.save(&self.selection_file(), &json!({ "on": self.ports.borrow().on() }))?;
         self.write_environment_file()
     }
 
@@ -1107,7 +1183,14 @@ impl Instance<'_> {
         self.read_saved_ports();
         let saved = OptionSet::load(&self.options_file())?;
         let selection = self.select(components, &saved)?;
-        if !selection.on.iter().any(|on| on.name == name) {
+        let is_on = |name: &str| selection.on.iter().any(|on| on.name == name);
+        if let Some(other) = component.on_with.as_deref().filter(|other| !is_on(other)) {
+            return Err(Error::new(format!(
+                "restart {name}: the component {name} is off: its \"on_with\" field names {other}, and \
+                 the component {other} is off"
+            )));
+        }
+        if !is_on(name) {
             let by_predicate =
                 component.on.is_some() && !selection.options.without.iter().any(|n| n == name);
             return Err(Error::new(match (by_predicate, &component.off_message) {

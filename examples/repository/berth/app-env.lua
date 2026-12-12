@@ -5,7 +5,8 @@
 -- `berth up --app-env test` sets APP_ENV to test. berth rejects a value
 -- that is not among the `choices` of the option.
 --
--- Reads a port of the component "web", so load it together with web.lua.
+-- Reads a port of the component "web" and asks whether the component "cache"
+-- is on, so load it together with web.lua and cache.lua.
 
 -- The variable of the caller's environment that holds the secret.
 local TOKEN_SOURCE = "EXAMPLE_API_TOKEN"
@@ -29,6 +30,11 @@ return {
     local port = berth.ports_in_use("web").http
     if port then
       settings.env.APP_URL = "http://127.0.0.1:" .. port
+    end
+
+    -- "cache" is off unless `berth up --with cache` turns it on.
+    if berth.is_on("cache") then
+      settings.env.CACHE_URL = "redis://127.0.0.1:" .. berth.port("cache", "redis")
     end
 
     -- A secret goes into `secret_env`, which berth keeps out of its saved

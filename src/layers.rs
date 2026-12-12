@@ -25,8 +25,8 @@ const USER_FILE: &str = "config.toml";
 pub(crate) struct Configuration {
     /// The components in effect: those of berth and of every listed file
     /// that loaded, without each that a more personal layer replaced. They
-    /// are checked, except that an `after` or a `before` field can name no
-    /// component when `error` is set.
+    /// are checked, except that an `after`, a `before`, or an `on_with` field
+    /// can name no component when `error` is set.
     pub components: Vec<Component>,
     /// The layers that apply, from the least to the most personal.
     pub layers: Vec<LayerId>,
@@ -267,8 +267,8 @@ fn option_clash(
 /// `built_in`, adds. No component of a broken file is in effect, and none
 /// replaces another.
 ///
-/// A file with an `after` or a `before` field that names no component in
-/// effect is an error too, and its components stay in effect.
+/// A file with an `after`, a `before`, or an `on_with` field that names no
+/// component in effect is an error too, and its components stay in effect.
 fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration {
     let mut configuration = Configuration::default();
     let error = &mut configuration.error;
@@ -335,7 +335,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>) -> Configuration 
     // The file stays: the name can be that of a component of a broken file,
     // and `stop` and `down` need the file's stop hooks.
     let in_effect: Vec<&Component> = placed.iter().collect();
-    if let Some((component, field, name)) = Component::unknown_order_name(&in_effect)
+    if let Some((component, field, name)) = Component::unknown_component_name(&in_effect)
         && let Origin::File { path: file, .. } = &component.origin
     {
         let failure = Error::new(format!(

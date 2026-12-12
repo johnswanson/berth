@@ -275,6 +275,12 @@ helpers! {
         Ok(json!(helpers.ports_in_use(component)?))
     }
 
+    /// `berth.is_on(component)`, for a configure hook and every later hook.
+    /// Returns true or false: whether the component is on.
+    hook is_on(helpers, component: ComponentName) {
+        Ok(json!(helpers.is_on(component)?))
+    }
+
     /// `berth.mark_port_unused(settings, component, label)`. Returns the
     /// settings with the port marked unused for the run.
     hook mark_port_unused(helpers, settings: Settings, component: ComponentName, label: PortLabel) {
