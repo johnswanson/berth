@@ -35,11 +35,9 @@ environment of every process of the instance:
   configure = function(settings)
     settings.env.APP_ENV = settings.options["app-env"]
 
-    -- Empty while "web" is off.
-    local port = berth.ports_in_use("web").http
-    if port then
-      settings.env.APP_URL = "http://127.0.0.1:" .. port
-    end
+    -- "web" has no port in use while it is off. The URL is then nil, and
+    -- the variable stays unset.
+    settings.env.APP_URL = berth.http_url("127.0.0.1", berth.ports_in_use("web").http)
 ```
 
 A configure hook takes the settings and returns them, changed. [Settings](#the-settings) lists what they hold.
@@ -285,6 +283,11 @@ A helper that is called with the wrong arguments fails with a message that says 
 | Everywhere | Returns |
 |---|---|
 | `berth.shell_quote(text)` | The text in single quotes, which `sh` reads as one word that is the text, whatever characters the text has. |
+| `berth.dns_label(text)` | The text as a DNS label: in lower case, with one hyphen in place of each run of characters outside a-z and 0-9, with no hyphen at either end, and cut to 63 characters. Nil when no character remains. |
+| `berth.connect_host(host)` | The address at which a client reaches a server that listens on `host`: `"127.0.0.1"` for nil, `""`, `"0.0.0.0"`, and `"::"`, and every other host unchanged. |
+| `berth.http_url(host, port [, path])` | The text `http://HOST:PORT/PATH`, with an IPv6 address in brackets. Nil when `port` is nil. |
+| `berth.env_subset(variables, { prefixes = {...}, names = {...}, except = {...} })` | A new table with each entry of `variables` whose name starts with one of `prefixes` or is one of `names`, and is not one of `except`. Empty when `variables` is nil. |
+| `berth.remove_env(settings, { names = {...}, prefixes = {...} })` | Nothing. It appends the entries to `settings.env_remove.names` and `settings.env_remove.prefixes`. |
 
 | Only in a hook | What it does |
 |---|---|
@@ -304,6 +307,26 @@ Notes on the helpers:
 - **`berth.shell_quote`** is for a command line that a shell reads, such as the argument of `sh -c`:
   `{ "sh", "-c", "exec serve --dir " .. berth.shell_quote(dir) }`. A command that is a list of the program and its
   arguments, without a shell, needs no quotes.
+- **`berth.dns_label`** makes a valid host name from any text, such as the name of the worktree's directory:
+  `berth.dns_label("My_Project (2)")` is `"my-project-2"`.
+- **`berth.connect_host`** is for a probe or a status URL of a server whose listen address is a setting. A server
+  that listens on `0.0.0.0` or `::` accepts connections on every interface, and a client cannot connect to those
+  two addresses themselves: `berth.listens(berth.connect_host(settings.listen_host), port)`. Do not pass the
+  result to the server as the address to listen on.
+- **`berth.http_url`** takes the port that `berth.port` or `berth.ports_in_use` returned, so a port without a
+  number gives nil and no half-built URL: `berth.http_url("127.0.0.1", berth.port(NAME, "http"), "/health")`.
+  Without `path`, the URL ends after the port. A path without a `/` at its start gets one. A port that is not nil
+  must be a whole number from 1 to 65535.
+- **`berth.env_subset`** picks the variables that one component reads, for example as its restart value, so that
+  a change of another variable does not restart it:
+  `berth.env_subset(settings.env, { prefixes = { "APP_" }, names = { "PATH" }, except = { "APP_DEBUG" } })`. Each
+  of the three fields can be absent. A table without `prefixes` and `names` matches nothing. `except` holds whole
+  names.
+- **`berth.remove_env`** is for a configure hook. It changes the settings that it is given:
+  `berth.remove_env(settings, { names = { "JAVA_OPTS" }, prefixes = { "MB_" } })`. Each of the two fields can be
+  absent.
+- **There is no helper that sets a variable only when nothing set it.** A variable's value is always a text, so
+  Lua's `or` does it in one line: `settings.env.APP_ENV = settings.env.APP_ENV or "development"`.
 
 - **A started process** runs in the worktree's root, without input, with its output and errors in the component's
   log file. Its environment is the environment of `berth up`, without the variables that `env_remove` names, then
@@ -331,8 +354,7 @@ to the instance's processes under another name, and removes the caller's variabl
     if token ~= nil and token ~= "" then
       settings.secret_env.API_TOKEN = token
     end
-    local names = settings.env_remove.names
-    names[#names + 1] = TOKEN_SOURCE
+    berth.remove_env(settings, { names = { TOKEN_SOURCE } })
 ```
 
 Rules for a secret:

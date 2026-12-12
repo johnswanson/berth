@@ -909,3 +909,276 @@ fn component_lines(help: &str) -> Vec<&str> {
     let section = section.split("\n\n").next().unwrap_or_default();
     section.lines().filter_map(|line| line.strip_prefix("    ")).collect()
 }
+
+/// What `tostring` gives for each Lua expression of `expressions`, evaluated
+/// in a start hook of a component file. An expression can call [`SHOW`].
+fn evaluated_in_a_hook(expressions: &[&str]) -> Vec<String> {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    let lines: String = expressions.iter().map(|expression| format!("trace(tostring({expression}))\n")).collect();
+    fixture.write(
+        "server.lua",
+        &format!(
+            "{}{SHOW}return {{ name = 'server', start = function()\n{lines}end }}\n",
+            fixture.trace_function()
+        ),
+    );
+    fixture.run(&["up"]).unwrap();
+    fixture.trace()
+}
+
+/// Lua source that defines `show(variables)`, which returns the entries of
+/// a table of variables as `NAME=VALUE`, in the order of the names, with a
+/// space between two entries.
+const SHOW: &str = "local function show(variables)\n\
+       local names = {}\n\
+       for name in pairs(variables) do names[#names + 1] = name end\n\
+       table.sort(names)\n\
+       local entries = {}\n\
+       for _, name in ipairs(names) do entries[#entries + 1] = name .. '=' .. variables[name] end\n\
+       return table.concat(entries, ' ')\n\
+     end\n";
+
+/// Asserts that each call of `calls`, such as `dns_label(7)`, fails with the
+/// message that the helper takes `takes`, in a hook and while a file loads.
+fn assert_each_call_says_what_the_helper_takes(calls: &[&str], takes: &str) {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    for call in calls {
+        let helper = call.split_once('(').unwrap().0;
+        let message = format!("berth.{helper} takes {takes}");
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.{call} end }}\n"),
+        );
+        assert_eq!(fixture.error(&["up"]), message, "in a hook: {call}");
+
+        let server = fixture.write("server.lua", &format!("berth.{call}\nreturn {{ name = 'server' }}\n"));
+        assert_eq!(
+            fixture.error(&["up"]),
+            format!("{}: {message}", server.display()),
+            "while the file loads: {call}"
+        );
+    }
+}
+
+#[test]
+fn dns_label_returns_a_lower_case_label_of_at_most_63_characters_or_nil_when_nothing_remains() {
+    let long = "a".repeat(70);
+    let cut_at_a_hyphen = format!("{}_{}", "a".repeat(62), "b".repeat(5));
+    let values = evaluated_in_a_hook(&[
+        "berth.dns_label('My Project_2')",
+        "berth.dns_label('--feature/ABC  (copy)--')",
+        "berth.dns_label('caf\u{e9}s')",
+        "berth.dns_label('plain')",
+        "berth.dns_label('***')",
+        "berth.dns_label('')",
+        &format!("berth.dns_label('{long}')"),
+        &format!("berth.dns_label('{cut_at_a_hyphen}')"),
+    ]);
+
+    assert_eq!(
+        values,
+        [
+            "my-project-2",
+            "feature-abc-copy",
+            "caf-s",
+            "plain",
+            "nil",
+            "nil",
+            &"a".repeat(63),
+            &"a".repeat(62),
+        ]
+    );
+}
+
+#[test]
+fn dns_label_called_with_anything_but_one_text_is_an_error_that_says_what_it_takes() {
+    assert_each_call_says_what_the_helper_takes(
+        &["dns_label()", "dns_label(7)", "dns_label(nil)", "dns_label('a', 'b')"],
+        "a text",
+    );
+}
+
+#[test]
+fn connect_host_returns_the_loopback_address_for_a_host_that_means_every_interface_and_any_other_host_unchanged() {
+    let values = evaluated_in_a_hook(&[
+        "berth.connect_host(nil)",
+        "berth.connect_host('')",
+        "berth.connect_host('0.0.0.0')",
+        "berth.connect_host('::')",
+        "berth.connect_host('192.168.1.5')",
+        "berth.connect_host('::1')",
+        "berth.connect_host('localhost')",
+        "berth.connect_host('db.example.com')",
+    ]);
+
+    assert_eq!(
+        values,
+        ["127.0.0.1", "127.0.0.1", "127.0.0.1", "127.0.0.1", "192.168.1.5", "::1", "localhost", "db.example.com"]
+    );
+}
+
+#[test]
+fn connect_host_called_with_anything_but_a_host_or_nil_is_an_error_that_says_what_it_takes() {
+    assert_each_call_says_what_the_helper_takes(
+        &["connect_host(7)", "connect_host({})", "connect_host(false)", "connect_host('a', 'b')"],
+        "a host or nil",
+    );
+}
+
+#[test]
+fn http_url_returns_a_url_of_the_host_the_port_and_the_path_or_nil_when_the_port_is_nil() {
+    let values = evaluated_in_a_hook(&[
+        "berth.http_url('127.0.0.1', 3000)",
+        "berth.http_url('127.0.0.1', 3000, '/')",
+        "berth.http_url('localhost', 8080, '/api/health?full=1')",
+        "berth.http_url('localhost', 8080, 'api/health')",
+        "berth.http_url('::1', 3000, '/status')",
+        "berth.http_url('[::1]', 3000)",
+        "berth.http_url('127.0.0.1', nil)",
+        "berth.http_url('127.0.0.1', nil, '/status')",
+        "berth.http_url('127.0.0.1', 3000, nil)",
+    ]);
+
+    assert_eq!(
+        values,
+        [
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:3000/",
+            "http://localhost:8080/api/health?full=1",
+            "http://localhost:8080/api/health",
+            "http://[::1]:3000/status",
+            "http://[::1]:3000",
+            "nil",
+            "nil",
+            "http://127.0.0.1:3000",
+        ]
+    );
+}
+
+#[test]
+fn http_url_called_without_a_host_or_with_a_wrong_port_or_path_is_an_error_that_says_what_it_takes() {
+    assert_each_call_says_what_the_helper_takes(
+        &[
+            "http_url()",
+            "http_url(nil, 3000)",
+            "http_url(3000)",
+            "http_url('localhost', '3000')",
+            "http_url('localhost', 0)",
+            "http_url('localhost', 65536)",
+            "http_url('localhost', 3000.5)",
+            "http_url('localhost', 3000, 7)",
+            "http_url('localhost', 3000, '/', '/')",
+        ],
+        "a host, a port from 1 to 65535 or nil, and optionally a path",
+    );
+}
+
+/// A Lua table of six variables.
+const VARIABLES: &str = "{ MB_DB_HOST = 'h', MB_DB_PORT = '5432', MB_SITE = 's', MBX = 'x', \
+     JAVA_OPTS = '-Xmx1g', PATH = '/bin' }";
+
+#[test]
+fn env_subset_returns_the_variables_that_match_a_prefix_or_a_name_and_are_not_excepted() {
+    let subset = |filter: &str| format!("show(berth.env_subset({VARIABLES}, {filter}))");
+    let values = evaluated_in_a_hook(&[
+        &subset("{ prefixes = { 'MB_' } }"),
+        &subset("{ names = { 'JAVA_OPTS', 'ABSENT' } }"),
+        &subset("{ prefixes = { 'MB_DB_', 'JAVA' }, names = { 'PATH' }, except = { 'MB_DB_PORT' } }"),
+        &subset("{ names = { 'PATH', 'MBX' }, except = { 'PATH' } }"),
+        &subset("{ except = { 'PATH' } }"),
+        &subset("{ prefixes = {}, names = {} }"),
+        &subset("{}"),
+        "show(berth.env_subset({}, { prefixes = { 'MB_' } }))",
+        "show(berth.env_subset(nil, { prefixes = { 'MB_' } }))",
+        "type(berth.env_subset(nil, {}))",
+    ]);
+
+    assert_eq!(
+        values,
+        [
+            "MB_DB_HOST=h MB_DB_PORT=5432 MB_SITE=s",
+            "JAVA_OPTS=-Xmx1g",
+            "JAVA_OPTS=-Xmx1g MB_DB_HOST=h PATH=/bin",
+            "MBX=x",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "table",
+        ]
+    );
+}
+
+#[test]
+fn env_subset_called_without_variables_and_a_table_of_lists_of_texts_is_an_error_that_says_what_it_takes() {
+    assert_each_call_says_what_the_helper_takes(
+        &[
+            "env_subset()",
+            "env_subset({ A = '1' })",
+            "env_subset('A', {})",
+            "env_subset({ 'A' }, {})",
+            "env_subset({ A = '1' }, 'A')",
+            "env_subset({ A = '1' }, { 'A' })",
+            "env_subset({ A = '1' }, { prefix = { 'A' } })",
+            "env_subset({ A = '1' }, { prefixes = 'A' })",
+            "env_subset({ A = '1' }, { names = { 7 } })",
+            "env_subset({ A = '1' }, { except = { A = true } })",
+            "env_subset({ A = '1' }, {}, {})",
+        ],
+        "a table of variables or nil and a table that can have the fields prefixes, names, and except, each a \
+         list of texts",
+    );
+}
+
+#[test]
+fn remove_env_called_without_the_settings_and_a_table_of_lists_of_texts_is_an_error_that_says_what_it_takes() {
+    assert_each_call_says_what_the_helper_takes(
+        &[
+            "remove_env()",
+            "remove_env({})",
+            "remove_env('settings', { names = { 'A' } })",
+            "remove_env({}, 'A')",
+            "remove_env({}, { 'A' })",
+            "remove_env({}, { name = { 'A' } })",
+            "remove_env({}, { names = 'A' })",
+            "remove_env({}, { names = { 7 } })",
+            "remove_env({}, { prefixes = { A = true } })",
+            "remove_env({}, { names = { 'A' } }, {})",
+        ],
+        "the settings and a table that can have the fields names and prefixes, each a list of texts",
+    );
+}
+
+#[test]
+fn the_text_and_table_helpers_can_be_called_while_a_file_loads() {
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    fixture.write(
+        "server.lua",
+        &format!(
+                "{}\
+             local removals = {{}}\n\
+             berth.remove_env(removals, {{ names = {{ 'TOKEN' }} }})\n\
+             local subset = berth.env_subset({{ MB_A = '1', OTHER = '2' }}, {{ prefixes = {{ 'MB_' }} }})\n\
+             keep('loading', table.concat({{\n\
+               berth.dns_label('My Project'),\n\
+               berth.connect_host('0.0.0.0'),\n\
+               berth.http_url('::1', 3000, '/status'),\n\
+               subset.MB_A .. tostring(subset.OTHER),\n\
+               removals.env_remove.names[1],\n\
+             }}, ' '))\n\
+             return {{ name = 'server' }}\n",
+                keep_function(&fixture)
+        ),
+    );
+
+    fixture.run(&["status"]).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.path().join("loading")).unwrap(),
+        "my-project 127.0.0.1 http://[::1]:3000/status 1nil TOKEN"
+    );
+}

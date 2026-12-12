@@ -25,11 +25,9 @@ return {
   configure = function(settings)
     settings.env.APP_ENV = settings.options["app-env"]
 
-    -- Empty while "web" is off.
-    local port = berth.ports_in_use("web").http
-    if port then
-      settings.env.APP_URL = "http://127.0.0.1:" .. port
-    end
+    -- "web" has no port in use while it is off. The URL is then nil, and
+    -- the variable stays unset.
+    settings.env.APP_URL = berth.http_url("127.0.0.1", berth.ports_in_use("web").http)
 
     -- A secret goes into `secret_env`, which berth keeps out of its saved
     -- files and its error messages. The processes read it as API_TOKEN, and
@@ -38,8 +36,7 @@ return {
     if token ~= nil and token ~= "" then
       settings.secret_env.API_TOKEN = token
     end
-    local names = settings.env_remove.names
-    names[#names + 1] = TOKEN_SOURCE
+    berth.remove_env(settings, { names = { TOKEN_SOURCE } })
 
     return settings
   end,

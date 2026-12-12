@@ -133,6 +133,55 @@ function berth.container_component(definition)
 end
 "#;
 
+/// Run in each interpreter once the table `berth` exists. Defines
+/// `berth.remove_env(settings, removals)`, which works everywhere:
+/// `removals` is a table that can have `names` and `prefixes`, each a list
+/// of texts. It appends the entries to `settings.env_remove.names` and
+/// `settings.env_remove.prefixes`, which it makes when the settings lack
+/// them, and returns nothing.
+///
+/// It is Lua text because it changes the caller's table, and a helper of
+/// [`HELPERS`] gets a copy of each argument.
+const REMOVE_ENV: &str = r#"
+local function is_list_of_texts(list)
+  if type(list) ~= "table" then
+    return false
+  end
+  local count = 0
+  for _ in pairs(list) do
+    count = count + 1
+  end
+  for index = 1, count do
+    if type(list[index]) ~= "string" then
+      return false
+    end
+  end
+  return true
+end
+function berth.remove_env(settings, removals, ...)
+  local wrong = type(settings) ~= "table" or type(removals) ~= "table" or select('#', ...) > 0
+  if not wrong then
+    for field, list in pairs(removals) do
+      if (field ~= "names" and field ~= "prefixes") or not is_list_of_texts(list) then
+        wrong = true
+      end
+    end
+  end
+  if wrong then
+    error("berth.remove_env takes the settings and a table that can have the fields names and "
+      .. "prefixes, each a list of texts")
+  end
+  settings.env_remove = settings.env_remove or {}
+  for _, field in ipairs({ "names", "prefixes" }) do
+    local kept = settings.env_remove[field] or {}
+    for _, text in ipairs(removals[field] or {}) do
+      kept[#kept + 1] = text
+    end
+    settings.env_remove[field] = kept
+  end
+end
+"#;
+
 /// Run in each interpreter before the file. Makes `error(message)` raise the
 /// message without the position that Lua adds by default, so that the user
 /// sees the message as the author wrote it. `error(message, 1)` still adds
@@ -185,6 +234,7 @@ fn interpreter(root: Option<&Path>) -> mlua::Result<(Lua, Function)> {
         Ok(())
     })?;
     lua.load(CONTAINER_COMPONENT).set_name("=berth").call::<()>(check)?;
+    lua.load(REMOVE_ENV).set_name("=berth").exec()?;
     Ok((lua, process_component))
 }
 
