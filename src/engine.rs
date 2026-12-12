@@ -13,7 +13,7 @@ use crate::component::{Component, Data, Description, Hook, RunState, no_such_com
 use crate::container::{self, Runner};
 use crate::containment::{Containment, MemoryCoverage, Start};
 use crate::environment::{ENV, ENV_REMOVE, Environment, SECRET_ENV};
-use crate::layer::{LayerId, in_file};
+use crate::layer::{LayerId, VALUES, in_file};
 use crate::layers::{self, Configuration};
 use crate::mapper::UserMapper;
 use crate::options::{OptionSet, Spec, check_choices, declared_defaults};
@@ -39,9 +39,9 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a component may take to become ready, unless `--timeout` says.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The field of the settings that holds the values of the tables `values`
-/// of the config files, by key.
-pub(crate) const VALUES: &str = "values";
+/// The field of the saved selection that holds the names of the components
+/// that were on.
+const ON: &str = "on";
 
 /// One run of berth.
 pub struct Invocation<'a> {
@@ -617,7 +617,7 @@ impl Instance<'_> {
     fn read_saved_ports(&self) {
         let saved = Ports::load(&self.ports_file()).unwrap_or_default();
         let selection = state::load(&self.selection_file()).ok().flatten().unwrap_or_default();
-        let on = selection["on"].as_array().into_iter().flatten();
+        let on = selection[ON].as_array().into_iter().flatten();
         let on = on.filter_map(Data::as_str).map(str::to_string).collect();
         *self.ports.borrow_mut() = View::saved(saved, on);
     }
@@ -1023,7 +1023,7 @@ impl Instance<'_> {
         self.save(&self.options_file(), &options.to_data())?;
         self.save(&self.settings_file(), settings)?;
         self.save(&self.ports_file(), &self.ports.borrow().ports().to_data())?;
-        self.save(&self.selection_file(), &json!({ "on": self.ports.borrow().on() }))?;
+        self.save(&self.selection_file(), &json!({ ON: self.ports.borrow().on() }))?;
         self.write_environment_file()
     }
 

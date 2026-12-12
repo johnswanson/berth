@@ -11,6 +11,10 @@ use crate::component::{Component, Data};
 use crate::lua::{self, LuaFile};
 use crate::Error;
 
+/// The name of the table of free-form values in a config file, and of the
+/// field of the settings that holds the values of every layer, by key.
+pub(crate) const VALUES: &str = "values";
+
 /// Which of the layers a config file is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -218,7 +222,7 @@ fn read_config(path: &Path, project: bool) -> Result<Config, Error> {
                     )
                 })
             }
-            "values" => {
+            VALUES => {
                 let values = match value {
                     toml::Value::Table(table) => plain_table(table).ok_or_else(|| {
                         Error::new(
