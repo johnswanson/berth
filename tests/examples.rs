@@ -379,6 +379,8 @@ fn up_starts_the_processes_of_the_examples_and_writes_the_environment() {
     );
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
     assert!(environment.contains("export APP_ENV='development'\n"), "{environment}");
+    // The value of the global config file wins over the repository's.
+    assert!(environment.contains("export API_HOST='staging.example.com'\n"), "{environment}");
     assert!(environment.contains(&format!("export APP_URL='http://127.0.0.1:{port}'\n")), "{environment}");
     let status = fixture.run(&["status"]);
     assert!(status.contains(&format!("\n  url: http://127.0.0.1:{port}/\n")), "{status}");
@@ -404,6 +406,8 @@ fn the_example_repository_alone_starts_its_own_components() {
         fixture.containment.command_of("ticker"),
         ["sh", "-c", "while true; do date; sleep 1; done"]
     );
+    let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
+    assert!(environment.contains("export API_HOST='api.example.com'\n"), "{environment}");
 }
 
 #[test]
@@ -512,7 +516,7 @@ fn the_app_env_example_sets_no_url_while_web_is_off() {
     fixture.run(&["up", "--without", "web"]);
 
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
-    assert_eq!(environment, "export APP_ENV='development'\n");
+    assert_eq!(environment, "export API_HOST='staging.example.com'\nexport APP_ENV='development'\n");
 }
 
 #[test]
@@ -525,7 +529,7 @@ fn the_app_env_example_sets_the_variable_to_a_value_among_its_choices_and_reject
 
     fixture.run(&["up", "--without", "web", "--app-env", "test"]);
     let environment = std::fs::read_to_string(fixture.root().join(".berth/env")).unwrap();
-    assert_eq!(environment, "export APP_ENV='test'\n");
+    assert_eq!(environment, "export API_HOST='staging.example.com'\nexport APP_ENV='test'\n");
 }
 
 #[test]
