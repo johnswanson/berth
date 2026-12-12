@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::Error;
+use crate::error::listed;
 use crate::component::Data;
 
 /// The saved options of `up` from one source: the command line, the
@@ -280,19 +281,9 @@ pub(crate) fn check_choices(specs: &[&Spec], options: &OptionSet) -> Result<(), 
             return Err(Error::new(format!(
                 "--{} {value}: the value must be {}",
                 spec.name,
-                one_of(choices)
+                listed(choices, "or")
             )));
         }
     }
     Ok(())
-}
-
-/// `choices` as the words of a sentence: `a`, `a or b`, or `a, b, or c`.
-fn one_of(choices: &[String]) -> String {
-    match choices {
-        [only] => only.clone(),
-        [first, second] => format!("{first} or {second}"),
-        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-        [] => String::new(),
-    }
 }

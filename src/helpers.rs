@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::Error;
 use crate::component::Data;
 use crate::engine::{Helpers, VALUES};
+use crate::error::listed;
 use crate::files;
 
 /// A helper, as [`HELPERS`] declares it.
@@ -86,11 +87,9 @@ impl Helper {
         let phrases: Vec<&str> = self.takes.iter().map(|(phrase, _)| *phrase).collect();
         let takes = match phrases.as_slice() {
             [] => "no argument".to_string(),
-            [only] => only.to_string(),
             // A comma in the first phrase needs a second comma to close it.
             [first, second] if first.contains(',') => format!("{first}, and {second}"),
-            [first, second] => format!("{first} and {second}"),
-            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+            phrases => listed(phrases, "and"),
         };
         let notes = self.takes.iter().filter_map(|(_, note)| *note);
         let notes: String = notes.map(|note| format!("; {note}")).collect();

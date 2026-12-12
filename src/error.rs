@@ -19,3 +19,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// `items` as the words of a sentence, with `conjunction` before the last
+/// one: `a`, `a or b`, or `a, b, or c`. Empty when there is no item.
+pub(crate) fn listed<T: AsRef<str>>(items: &[T], conjunction: &str) -> String {
+    let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+    match items.as_slice() {
+        [] => String::new(),
+        [only] => only.to_string(),
+        [first, second] => format!("{first} {conjunction} {second}"),
+        [rest @ .., last] => format!("{}, {conjunction} {last}", rest.join(", ")),
+    }
+}
