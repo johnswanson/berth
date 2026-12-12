@@ -207,20 +207,7 @@ impl Description {
     /// The description has `name`, a `start` hook whose state is a record
     /// with the process id as `pid`, a `stop` hook, and a `status` hook.
     pub fn process(name: &str, command: Vec<String>) -> Description {
-        let (start_name, stop_name, status_name) = (name.to_string(), name.to_string(), name.to_string());
-        Description::named(name)
-            .hook("start", move |helpers, _| {
-                let pid = helpers.start_process(&start_name, &command)?;
-                Ok(json!({ "pid": pid }))
-            })
-            .hook("stop", move |helpers, _| {
-                helpers.stop_processes(&stop_name)?;
-                Ok(Data::Null)
-            })
-            .hook("status", move |helpers, _| {
-                let running = helpers.has_processes(&status_name)?;
-                Ok(json!({ "state": RunState::of(running).name() }))
-            })
+        crate::lua::process_component(name, &command)
     }
 
     /// Checks the description against the contract: its name, and the name

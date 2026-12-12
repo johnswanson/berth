@@ -1,0 +1,337 @@
+//! The helpers: the functions of the table `berth` that Lua code calls.
+//!
+//! [`HELPERS`] declares each helper once: its name, its arguments, and what
+//! it does. The check of the arguments of a call, and the message that says
+//! what the helper takes, come from the declaration.
+
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::Error;
+use crate::component::Data;
+use crate::engine::Helpers;
+
+/// A helper, as [`HELPERS`] declares it.
+pub(crate) struct Helper {
+    /// The name of the helper in the table `berth`.
+    pub(crate) name: &'static str,
+    /// For each argument, in order: what the usage message calls it, and the
+    /// note that it adds to the end of the message.
+    takes: &'static [(&'static str, Option<&'static str>)],
+    /// What a call does.
+    pub(crate) call: Call,
+}
+
+/// What a call of a helper does, by where Lua code can call the helper.
+pub(crate) enum Call {
+    /// The helper can be called only while a hook runs. The function takes
+    /// the arguments of the Lua call, as plain data, and returns the result
+    /// of the Lua call.
+    InHook(fn(&Helpers<'_>, &[Data]) -> Result<Data, Failure>),
+}
+
+/// Why a call of a helper failed.
+pub(crate) enum Failure {
+    /// The call did not give the arguments that the helper takes.
+    WrongArguments,
+    /// The helper took the arguments, and then failed.
+    Error(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure::Error(error)
+    }
+}
+
+impl Helper {
+    /// The message that says what the helper takes, such as `berth.port
+    /// takes a component's name and a port's label`.
+    pub(crate) fn usage(&self) -> String {
+        let phrases: Vec<&str> = self.takes.iter().map(|(phrase, _)| *phrase).collect();
+        let takes = match phrases.as_slice() {
+            [] => "no argument".to_string(),
+            [only] => only.to_string(),
+            // A comma in the first phrase needs a second comma to close it.
+            [first, second] if first.contains(',') => format!("{first}, and {second}"),
+            [first, second] => format!("{first} and {second}"),
+            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+        };
+        let notes = self.takes.iter().filter_map(|(_, note)| *note);
+        let notes: String = notes.map(|note| format!("; {note}")).collect();
+        format!("berth.{} takes {takes}{notes}", self.name)
+    }
+
+    /// The error of a call of the helper that failed with `failure`.
+    pub(crate) fn error(&self, failure: Failure) -> Error {
+        match failure {
+            Failure::WrongArguments => Error::new(self.usage()),
+            Failure::Error(error) => error,
+        }
+    }
+}
+
+/// The message that says what the helper `name` takes.
+///
+/// # Panics
+///
+/// Panics when [`HELPERS`] declares no helper with the name.
+pub(crate) fn usage(name: &str) -> String {
+    let helper = HELPERS.iter().find(|helper| helper.name == name);
+    helper.unwrap_or_else(|| panic!("no helper has the name {name}")).usage()
+}
+
+/// A kind of argument of a helper.
+trait Argument {
+    /// What the usage message calls the argument.
+    const PHRASE: &'static str;
+    /// What the argument adds to the end of the usage message, after a
+    /// semicolon.
+    const NOTE: Option<&'static str> = None;
+    /// The argument as the helper's declaration gets it.
+    type Value<'a>;
+    /// The value of the argument `argument` of a Lua call, which is `None`
+    /// when the call has no argument in that place. Returns `None` when the
+    /// argument is not of this kind.
+    fn take(argument: Option<&Data>) -> Option<Self::Value<'_>>;
+}
+
+/// Declares the kinds of argument whose value is a text.
+macro_rules! text_arguments {
+    ($($kind:ident: $phrase:literal $(, with the note $note:literal)?;)*) => {$(
+        struct $kind;
+
+        impl Argument for $kind {
+            const PHRASE: &'static str = $phrase;
+            $(const NOTE: Option<&'static str> = Some($note);)?
+            type Value<'a> = &'a str;
+
+            fn take(argument: Option<&Data>) -> Option<&str> {
+                argument?.as_str()
+            }
+        }
+    )*};
+}
+
+text_arguments! {
+    ComponentName: "a component's name";
+    PortLabel: "a port's label";
+    Text: "a text";
+    Host: "a host";
+    Url: "a URL of the form http://HOST[:PORT][/PATH], without a user name",
+        with the note "https is not supported";
+}
+
+/// Declares the kinds of argument whose value is a record.
+macro_rules! record_arguments {
+    ($($kind:ident: $phrase:literal;)*) => {$(
+        struct $kind;
+
+        impl Argument for $kind {
+            const PHRASE: &'static str = $phrase;
+            type Value<'a> = &'a Data;
+
+            fn take(argument: Option<&Data>) -> Option<&Data> {
+                argument.filter(|argument| argument.is_object())
+            }
+        }
+    )*};
+}
+
+record_arguments! {
+    Settings: "the settings";
+    Context: "the hook's context";
+    ContainerDefinition: "a container definition";
+}
+
+/// A command: a list of texts that is not empty.
+struct Command;
+
+impl Argument for Command {
+    const PHRASE: &'static str = "a command, which is a list of the program and its arguments";
+    type Value<'a> = Vec<String>;
+
+    fn take(argument: Option<&Data>) -> Option<Vec<String>> {
+        let words = argument?.as_array()?;
+        let command: Option<Vec<String>> =
+            words.iter().map(|word| word.as_str().map(str::to_string)).collect();
+        command.filter(|command| !command.is_empty())
+    }
+}
+
+/// The number of a port. The helper itself rejects 0.
+struct PortNumber;
+
+impl Argument for PortNumber {
+    const PHRASE: &'static str = "a port from 1 to 65535";
+    type Value<'a> = u16;
+
+    fn take(argument: Option<&Data>) -> Option<u16> {
+        argument?.as_u64().and_then(|port| u16::try_from(port).ok())
+    }
+}
+
+/// A timeout, which a call can leave out: a number of seconds that is more
+/// than 0. The value is `None` when the call gave none.
+struct Timeout;
+
+impl Argument for Timeout {
+    const PHRASE: &'static str = "optionally a timeout in seconds, which is more than 0";
+    type Value<'a> = Option<Duration>;
+
+    fn take(argument: Option<&Data>) -> Option<Option<Duration>> {
+        match argument {
+            None | Some(Data::Null) => Some(None),
+            Some(seconds) => {
+                let timeout = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
+                (!timeout.is_zero()).then_some(Some(timeout))
+            }
+        }
+    }
+}
+
+/// Declares [`HELPERS`]. Each declaration has this form:
+///
+/// ```text
+/// /// What the helper does and returns.
+/// hook NAME(HELPERS, ARGUMENT: KIND, ...) { BODY }
+/// ```
+///
+/// `hook` says that the helper can be called only while a hook runs. `NAME`
+/// is the name in the table `berth`. `HELPERS` names the [`Helpers`] of the
+/// running hook in `BODY`. Each `KIND` is a type with [`Argument`], and
+/// `ARGUMENT` names its value in `BODY`. `BODY` is the result of the Lua
+/// call, a `Result<Data, Failure>`, so `?` passes an [`Error`] on.
+///
+/// A call fails with [`Helper::usage`] when an argument is not of its kind,
+/// and when the call gives more arguments than the declaration has.
+macro_rules! helpers {
+    ($(
+        $(#[$doc:meta])*
+        hook $name:ident($helpers:ident $(, $argument:ident: $kind:ty)* $(,)?) $body:block
+    )*) => {
+        /// Every helper, in the order of the declarations.
+        pub(crate) const HELPERS: &[Helper] = &[$(
+            Helper {
+                name: stringify!($name),
+                takes: &[$((<$kind as Argument>::PHRASE, <$kind as Argument>::NOTE)),*],
+                call: Call::InHook(|$helpers, arguments| {
+                    let mut arguments = arguments.iter();
+                    $(
+                        let Some($argument) = <$kind as Argument>::take(arguments.next()) else {
+                            return Err(Failure::WrongArguments);
+                        };
+                    )*
+                    if arguments.next().is_some() {
+                        return Err(Failure::WrongArguments);
+                    }
+                    $body
+                }),
+            },
+        )*];
+    };
+}
+
+helpers! {
+    /// `berth.listens(host, port [, timeout])`: whether something accepts a
+    /// TCP connection on the port within the timeout, a number of seconds
+    /// that is 0.25 when absent. Returns true or false, and raises an error
+    /// only for a bad argument. [`Helpers::listens`] says more.
+    hook listens(helpers, host: Host, port: PortNumber, timeout: Timeout) {
+        Ok(json!(helpers.listens(host, port, timeout)?))
+    }
+
+    /// `berth.http_status(url [, timeout])`: the status code that the server
+    /// at the `http://` URL answers a GET request with, or nothing when no
+    /// HTTP answer arrives within the timeout, a number of seconds that is
+    /// 0.25 when absent. Raises an error only for a bad argument.
+    /// [`Helpers::http_status`] says what is not supported.
+    hook http_status(helpers, url: Url, timeout: Timeout) {
+        Ok(json!(helpers.http_status(url, timeout)?))
+    }
+
+    /// `berth.start_process(component, command)`: `command` is a list of the
+    /// program and its arguments. Returns the process id.
+    hook start_process(helpers, component: ComponentName, command: Command) {
+        Ok(json!(helpers.start_process(component, &command)?))
+    }
+
+    /// `berth.stop_processes(component)`. Returns nothing.
+    hook stop_processes(helpers, component: ComponentName) {
+        helpers.stop_processes(component)?;
+        Ok(Data::Null)
+    }
+
+    /// `berth.port(component, label)`. Returns the number of the port, or
+    /// nothing when the instance has given that port no number.
+    hook port(helpers, component: ComponentName, label: PortLabel) {
+        Ok(json!(helpers.port(component, label)?))
+    }
+
+    /// `berth.ports_in_use(component)`. Returns a table from each label of a
+    /// port that the component uses in this run to the port's number.
+    hook ports_in_use(helpers, component: ComponentName) {
+        Ok(json!(helpers.ports_in_use(component)?))
+    }
+
+    /// `berth.mark_port_unused(settings, component, label)`. Returns the
+    /// settings with the port marked unused for the run.
+    hook mark_port_unused(helpers, settings: Settings, component: ComponentName, label: PortLabel) {
+        Ok(helpers.mark_port_unused(settings, component, label))
+    }
+
+    /// `berth.has_processes(component)`. Returns true or false.
+    hook has_processes(helpers, component: ComponentName) {
+        Ok(json!(helpers.has_processes(component)?))
+    }
+
+    /// `berth.print(text)`: prints the text, exactly, as output of `berth
+    /// logs`. Only for a logs hook. Returns nothing.
+    hook print(helpers, text: Text) {
+        helpers.print(text)?;
+        Ok(Data::Null)
+    }
+
+    /// `berth.container_check(definition, settings)`, for a configure hook:
+    /// fails when the component has a container whose image, version, or
+    /// ports the run would have to change. Returns nothing.
+    hook container_check(helpers, definition: ContainerDefinition, settings: Settings) {
+        helpers.container_check(definition, settings)?;
+        Ok(Data::Null)
+    }
+
+    /// `berth.container_start(definition, context)`, for a start hook:
+    /// creates the container when the component has none, and starts it.
+    /// Returns the component's state.
+    hook container_start(helpers, definition: ContainerDefinition, context: Context) {
+        Ok(helpers.container_start(definition, context)?)
+    }
+
+    /// `berth.container_stop(definition, context)`, for a stop hook: stops
+    /// the container, and removes it with its data when the context says
+    /// that `berth down` is removing the instance. Returns nothing.
+    hook container_stop(helpers, definition: ContainerDefinition, context: Context) {
+        helpers.container_stop(definition, context)?;
+        Ok(Data::Null)
+    }
+
+    /// `berth.container_status(definition, context)`, for a status hook.
+    /// Returns a record whose `state` is `running` or `stopped`.
+    hook container_status(helpers, definition: ContainerDefinition, _context: Context) {
+        Ok(helpers.container_status(definition)?)
+    }
+
+    /// `berth.container_ready(definition, context)`, for a ready hook.
+    /// Returns true or false.
+    hook container_ready(helpers, definition: ContainerDefinition, _context: Context) {
+        Ok(json!(helpers.container_ready(definition)?))
+    }
+
+    /// `berth.container_logs(definition, context)`, for a logs hook: prints
+    /// the container's output. Returns nothing.
+    hook container_logs(helpers, definition: ContainerDefinition, context: Context) {
+        helpers.container_logs(definition, context)?;
+        Ok(Data::Null)
+    }
+}

@@ -3,175 +3,16 @@
 //! description becomes a hook that calls the function.
 //!
 //! Lua code reaches the engine's helpers through the global table `berth`,
-//! which has one function for each row of [`HELPERS`].
+//! which has one function for each helper of [`HELPERS`].
 
 use std::path::Path;
 
 use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
-use serde_json::json;
-
 use crate::component::{Data, Description, Hook};
 use crate::container::Definition;
-use crate::engine::Helpers;
+use crate::helpers::{Call, HELPERS};
 use crate::Error;
-
-/// A helper as Lua calls it: it takes the arguments of the Lua call, as plain
-/// data, and returns the result of the Lua call.
-type Helper = fn(&Helpers<'_>, &[Data]) -> Result<Data, Error>;
-
-/// Every helper that Lua can call, by its name in the table `berth`. A helper
-/// can be called only while a hook runs.
-const HELPERS: &[(&str, Helper)] = &[
-    ("listens", crate::probe::listens_from_lua),
-    ("http_status", crate::probe::http_status_from_lua),
-    ("start_process", start_process),
-    ("stop_processes", stop_processes),
-    ("port", port),
-    ("ports_in_use", ports_in_use),
-    ("mark_port_unused", mark_port_unused),
-    ("has_processes", has_processes),
-    ("print", print),
-    ("container_check", container_check),
-    ("container_start", container_start),
-    ("container_stop", container_stop),
-    ("container_status", container_status),
-    ("container_ready", container_ready),
-    ("container_logs", container_logs),
-];
-
-/// The arguments of a container helper: a container definition and a second
-/// record, which `second` names for the message.
-fn container_arguments<'a>(
-    helper: &str,
-    second: &str,
-    arguments: &'a [Data],
-) -> Result<(&'a Data, &'a Data), Error> {
-    match arguments {
-        [definition @ Data::Object(_), record @ Data::Object(_)] => Ok((definition, record)),
-        _ => Err(Error::new(format!("berth.{helper} takes a container definition and {second}"))),
-    }
-}
-
-/// `berth.container_check(definition, settings)`, for a configure hook:
-/// fails when the component has a container whose image, version, or ports
-/// the run would have to change. Returns nothing.
-fn container_check(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, settings) = container_arguments("container_check", "the settings", arguments)?;
-    helpers.container_check(definition, settings)?;
-    Ok(Data::Null)
-}
-
-/// `berth.container_start(definition, context)`, for a start hook: creates
-/// the container when the component has none, and starts it. Returns the
-/// component's state.
-fn container_start(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, context) = container_arguments("container_start", "the hook's context", arguments)?;
-    helpers.container_start(definition, context)
-}
-
-/// `berth.container_stop(definition, context)`, for a stop hook: stops the
-/// container, and removes it with its data when the context says that
-/// `berth down` is removing the instance. Returns nothing.
-fn container_stop(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, context) = container_arguments("container_stop", "the hook's context", arguments)?;
-    helpers.container_stop(definition, context)?;
-    Ok(Data::Null)
-}
-
-/// `berth.container_status(definition, context)`, for a status hook. Returns
-/// a record whose `state` is `running` or `stopped`.
-fn container_status(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, _) = container_arguments("container_status", "the hook's context", arguments)?;
-    helpers.container_status(definition)
-}
-
-/// `berth.container_ready(definition, context)`, for a ready hook. Returns
-/// true or false.
-fn container_ready(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, _) = container_arguments("container_ready", "the hook's context", arguments)?;
-    Ok(json!(helpers.container_ready(definition)?))
-}
-
-/// `berth.container_logs(definition, context)`, for a logs hook: prints the
-/// container's output. Returns nothing.
-fn container_logs(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let (definition, context) = container_arguments("container_logs", "the hook's context", arguments)?;
-    helpers.container_logs(definition, context)?;
-    Ok(Data::Null)
-}
-
-/// `berth.print(text)`: prints the text, exactly, as output of `berth logs`.
-/// Only for a logs hook. Returns nothing.
-fn print(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [Data::String(text)] = arguments else {
-        return Err(Error::new("berth.print takes a text"));
-    };
-    helpers.print(text)?;
-    Ok(Data::Null)
-}
-
-/// `berth.start_process(component, command)`: `command` is a list of the
-/// program and its arguments. Returns the process id.
-fn start_process(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    const USAGE: &str = "berth.start_process takes a component's name and a command, which is a \
-                         list of the program and its arguments";
-    let [Data::String(component), Data::Array(words)] = arguments else {
-        return Err(Error::new(USAGE));
-    };
-    let command: Vec<String> = words.iter().filter_map(Data::as_str).map(str::to_string).collect();
-    if command.is_empty() || command.len() != words.len() {
-        return Err(Error::new(USAGE));
-    }
-    Ok(json!(helpers.start_process(component, &command)?))
-}
-
-/// `berth.stop_processes(component)`. Returns nothing.
-fn stop_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [Data::String(component)] = arguments else {
-        return Err(Error::new("berth.stop_processes takes a component's name"));
-    };
-    helpers.stop_processes(component)?;
-    Ok(Data::Null)
-}
-
-/// `berth.port(component, label)`. Returns the number of the port, or nothing
-/// when the instance has given that port no number.
-fn port(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [Data::String(component), Data::String(label)] = arguments else {
-        return Err(Error::new("berth.port takes a component's name and a port's label"));
-    };
-    Ok(json!(helpers.port(component, label)?))
-}
-
-/// `berth.ports_in_use(component)`. Returns a table from each label of a
-/// port that the component uses in this run to the port's number.
-fn ports_in_use(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [Data::String(component)] = arguments else {
-        return Err(Error::new("berth.ports_in_use takes a component's name"));
-    };
-    Ok(json!(helpers.ports_in_use(component)?))
-}
-
-/// `berth.mark_port_unused(settings, component, label)`. Returns the
-/// settings with the port marked unused for the run.
-fn mark_port_unused(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [settings @ Data::Object(_), Data::String(component), Data::String(label)] = arguments
-    else {
-        return Err(Error::new(
-            "berth.mark_port_unused takes the settings, a component's name, and a port's label",
-        ));
-    };
-    Ok(helpers.mark_port_unused(settings, component, label))
-}
-
-/// `berth.has_processes(component)`. Returns true or false.
-fn has_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Error> {
-    let [Data::String(component)] = arguments else {
-        return Err(Error::new("berth.has_processes takes a component's name"));
-    };
-    Ok(json!(helpers.has_processes(component)?))
-}
 
 /// Run in each interpreter once the table `berth` exists. Defines
 /// `berth.process_component(name, command)`, which a file calls as it loads:
@@ -179,18 +20,11 @@ fn has_processes(helpers: &Helpers<'_>, arguments: &[Data]) -> Result<Data, Erro
 /// `command`, a list of the program and its arguments. The description is a
 /// table with `name`, `start`, `stop`, and `status`, which the file can
 /// change before it returns the table.
+///
+/// The text returns a function that makes the same description and does not
+/// check its arguments.
 const PROCESS_COMPONENT: &str = r#"
-function berth.process_component(name, command)
-  local usage = "berth.process_component takes a component's name and a command, which is a "
-    .. "list of the program and its arguments"
-  if type(name) ~= "string" or type(command) ~= "table" or #command == 0 then
-    error(usage)
-  end
-  for _, word in ipairs(command) do
-    if type(word) ~= "string" then
-      error(usage)
-    end
-  end
+local function process_component(name, command)
   return {
     name = name,
     start = function(context)
@@ -204,6 +38,20 @@ function berth.process_component(name, command)
     end,
   }
 end
+function berth.process_component(name, command)
+  local usage = "berth.process_component takes a component's name and a command, which is a "
+    .. "list of the program and its arguments"
+  if type(name) ~= "string" or type(command) ~= "table" or #command == 0 then
+    error(usage)
+  end
+  for _, word in ipairs(command) do
+    if type(word) ~= "string" then
+      error(usage)
+    end
+  end
+  return process_component(name, command)
+end
+return process_component
 "#;
 
 /// Run in each interpreter once the table `berth` exists, with one argument:
@@ -299,6 +147,35 @@ function error(message, level)
 end
 "#;
 
+/// A new interpreter with the table `berth`, in which each helper fails
+/// until a hook runs. Returns the interpreter and the function that
+/// [`PROCESS_COMPONENT`] returns.
+fn interpreter() -> mlua::Result<(Lua, Function)> {
+    let lua = Lua::new();
+    lua.load(PRELUDE).set_name("=berth").exec()?;
+    let berth = lua.create_table()?;
+    for helper in HELPERS {
+        let function = match helper.call {
+            Call::InHook(_) => {
+                let message = format!("berth.{} can be called only from a hook", helper.name);
+                lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+                    Err(mlua::Error::runtime(message.clone()))
+                })?
+            }
+        };
+        berth.set(helper.name, function)?;
+    }
+    lua.globals().set("berth", berth)?;
+    let process_component = lua.load(PROCESS_COMPONENT).set_name("=berth").eval()?;
+    let check = lua.create_function(|lua, definition: Value| {
+        let definition: Data = lua.from_value(definition)?;
+        Definition::check(&definition).map_err(mlua::Error::external)?;
+        Ok(())
+    })?;
+    lua.load(CONTAINER_COMPONENT).set_name("=berth").call::<()>(check)?;
+    Ok((lua, process_component))
+}
+
 /// Evaluates the Lua file at `path` in an interpreter of its own. Returns
 /// the interpreter, the last part of the file's name, and the value that the
 /// file returned. An error does not name the file: the caller adds the name.
@@ -306,31 +183,27 @@ fn evaluate(path: &Path) -> Result<(Lua, String, Value), Error> {
     let source = std::fs::read(path).map_err(|e| Error::new(e.to_string()))?;
     // Positions in Lua's messages name the file by its last part.
     let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    let lua = Lua::new();
-    let evaluate = || -> mlua::Result<Value> {
-        lua.load(PRELUDE).set_name("=berth").exec()?;
-        let berth = lua.create_table()?;
-        for (name, _) in HELPERS {
-            let message = format!("berth.{name} can be called only from a hook");
-            berth.set(
-                *name,
-                lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-                    Err(mlua::Error::runtime(message.clone()))
-                })?,
-            )?;
-        }
-        lua.globals().set("berth", berth)?;
-        lua.load(PROCESS_COMPONENT).set_name("=berth").exec()?;
-        let check = lua.create_function(|lua, definition: Value| {
-            let definition: Data = lua.from_value(definition)?;
-            Definition::check(&definition).map_err(mlua::Error::external)?;
-            Ok(())
-        })?;
-        lua.load(CONTAINER_COMPONENT).set_name("=berth").call::<()>(check)?;
-        lua.load(source).set_name(format!("={file}")).eval()
+    let evaluate = || -> mlua::Result<(Lua, Value)> {
+        let (lua, _) = interpreter()?;
+        let value = lua.load(source).set_name(format!("={file}")).eval()?;
+        Ok((lua, value))
     };
-    let value = evaluate().map_err(|e| Error::new(message_of(&e)))?;
+    let (lua, value) = evaluate().map_err(|e| Error::new(message_of(&e)))?;
     Ok((lua, file, value))
+}
+
+/// The description of a component that is the one process `command`, a
+/// program and its arguments: what `berth.process_component(name, command)`
+/// returns, without the check of the arguments.
+pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
+    let table = || -> mlua::Result<(Lua, Table)> {
+        let (lua, process_component) = interpreter()?;
+        let table = process_component.call((name, command))?;
+        Ok((lua, table))
+    };
+    let made = table().map_err(|e| Error::new(message_of(&e)));
+    let made = made.and_then(|(lua, table)| description(&lua, "berth", &table, "component", hook));
+    made.expect("berth's own Lua text makes the description of a process component")
 }
 
 /// Loads the Lua file at `path`, and returns the descriptions that it defines,
@@ -433,16 +306,18 @@ fn hook(lua: Lua, file: &str, field: &str, function: Function) -> Hook {
             let argument = to_lua(&lua, argument)?;
             let berth: Table = lua.globals().get("berth")?;
             lua.scope(|scope| {
-                for (name, helper) in HELPERS {
+                for helper in HELPERS {
+                    let Call::InHook(call) = helper.call;
                     let function = scope.create_function(move |lua, arguments: MultiValue| {
                         let arguments = arguments
                             .into_iter()
                             .map(|argument| lua.from_value(argument))
                             .collect::<mlua::Result<Vec<Data>>>()?;
-                        let result = helper(helpers, &arguments).map_err(mlua::Error::external)?;
+                        let result = call(helpers, &arguments)
+                            .map_err(|failure| mlua::Error::external(helper.error(failure)))?;
                         to_lua(lua, &result)
                     })?;
-                    berth.set(*name, function)?;
+                    berth.set(helper.name, function)?;
                 }
                 function.call(argument)
             })

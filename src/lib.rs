@@ -9,6 +9,7 @@ mod environment;
 mod error;
 mod files;
 mod help;
+mod helpers;
 mod identity;
 mod layer;
 mod layers;

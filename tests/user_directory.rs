@@ -659,6 +659,52 @@ fn a_helper_called_wrongly_or_outside_a_hook_is_an_error_that_says_so() {
     );
 }
 
+#[test]
+fn every_helper_called_with_the_wrong_arguments_is_an_error_that_says_what_the_helper_takes() {
+    let command = "a command, which is a list of the program and its arguments";
+    let timeout = "optionally a timeout in seconds, which is more than 0";
+    let calls = [
+        ("listens('localhost')", format!("a host, a port from 1 to 65535, and {timeout}")),
+        ("listens('localhost', 70000)", format!("a host, a port from 1 to 65535, and {timeout}")),
+        ("listens('localhost', 80, 0)", format!("a host, a port from 1 to 65535, and {timeout}")),
+        (
+            "http_status(80)",
+            format!(
+                "a URL of the form http://HOST[:PORT][/PATH], without a user name, and {timeout}; \
+                 https is not supported"
+            ),
+        ),
+        ("start_process('server', {})", format!("a component's name and {command}")),
+        ("start_process('server', { 1 })", format!("a component's name and {command}")),
+        ("stop_processes()", "a component's name".to_string()),
+        ("stop_processes('server', nil)", "a component's name".to_string()),
+        ("port('server')", "a component's name and a port's label".to_string()),
+        ("ports_in_use({})", "a component's name".to_string()),
+        (
+            "mark_port_unused('server', 'web')",
+            "the settings, a component's name, and a port's label".to_string(),
+        ),
+        ("has_processes(1)", "a component's name".to_string()),
+        ("print()", "a text".to_string()),
+        ("container_check({ name = 'db' })", "a container definition and the settings".to_string()),
+        ("container_start('db', {})", "a container definition and the hook's context".to_string()),
+        ("container_stop({ name = 'db' }, 1)", "a container definition and the hook's context".to_string()),
+        ("container_status()", "a container definition and the hook's context".to_string()),
+        ("container_ready({ name = 'db' })", "a container definition and the hook's context".to_string()),
+        ("container_logs(nil, {})", "a container definition and the hook's context".to_string()),
+    ];
+    let fixture = Fixture::new();
+    fixture.write("config.toml", "components = [\"server.lua\"]\n");
+    for (call, takes) in calls {
+        fixture.write(
+            "server.lua",
+            &format!("return {{ name = 'server', start = function() berth.{call} end }}\n"),
+        );
+        let helper = call.split_once('(').unwrap().0;
+        assert_eq!(fixture.error(&["up"]), format!("berth.{helper} takes {takes}"), "berth.{call}");
+    }
+}
+
 /// A fixture whose user directory lists two files that each add the option
 /// `--mode`: `first.lua`, with the component `first`, and `second.lua`, with
 /// the component `second`. Returns the fixture and the error that names the
