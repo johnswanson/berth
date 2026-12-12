@@ -41,7 +41,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The field of the settings that holds the values of the tables `values`
 /// of the config files, by key.
-const VALUES: &str = "values";
+pub(crate) const VALUES: &str = "values";
 
 /// One run of berth.
 pub struct Invocation<'a> {
@@ -409,19 +409,6 @@ impl Helpers<'_> {
             ));
         }
         self.instance.ports.borrow().is_on(component)
-    }
-
-    /// The value of the key `key` in the values of `settings`. Fails when the
-    /// values have no such key, with a message that says where to set it.
-    pub fn required_value(&self, settings: &Data, key: &str) -> Result<Data, Error> {
-        let value = settings.get(VALUES).and_then(|values| values.get(key));
-        value.filter(|value| !value.is_null()).cloned().ok_or_else(|| {
-            let file = match layers::global_config_file(self.instance.env) {
-                Some(file) => format!("the global config file, {}", layers::tilde_path(&file, self.instance.env)),
-                None => "a config file".to_string(),
-            };
-            Error::new(format!("the value {key:?} is not set: set it in the table [values] of {file}"))
-        })
     }
 
     /// `settings` with the port `label` of the component `component` marked

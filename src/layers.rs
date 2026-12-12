@@ -207,8 +207,8 @@ pub(crate) fn load(
     built_in: Vec<Component>,
 ) -> Configuration {
     let (selected, projects) = select(root, env);
-    let layers = selected.into_iter().map(|unloaded| unloaded.load(root)).collect();
-    Configuration { projects, ..combine(built_in, layers, root) }
+    let layers = selected.into_iter().map(|unloaded| unloaded.load(root, env)).collect();
+    Configuration { projects, ..combine(built_in, layers, root, env) }
 }
 
 /// What defines each component of `built_in` and of each file of `layers`
@@ -267,7 +267,8 @@ fn option_clash(
 
 /// Combines `layers`, which are in order from the least to the most
 /// personal, over `built_in`, the components of berth itself. The port
-/// mapper file is loaded for the worktree at `root`.
+/// mapper file is loaded for the worktree at `root` and the environment
+/// `env`.
 ///
 /// The components of every layer are in effect together. A component
 /// replaces each component of the same name of a less personal layer, and
@@ -282,7 +283,12 @@ fn option_clash(
 ///
 /// A file with an `after`, a `before`, or an `on_with` field that names no
 /// component in effect is an error too, and its components stay in effect.
-fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Path>) -> Configuration {
+fn combine(
+    built_in: Vec<Component>,
+    layers: Vec<ConfigLayer>,
+    root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Configuration {
     let mut configuration = Configuration::default();
     let error = &mut configuration.error;
     // The files that are broken, each by the indexes of its layer and of the
@@ -359,7 +365,7 @@ fn combine(built_in: Vec<Component>, layers: Vec<ConfigLayer>, root: Option<&Pat
         error.get_or_insert(in_file(file, failure));
     }
     if let Some((file, modules)) = mapper_file {
-        let mapper = UserMapper::load(LuaFile { path: &file, root, modules: &modules }).and_then(|mapper| {
+        let mapper = UserMapper::load(LuaFile { path: &file, root, modules: &modules, env }).and_then(|mapper| {
             mapper.check_options(in_effect.iter().copied())?;
             Ok(mapper)
         });

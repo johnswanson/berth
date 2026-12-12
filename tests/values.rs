@@ -380,6 +380,76 @@ fn required_value_called_with_the_wrong_arguments_is_an_error_that_says_what_it_
     }
 }
 
+/// Lua source of the component `loaded`, whose file calls
+/// `berth.required_value` as it loads, with a table that it builds and the
+/// key `key`. Its configure hook puts the result in the field `loaded` of the
+/// settings.
+fn loaded(key: &str) -> String {
+    format!(
+        "local built = {{ values = {{ host = 'built.example.com' }} }}\n\
+         local value = berth.required_value(built, '{key}')\n\
+         return {{\n\
+           name = 'loaded',\n\
+           configure = function(settings)\n\
+             settings.loaded = value\n\
+             return settings\n\
+           end,\n\
+           start = function() end,\n\
+         }}\n"
+    )
+}
+
+#[test]
+fn required_value_works_while_a_file_loads_with_a_table_that_the_file_builds() {
+    let fixture = Fixture::new();
+    fixture.in_repository("berth.toml", "components = [\"loaded.lua\"]\n");
+    fixture.in_repository("loaded.lua", &loaded("host"));
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.saved("settings.json")["loaded"], "built.example.com");
+
+    // An absent key fails with the same message as in a hook.
+    let file = fixture.in_repository("loaded.lua", &loaded("license_key"));
+    assert_eq!(
+        fixture.error(&["up"]),
+        format!(
+            "{}: the value \"license_key\" is not set: set it in the table [values] of the global config \
+             file, ~/.config/berth/config.toml",
+            file.display()
+        )
+    );
+}
+
+#[test]
+fn required_value_works_in_the_function_of_a_port_mapper_with_the_settings_that_the_mapper_gets() {
+    let fixture = Fixture::new();
+    fixture.in_repository(
+        "berth.toml",
+        "components = [\"web.lua\"]\nport_mapper = \"mapper.lua\"\n[values]\nweb_port = 4100\n",
+    );
+    fixture.in_repository("web.lua", "return { name = 'web', ports = { 'http' }, start = function() end }\n");
+    let mapper = |key: &str| {
+        format!(
+            "return {{ port = function(settings, component, label)\n\
+               return berth.required_value(settings, '{key}')\n\
+             end }}\n"
+        )
+    };
+    fixture.in_repository("mapper.lua", &mapper("web_port"));
+
+    fixture.run(&["up"]).unwrap();
+
+    assert_eq!(fixture.saved("ports.json")["web"]["http"]["port"], 4100);
+
+    fixture.in_repository("mapper.lua", &mapper("license_key"));
+    assert_eq!(
+        fixture.error(&["up"]),
+        "the value \"license_key\" is not set: set it in the table [values] of the global config file, \
+         ~/.config/berth/config.toml"
+    );
+}
+
 #[test]
 fn values_that_are_not_a_table_are_a_fault_of_that_config_file_and_its_other_fields_still_count() {
     let fixture = Fixture::new();

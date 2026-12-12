@@ -321,6 +321,7 @@ A helper that is called with the wrong arguments fails with a message that says 
 | `berth.http_url(host, port [, path])` | The text `http://HOST:PORT/PATH`, with an IPv6 address in brackets. Nil when `port` is nil. |
 | `berth.env_subset(variables, { prefixes = {...}, names = {...}, except = {...} })` | A new table with each entry of `variables` whose name starts with one of `prefixes` or is one of `names`, and is not one of `except`. Empty when `variables` is nil. |
 | `berth.remove_env(settings, { names = {...}, prefixes = {...} })` | Nothing. It appends the entries to `settings.env_remove.names` and `settings.env_remove.prefixes`. |
+| `berth.required_value(settings, key)` | `settings.values[key]`, one of the [values of the config files](configuration.md#values). Fails when the key is absent, with an error that names the key and the global config file. `settings` can be any table with a table `values`. |
 
 | Only in a hook | What it does |
 |---|---|
@@ -331,7 +332,6 @@ A helper that is called with the wrong arguments fails with a message that says 
 | `berth.port(component, label)` | Returns the number of the port, or nil when the instance has given that port no number. |
 | `berth.ports_in_use(component)` | Returns a table from each label of a port that the component uses in this run to its number. Empty for a component that is off. |
 | `berth.mark_port_unused(settings, component, label)` | For a configure hook: returns the settings with one of the component's own ports marked unused for the run. The port keeps its number, and `up` does not check that it is free. |
-| `berth.required_value(settings, key)` | Returns `settings.values[key]`, one of the [values of the config files](configuration.md#values). Fails when no config file sets the key, with an error that names the key and the global config file. |
 | `berth.listens(host, port [, timeout])` | Returns whether a TCP connection to the port succeeds. |
 | `berth.http_status(url [, timeout])` | Returns the status code of an HTTP GET, or nil when no answer came. |
 | `berth.print(text)` | For a logs hook: prints the text as output of `berth logs`. |

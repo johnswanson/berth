@@ -4,6 +4,7 @@
 //! the container program, and holds the free-form values that hooks read. Every file that it names is relative to the
 //! directory that holds it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::component::{Component, Data};
@@ -270,15 +271,16 @@ pub(crate) fn read(config_file: &Path, kind: Kind) -> Unloaded {
 
 impl Unloaded {
     /// Loads the layer of the config file for the worktree at `root`, which
-    /// is `None` when the command runs in no worktree: the file's record,
-    /// and the component files that it lists.
+    /// is `None` when the command runs in no worktree, and for the
+    /// environment `env`: the file's record, and the component files that it
+    /// lists.
     ///
     /// A component file is broken when it does not load, when one of its
     /// descriptions fails the check of the contract, or when one of its
     /// components has the name of an earlier component of the layer or adds
     /// an option that an earlier component of the layer adds. No component of
     /// a broken file is returned.
-    pub(crate) fn load(self, root: Option<&Path>) -> ConfigLayer {
+    pub(crate) fn load(self, root: Option<&Path>, env: &BTreeMap<String, String>) -> ConfigLayer {
         let config_file = &self.id.config_file;
         let mut config = self.config.unwrap_or_else(|failure| {
             Config { fault: Some(failure), ..Config::default() }
@@ -288,7 +290,7 @@ impl Unloaded {
         let mut files: Vec<ComponentFile> = Vec::new();
         for name in &config.components {
             let path = dir.join(name);
-            match load_file(LuaFile { path: &path, root, modules: dir }, &files) {
+            match load_file(LuaFile { path: &path, root, modules: dir, env }, &files) {
                 Ok(file) => files.push(file),
                 Err(failure) => {
                     error.get_or_insert(in_file(&path, failure));

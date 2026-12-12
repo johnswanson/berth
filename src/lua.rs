@@ -5,7 +5,9 @@
 //! Lua code reaches berth's helpers through the global table `berth`, which
 //! has one function for each helper of [`HELPERS`].
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
@@ -13,7 +15,7 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
 use crate::component::{Data, Description, Hook};
 use crate::container::Definition;
 use crate::helpers::{Call, HELPERS, Place};
-use crate::Error;
+use crate::{Error, layers};
 
 /// A Lua file that a config file names, as berth loads it.
 #[derive(Clone, Copy)]
@@ -26,6 +28,9 @@ pub(crate) struct LuaFile<'a> {
     /// The directory of the config file that names the file. In the file,
     /// `require(NAME)` loads the file `NAME.lua` of this directory.
     pub modules: &'a Path,
+    /// The environment of the command, which says where the user directory
+    /// is.
+    pub env: &'a BTreeMap<String, String>,
 }
 
 /// Run in each interpreter once the table `berth` exists. Defines
@@ -327,12 +332,12 @@ function error(message, level)
 end
 "#;
 
-/// A new interpreter with the table `berth`, for a file that is loaded for
-/// the worktree at `root`, which is `None` when the command runs in no
-/// worktree. A helper that works everywhere works from the start, and each
+/// A new interpreter with the table `berth`, for a file whose place is
+/// `place`. A helper that works everywhere works from the start, and each
 /// other helper fails until a hook runs. Returns the interpreter and the
 /// function that [`PROCESS_COMPONENT`] returns.
-fn interpreter(root: Option<&Path>) -> mlua::Result<(Lua, Function)> {
+fn interpreter(place: Place) -> mlua::Result<(Lua, Function)> {
+    let place = Rc::new(place);
     let lua = Lua::new();
     lua.load(PRELUDE).set_name("=berth").exec()?;
     let berth = lua.create_table()?;
@@ -345,7 +350,7 @@ fn interpreter(root: Option<&Path>) -> mlua::Result<(Lua, Function)> {
                 })?
             }
             Call::Everywhere(call) => {
-                let place = Place { root: root.map(Path::to_path_buf) };
+                let place = Rc::clone(&place);
                 lua.create_function(move |lua, arguments: MultiValue| {
                     let result = call(&place, &plain(lua, arguments)?)
                         .map_err(|failure| mlua::Error::external(helper.error(failure)))?;
@@ -411,7 +416,11 @@ fn evaluate(file: LuaFile) -> Result<(Lua, String, Value), Error> {
     // Positions in Lua's messages name the file by its last part.
     let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned();
     let evaluate = || -> mlua::Result<(Lua, Value)> {
-        let (lua, _) = interpreter(file.root)?;
+        let global_config_file = layers::global_config_file(file.env);
+        let (lua, _) = interpreter(Place {
+            root: file.root.map(Path::to_path_buf),
+            global_config_file: global_config_file.map(|path| layers::tilde_path(&path, file.env)),
+        })?;
         require_from(&lua, file.modules)?;
         let value = lua.load(source).set_name(format!("={name}")).eval()?;
         Ok((lua, value))
@@ -425,7 +434,8 @@ fn evaluate(file: LuaFile) -> Result<(Lua, String, Value), Error> {
 /// returns, without the check of the arguments.
 pub(crate) fn process_component(name: &str, command: &[String]) -> Description {
     let table = || -> mlua::Result<(Lua, Table)> {
-        let (lua, process_component) = interpreter(None)?;
+        // The Lua text of berth reads neither field.
+        let (lua, process_component) = interpreter(Place { root: None, global_config_file: None })?;
         let table = process_component.call((name, command))?;
         Ok((lua, table))
     };

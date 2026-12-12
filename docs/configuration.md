@@ -151,6 +151,8 @@ of a tool on your machine, a list of regions. A component reads them, so that it
 - **Hooks read the result at `settings.values`,** which is an empty table when no config file sets a value. The
   port mapper reads it in the same place.
 - **`berth.required_value(settings, key)`** returns the value of a key, and fails when no config file sets the key.
+  It works everywhere: in a hook, in the function of a port mapper with the settings that the function gets, and
+  while a file loads with a table that has a table `values`.
 - **berth saves the values with the settings.** The `status`, `stop`, `down`, and `logs` hooks see the values of
   the last `up` or `restart`, also after a config file has changed. The next `up` reads the config files again.
 - **The table is no place for a secret.** berth saves the values in clear in the instance directory. Put a secret

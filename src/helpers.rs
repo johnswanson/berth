@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::Error;
 use crate::component::Data;
-use crate::engine::Helpers;
+use crate::engine::{Helpers, VALUES};
 use crate::files;
 
 /// A helper, as [`HELPERS`] declares it.
@@ -45,6 +45,9 @@ pub(crate) struct Place {
     /// loaded for, against which a helper resolves a relative path. `None`
     /// when the command runs in no worktree.
     pub(crate) root: Option<PathBuf>,
+    /// The global config file, as a person reads it. `None` when the
+    /// environment of the command does not say where the user directory is.
+    pub(crate) global_config_file: Option<String>,
 }
 
 impl Place {
@@ -509,6 +512,21 @@ helpers! {
         Ok(Data::Object(subset.map(|(name, value)| (name.clone(), value.clone())).collect()))
     }
 
+    /// `berth.required_value(settings, key)`. Returns the value of the key
+    /// in the settings' values. Fails when the values have no such key, with
+    /// a message that says where to set it.
+    everywhere required_value(place, settings: Settings, key: ValueKey) {
+        let value = settings.get(VALUES).and_then(|values| values.get(key));
+        let value = value.filter(|value| !value.is_null()).cloned().ok_or_else(|| {
+            let file = match &place.global_config_file {
+                Some(file) => format!("the global config file, {file}"),
+                None => "a config file".to_string(),
+            };
+            Error::new(format!("the value {key:?} is not set: set it in the table [values] of {file}"))
+        })?;
+        Ok(value)
+    }
+
     /// `berth.listens(host, port [, timeout])`: whether something accepts a
     /// TCP connection on the port within the timeout, a number of seconds
     /// that is 0.25 when absent. Returns true or false, and raises an error
@@ -560,12 +578,6 @@ helpers! {
     /// settings with the port marked unused for the run.
     hook mark_port_unused(helpers, settings: Settings, component: ComponentName, label: PortLabel) {
         Ok(helpers.mark_port_unused(settings, component, label))
-    }
-
-    /// `berth.required_value(settings, key)`. Returns the value of the key
-    /// in the settings' values, and fails when the values have no such key.
-    hook required_value(helpers, settings: Settings, key: ValueKey) {
-        Ok(helpers.required_value(settings, key)?)
     }
 
     /// `berth.has_processes(component)`. Returns true or false.
