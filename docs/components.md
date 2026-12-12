@@ -75,17 +75,24 @@ berth saves and hands to the later hooks:
   end,
 ```
 
-Its ready hook returns false until the server answers, and raises an error when the server can no longer become
-ready:
+Its ready hook returns false until the server answers:
 
 ```lua
   ready = function(context)
-    if not berth.has_processes(NAME) then
-      error("web: the server exited: see berth logs web")
-    end
     return berth.http_status(url()) == 200
   end,
 ```
+
+The hook does not check that the server still runs, because berth makes that check itself. When a ready hook returns
+false, and the component started a process in this run of `up` and now has no process, `up` fails at once:
+
+```
+berth: component web: its process exited before the component was ready: see berth logs web
+```
+
+No component can turn the rule off. A component whose process exits by design, such as a one-time build, has a ready
+hook that returns true once the process has left its output. The rule does not apply to a component that started no
+process in the run, such as a container component.
 
 ### A container
 
@@ -120,7 +127,7 @@ Only `name` is required. A field that this table does not list is an error.
 | `configure` | hook | Takes the settings and returns them, changed. |
 | `restart_value` | hook | Takes the settings and returns any data. Decides whether a rerun of `up` restarts the component. |
 | `start` | hook | Takes a context. Starts the component, and returns its state, which berth saves. |
-| `ready` | hook | Takes a context. Returns true when the component is ready, and false for "not yet". An error means that it can no longer become ready. Without the hook, a component is ready once started. |
+| `ready` | hook | Takes a context. Returns true when the component is ready, and false for "not yet". An error means that it can no longer become ready. A false result after the component's process exited [is an error](#an-option-a-port-and-a-readiness-check). Without the hook, a component is ready once started. |
 | `status` | hook | Takes a context. Returns a record whose `state` is `"running"` or `"stopped"`. `berth status` prints the record's other fields. Without the hook, a component is running while it has a process. |
 | `stop` | hook | Takes a context. Stops the component. It must succeed when the component is not running. |
 | `logs` | hook | Takes a context. Prints the component's log with `berth.print`, in place of the component's log file. |
