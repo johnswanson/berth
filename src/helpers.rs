@@ -240,6 +240,23 @@ impl Argument for HostOrNil {
     }
 }
 
+/// The host of `berth.http_url`: a host, or nil, which the helper accepts
+/// only beside a port that is nil. A call cannot leave it out. The value is
+/// `None` for nil.
+struct HostOfUrl;
+
+impl Argument for HostOfUrl {
+    const PHRASE: &'static str = Host::PHRASE;
+    type Value<'a> = Option<&'a str>;
+
+    fn take(argument: Option<&Data>) -> Option<Option<&str>> {
+        match argument? {
+            Data::Null => Some(None),
+            host => host.as_str().map(Some),
+        }
+    }
+}
+
 /// The number of a port from 1 to 65535, or nil, which a call can also
 /// leave out. The value is `None` for nil.
 struct PortOrNil;
@@ -456,11 +473,12 @@ helpers! {
     /// `berth.http_url(host, port [, path])`. Returns the URL
     /// `http://HOST:PORT/PATH`, with brackets around a host that is an IPv6
     /// address, and with nothing after the port when the call gives no
-    /// path. Returns nothing when the port is nil.
-    everywhere http_url(_place, host: Host, port: PortOrNil, path: UrlPath) {
+    /// path. Returns nothing when the port is nil, whatever the host is.
+    everywhere http_url(_place, host: HostOfUrl, port: PortOrNil, path: UrlPath) {
         let Some(port) = port else {
             return Ok(Data::Null);
         };
+        let host = host.ok_or(Failure::WrongArguments)?;
         // Only an IPv6 address has a colon, and a URL has it in brackets.
         let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")

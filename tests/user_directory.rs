@@ -1448,6 +1448,8 @@ fn http_url_returns_a_url_of_the_host_the_port_and_the_path_or_nil_when_the_port
         "berth.http_url('[::1]', 3000)",
         "berth.http_url('127.0.0.1', nil)",
         "berth.http_url('127.0.0.1', nil, '/status')",
+        "berth.http_url(nil, nil)",
+        "berth.http_url(nil, nil, '/status')",
         "berth.http_url('127.0.0.1', 3000, nil)",
     ]);
 
@@ -1460,6 +1462,8 @@ fn http_url_returns_a_url_of_the_host_the_port_and_the_path_or_nil_when_the_port
             "http://localhost:8080/api/health",
             "http://[::1]:3000/status",
             "http://[::1]:3000",
+            "nil",
+            "nil",
             "nil",
             "nil",
             "http://127.0.0.1:3000",
